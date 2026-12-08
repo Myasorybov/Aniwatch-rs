@@ -1,8 +1,8 @@
 # PLAN — План разработки Aniwatch-rs
 
 ## Resume Header
-- **Current Phase:** Phase 0 — Foundation (Stage A: Architecture & Rules)
-- **Next Step:** Finish Stage A verification & commit, then proceed to Stage B (Cargo workspace, `aniwatch-types`, `aniwatch-store`, `aniwatch-net`, `aniwatch-core`, `aniwatch-desktop` skeleton)
+- **Current Phase:** Phase 0 — Foundation (Stage B: Workspace & Crate Skeleton)
+- **Next Step:** Implement `aniwatch-store` (SQLite WAL, SWR cache, dataset indexer, BlobStore) and `aniwatch-net` (HTTP/2, singleflight, AniList/Shikimori/dataset clients)
 
 ---
 
@@ -17,13 +17,14 @@
 - [x] Write `PLAN.md` with Resume Header and Phases 0–6
 
 ### Stage B — Workspace & Crate Skeleton
-- [ ] Pin toolchain (`rust-toolchain.toml`), configure `deny.toml` and root `Cargo.toml` workspace + release/lint profiles (`clippy::large_enum_variant`, `clippy::box_collection`, `clippy::redundant_clone`)
-- [ ] Create `crates/aniwatch-types`: `NonZero*` IDs (`MediaId`, `MalId`, `ImageId`), validated newtypes (`TryFrom`), `ViewportRange`, `UiCommand`, `UiEvent`, `const assert` layout checks
-- [ ] Create `crates/aniwatch-store`: SQLite WAL connection pool, schema migrations, SWR cache table, `BlobStore` / poster disk store skeleton
-- [ ] Create `crates/aniwatch-net`: `reqwest` (`rustls`, HTTP/2), singleflight coalescing (`OnceCell`/in-flight map), adaptive rate-limiter
-- [ ] Create `crates/aniwatch-core`: `CoreHandle`, `UiCommand` loop, bounded channels (`mpsc`/`watch`), SWR orchestration skeleton
-- [ ] Create `crates/aniwatch-desktop`: minimal `gpui = "0.2.2"` `Application` window booting `<50ms` from core snapshot
-- [ ] Add `scripts/check-rust-rules.sh` (static gate banning `#[async_trait]` and `dyn Trait`) and verify `cargo check --workspace` + `cargo test --workspace`
+- [x] Configure root `Cargo.toml` workspace + release/lint profiles (`clippy::large_enum_variant`, `clippy::box_collection`, `clippy::redundant_clone`, `clippy::await_holding_lock`) and `[workspace.dependencies]`
+- [x] Create `crates/aniwatch-types`: `NonZero*` IDs (`MediaId`, `MalId`, `ImageId`), validated newtypes (`TryFrom`), `ViewportRange`, `UiCommand`, `UiEvent`, `const assert` layout checks, and unit tests
+- [x] Create compiling stubs for `crates/aniwatch-store`, `crates/aniwatch-net`, `crates/aniwatch-core`, `crates/aniwatch-desktop`
+- [x] Add `scripts/check-rust-rules.sh` (static gate banning `#[async_trait]` and `dyn Trait`) and verify `cargo test -p aniwatch-types` + `cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] Implement `crates/aniwatch-store`: SQLite WAL connection pool, schema migrations, SWR cache table, `BlobStore` / poster disk store
+- [ ] Implement `crates/aniwatch-net`: `reqwest` (`rustls`, HTTP/2), singleflight coalescing, adaptive rate-limiter
+- [ ] Implement `crates/aniwatch-core`: `CoreHandle`, `UiCommand` loop, bounded channels (`mpsc`/`watch`), SWR orchestration
+- [ ] Implement `crates/aniwatch-desktop`: minimal `gpui = "0.2.2"` `Application` window booting `<50ms` from core snapshot
 
 ---
 

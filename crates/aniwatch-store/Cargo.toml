@@ -1,0 +1,11 @@
+[package]
+name = "aniwatch-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aniwatch-types.workspace = true
