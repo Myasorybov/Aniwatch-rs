@@ -1,0 +1,26 @@
+# Reference project (read-only domain reference, never commit)
+Animori/
+
+# Rust build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Local databases & caches
+*.db
+*.db-shm
+*.db-wal
+*.db*
+
+# IDEs & OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Android local config
+android/local.properties
+android/.gradle/
+android/**/build/
