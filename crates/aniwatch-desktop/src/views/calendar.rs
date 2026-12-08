@@ -9,6 +9,7 @@ use gpui::{
     Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
     UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::DecodedImageKey;
@@ -280,8 +281,16 @@ impl Render for CalendarView {
                                             .h(px(84.0))
                                             .pb(px(6.0))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |_this, _ev, _win, cx| {
-                                                cx.emit(CardSelected(media_id));
+                                            .on_click(cx.listener({
+                                                let raw_title = SmolStr::new(entry.title);
+                                                move |_this, _ev, _win, cx| {
+                                                    cx.emit(CardSelected {
+                                                        media_id,
+                                                        mal_id: None,
+                                                        title: raw_title.clone(),
+                                                        cover_url: None,
+                                                    });
+                                                }
                                             }))
                                             .child(
                                                 div()

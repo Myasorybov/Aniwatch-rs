@@ -9,6 +9,7 @@ use gpui::{
     Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
     UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::DecodedImageKey;
@@ -334,8 +335,17 @@ impl Render for ListsView {
                                                     .items_center()
                                                     .gap(px(10.0))
                                                     .cursor_pointer()
-                                                    .on_click(cx.listener(move |_this, _ev, _win, cx| {
-                                                        cx.emit(CardSelected(media_id));
+                                                    .on_click(cx.listener({
+                                                        let mal_id = row.mal_id;
+                                                        let raw_title = SmolStr::new(row.title);
+                                                        move |_this, _ev, _win, cx| {
+                                                            cx.emit(CardSelected {
+                                                                media_id,
+                                                                mal_id,
+                                                                title: raw_title.clone(),
+                                                                cover_url: None,
+                                                            });
+                                                        }
                                                     }))
                                                     .child(thumb_el)
                                                     .child(

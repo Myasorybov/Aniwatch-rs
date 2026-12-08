@@ -110,16 +110,16 @@ impl ShellView {
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&home_view, |this, _em, ev: &CardSelected, cx| {
-            this.open_detail(ev.0, cx);
+            this.open_detail(ev.clone(), cx);
         }));
         subscriptions.push(cx.subscribe(&catalog_view, |this, _em, ev: &CardSelected, cx| {
-            this.open_detail(ev.0, cx);
+            this.open_detail(ev.clone(), cx);
         }));
         subscriptions.push(cx.subscribe(&lists_view, |this, _em, ev: &CardSelected, cx| {
-            this.open_detail(ev.0, cx);
+            this.open_detail(ev.clone(), cx);
         }));
         subscriptions.push(cx.subscribe(&calendar_view, |this, _em, ev: &CardSelected, cx| {
-            this.open_detail(ev.0, cx);
+            this.open_detail(ev.clone(), cx);
         }));
         subscriptions.push(cx.subscribe(&detail_view, |this, _em, _: &DetailBack, cx| {
             this.active_section = this.previous_section;
@@ -294,13 +294,12 @@ impl ShellView {
         }
     }
 
-    fn open_detail(&mut self, media_id: aniwatch_types::MediaId, cx: &mut Context<Self>) {
+    fn open_detail(&mut self, req: CardSelected, cx: &mut Context<Self>) {
         if self.active_section != NavSection::Detail {
             self.previous_section = self.active_section;
         }
         self.active_section = NavSection::Detail;
-        self.detail_view
-            .update(cx, |v, cx| v.open_media(media_id, cx));
+        self.detail_view.update(cx, |v, cx| v.open_media(req, cx));
         cx.notify();
     }
 

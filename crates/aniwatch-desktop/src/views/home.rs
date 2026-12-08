@@ -1,11 +1,14 @@
+use std::time::Duration;
+
+use aniwatch_core::events::PrefetchTarget;
 use aniwatch_core::{CoreCommand, ImageTarget};
 use aniwatch_types::soa::MediaCardTable;
 use aniwatch_types::{HomeSnapshot, LoadPriority, ShelfKind, ViewportRange};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    Window, div, px, uniform_list,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::runtime::CoreBridge;
@@ -30,6 +33,7 @@ pub struct HomeView {
     from_cache: bool,
     scroll_handle: UniformListScrollHandle,
     last_viewport: Option<ViewportRange>,
+    idle_prefetch_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -45,6 +49,7 @@ impl HomeView {
             from_cache: true,
             scroll_handle: UniformListScrollHandle::default(),
             last_viewport: None,
+            idle_prefetch_task: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -85,11 +90,14 @@ impl HomeView {
             let mut cards = Vec::with_capacity(shelf.cards.len());
             for idx in 0..shelf.cards.len() {
                 if let Some(row) = shelf.cards.get(idx) {
-                    let entity = cx.new(|_| MediaCardView::from_ref(row, prefer_russian, theme));
+                    let bridge_clone = self.bridge.clone();
+                    let entity =
+                        cx.new(|_| MediaCardView::from_ref(row, prefer_russian, bridge_clone, theme));
                     subscriptions.push(cx.subscribe(
                         &entity,
-                        |_this, _emitter, event: &CardSelected, cx| {
-                            cx.emit(*event);
+                        |this, _emitter, event: &CardSelected, cx| {
+                            this.idle_prefetch_task = None;
+                            cx.emit(event.clone());
                         },
                     ));
                     cards.push(entity);
@@ -110,7 +118,39 @@ impl HomeView {
         self.from_cache = snapshot.from_cache;
         self.last_viewport = None;
         self._subscriptions = subscriptions;
+        self.schedule_idle_prefetch(cx);
         cx.notify();
+    }
+
+    fn schedule_idle_prefetch(&mut self, cx: &mut Context<Self>) {
+        self.idle_prefetch_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1000))
+                .await;
+            let _ = this.update(cx, |home, _cx| {
+                home.dispatch_idle_prefetch();
+            });
+        }));
+    }
+
+    fn dispatch_idle_prefetch(&self) {
+        let Some(shelf) = self.shelves.get(self.active_shelf) else {
+            return;
+        };
+        let count = shelf.table.len().min(3);
+        if count == 0 {
+            return;
+        }
+        let targets: Vec<PrefetchTarget> = (0..count)
+            .map(|idx| PrefetchTarget {
+                media_id: shelf.table.ids[idx],
+                mal_id: shelf.table.mal_ids[idx],
+                title: shelf.table.titles[idx].clone(),
+                cover_url: shelf.table.cover_urls[idx].clone(),
+            })
+            .collect();
+        self.bridge
+            .dispatch(CoreCommand::IdlePrefetch(targets.into_boxed_slice()));
     }
 
     fn report_viewport(&mut self, visible_rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
@@ -224,6 +264,7 @@ impl Render for HomeView {
                     if this.active_shelf != idx {
                         this.active_shelf = idx;
                         this.last_viewport = None;
+                        this.idle_prefetch_task = None;
                         cx.notify();
                     }
                 }))

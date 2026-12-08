@@ -7,5 +7,5 @@ pub mod images;
 
 pub use core::{recv_event_timeout, AppCore, CoreConfig, CoreHandle};
 pub use error::CoreError;
-pub use events::{CoreCommand, CoreEvent, ImageTarget};
+pub use events::{CoreCommand, CoreEvent, ImageTarget, PrefetchTarget};
 pub use images::ImagePipeline;

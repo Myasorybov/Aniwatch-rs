@@ -6,12 +6,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aniwatch_net::{
     resolve_aniliberty_stream, AniListClient, AnilibertyClient, AnilibertyRelease, DatasetClient,
     DatasetFetchResult, KodikClient, KodikTranslationData, NetClient, NetConfig, NetError,
-    ProxySettings, ANILIST_GRAPHQL_ENDPOINT, ANILIBERTY_TRANSLATION_ID,
+    ProxySettings, Singleflight, ANILIBERTY_API_BASE, ANILIBERTY_TRANSLATION_ID,
+    ANILIST_GRAPHQL_ENDPOINT, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
 };
 use aniwatch_store::{BlobStats, BlobStore, CacheLookup, SqliteStore, DEFAULT_BLOB_BUDGET_BYTES};
 use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
 use aniwatch_types::video::{
-    ResolvedStream, VideoQuality, VideoSourceKind, WatchPosition,
+    ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchPosition,
 };
 use aniwatch_types::{
     AppSettings, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageVariant, LoadPriority, MalId,
@@ -21,11 +22,11 @@ use aniwatch_types::{
 use bytes::Bytes;
 use parking_lot::Mutex;
 use smol_str::SmolStr;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::events::{CoreCommand, CoreEvent, ImageTarget};
+use crate::events::{CoreCommand, CoreEvent, ImageTarget, PrefetchTarget};
 use crate::images::ImagePipeline;
 
 const HOME_SWR_KEY: &str = "anilist:home:shelves:v2";
@@ -34,12 +35,24 @@ const DEFAULT_HOME_TTL_SECS: u64 = 900;
 const DEFAULT_DETAIL_TTL_SECS: u64 = 3600;
 const DEFAULT_AIRING_TTL_SECS: u64 = 600;
 const DATASET_SYNC_INTERVAL_MS: u64 = 6 * 3600 * 1000;
+const VIDEO_SOURCES_TTL_MS: u64 = 10 * 60 * 1000;
+const STREAM_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_CACHED_STREAMS: usize = 128;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-#[derive(Default)]
+type StreamCacheKey = (
+    MediaId,
+    VideoSourceKind,
+    SmolStr,
+    EpisodeNumber,
+    VideoQuality,
+);
+
+#[derive(Clone, Default)]
 struct VideoSourcesState {
     aniliberty: Option<AnilibertyRelease>,
     kodik: Vec<KodikTranslationData>,
+    fetched_at_ms: u64,
 }
 
 /// Configuration for initializing [`AppCore`] / [`CoreHandle`].
@@ -51,6 +64,9 @@ pub struct CoreConfig {
     pub blob_dir: PathBuf,
     /// Optional override for the AniList GraphQL endpoint (defaults to `ANILIST_GRAPHQL_ENDPOINT`).
     pub anilist_endpoint: Option<Box<str>>,
+    pub aniliberty_base: Option<Box<str>>,
+    pub kodik_search_base: Option<Box<str>>,
+    pub kodik_player_base: Option<Box<str>>,
     pub proxy: ProxySettings,
     pub home_ttl_secs: u64,
     pub detail_ttl_secs: u64,
@@ -64,6 +80,9 @@ impl CoreConfig {
             db_path: Some(db_path),
             blob_dir,
             anilist_endpoint: None,
+            aniliberty_base: None,
+            kodik_search_base: None,
+            kodik_player_base: None,
             proxy: ProxySettings::default(),
             home_ttl_secs: DEFAULT_HOME_TTL_SECS,
             detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
@@ -77,6 +96,9 @@ impl CoreConfig {
             db_path: None,
             blob_dir,
             anilist_endpoint: None,
+            aniliberty_base: None,
+            kodik_search_base: None,
+            kodik_player_base: None,
             proxy: ProxySettings::default(),
             home_ttl_secs: DEFAULT_HOME_TTL_SECS,
             detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
@@ -100,6 +122,11 @@ pub struct AppCore {
     detail_ttl_secs: u64,
     search_cancel: Mutex<Option<CancellationToken>>,
     video_sources: Mutex<HashMap<MediaId, VideoSourcesState>>,
+    video_sources_flight: Singleflight<MediaId, ()>,
+    resolved_streams: Mutex<HashMap<StreamCacheKey, (ResolvedStream, u64)>>,
+    speculative_sem: Arc<Semaphore>,
+    hover_cancel: Mutex<Option<CancellationToken>>,
+    idle_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl AppCore {
@@ -134,8 +161,24 @@ impl AppCore {
             .unwrap_or(ANILIST_GRAPHQL_ENDPOINT);
         let anilist = Arc::new(AniListClient::with_endpoint(Arc::clone(&net), endpoint));
         let dataset = Arc::new(DatasetClient::new(Arc::clone(&net)));
-        let aniliberty = Arc::new(AnilibertyClient::new(Arc::clone(&net)));
-        let kodik = Arc::new(KodikClient::new(Arc::clone(&net)));
+        let aniliberty = Arc::new(AnilibertyClient::with_base_url(
+            Arc::clone(&net),
+            config
+                .aniliberty_base
+                .as_deref()
+                .unwrap_or(ANILIBERTY_API_BASE),
+        ));
+        let kodik = Arc::new(KodikClient::with_bases(
+            Arc::clone(&net),
+            config
+                .kodik_search_base
+                .as_deref()
+                .unwrap_or(KODIK_SEARCH_BASE),
+            config
+                .kodik_player_base
+                .as_deref()
+                .unwrap_or(KODIK_PLAYER_BASE),
+        ));
         let images = Arc::new(ImagePipeline::new(Arc::clone(&blobs), Arc::clone(&net)));
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
 
@@ -153,6 +196,11 @@ impl AppCore {
             detail_ttl_secs: config.detail_ttl_secs,
             search_cancel: Mutex::new(None),
             video_sources: Mutex::new(HashMap::new()),
+            video_sources_flight: Singleflight::new(),
+            resolved_streams: Mutex::new(HashMap::new()),
+            speculative_sem: Arc::new(Semaphore::new(1)),
+            hover_cancel: Mutex::new(None),
+            idle_cancel: Mutex::new(None),
         })
     }
 
@@ -183,6 +231,12 @@ impl AppCore {
 
     fn emit(&self, event: CoreEvent) {
         let _ = self.events_tx.send(event);
+    }
+
+    fn cancel_idle_prefetch(&self) {
+        if let Some(tok) = self.idle_cancel.lock().take() {
+            tok.cancel();
+        }
     }
 }
 
@@ -306,6 +360,31 @@ impl CoreHandle {
                 let _ = self
                     .resolve_stream(media_id, source, &translation_id, episode, quality)
                     .await?;
+            }
+            CoreCommand::PrefetchStream {
+                media_id,
+                source,
+                translation_id,
+                episode,
+                quality,
+            } => {
+                let _ = self
+                    .resolve_stream_inner(
+                        media_id,
+                        source,
+                        &translation_id,
+                        episode,
+                        quality,
+                        false,
+                        &CancellationToken::new(),
+                    )
+                    .await;
+            }
+            CoreCommand::PrefetchMedia(target) => {
+                self.prefetch_media(*target).await;
+            }
+            CoreCommand::IdlePrefetch(targets) => {
+                self.idle_prefetch(&targets).await;
             }
             CoreCommand::SaveWatchPosition {
                 media_id,
@@ -438,6 +517,7 @@ impl CoreHandle {
 
     /// Searches anime, cancelling any previous in-flight search request.
     pub async fn search(&self, filter: SearchFilter) -> Result<SearchResults, CoreError> {
+        self.0.cancel_idle_prefetch();
         let cancel = CancellationToken::new();
         {
             let mut guard = self.0.search_cancel.lock();
@@ -467,6 +547,7 @@ impl CoreHandle {
 
     /// Loads full media details with SQLite SWR caching and dataset Russian title enrichment.
     pub async fn load_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
+        self.0.cancel_idle_prefetch();
         let db = Arc::clone(&self.0.db);
         let cached = tokio::task::spawn_blocking(move || {
             let Some(mut detail) = db.get_media_detail(id)? else {
@@ -495,9 +576,13 @@ impl CoreHandle {
         self.fetch_and_store_detail(id).await
     }
 
-    async fn fetch_and_store_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
-        let cancel = CancellationToken::new();
-        let mut detail = self.0.anilist.fetch_media_detail(id, &cancel).await?;
+    async fn fetch_and_store_detail_inner(
+        &self,
+        id: MediaId,
+        emit_events: bool,
+        cancel: &CancellationToken,
+    ) -> Result<MediaDetail, CoreError> {
+        let mut detail = self.0.anilist.fetch_media_detail(id, cancel).await?;
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
         let ttl = self.0.detail_ttl_secs;
@@ -515,9 +600,16 @@ impl CoreHandle {
         })
         .await??;
 
-        self.0
-            .emit(CoreEvent::MediaLoaded(Box::new(detail.clone())));
+        if emit_events {
+            self.0
+                .emit(CoreEvent::MediaLoaded(Box::new(detail.clone())));
+        }
         Ok(detail)
+    }
+
+    async fn fetch_and_store_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
+        let cancel = CancellationToken::new();
+        self.fetch_and_store_detail_inner(id, true, &cancel).await
     }
 
     /// Synchronizes `animori-data` Russian titles & MAL-AniList mappings into SQLite,
@@ -583,14 +675,55 @@ impl CoreHandle {
         }
     }
 
-    /// Loads available translations and episodes from Aniliberty and Kodik concurrently.
+    /// Loads available translations and episodes from Aniliberty and Kodik concurrently
+    /// with TTL caching, singleflight deduplication, progressive emission, and empty-source filtering.
     pub async fn load_video_sources(
         &self,
         media_id: MediaId,
         mal_id: Option<MalId>,
         title: &str,
     ) -> Result<(), CoreError> {
+        self.0.cancel_idle_prefetch();
+        let cancel = CancellationToken::new();
+        self.load_video_sources_inner(media_id, mal_id, title, true, &cancel)
+            .await
+    }
+
+    async fn load_video_sources_inner(
+        &self,
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        title: &str,
+        emit_events: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_unix_ms();
+        let cached_state = {
+            let cache = self.0.video_sources.lock();
+            cache
+                .get(&media_id)
+                .filter(|s| now_ms.saturating_sub(s.fetched_at_ms) < VIDEO_SOURCES_TTL_MS)
+                .cloned()
+        };
+
+        if let Some(state) = cached_state {
+            if emit_events {
+                let db = Arc::clone(&self.0.db);
+                let positions =
+                    tokio::task::spawn_blocking(move || db.list_watch_positions(media_id)).await??;
+                let (translations, mut episodes) = build_sources_snapshot(&state, None);
+                merge_watch_positions(&mut episodes, &positions);
+                self.0.emit(CoreEvent::VideoSourcesLoaded {
+                    media_id,
+                    translations,
+                    episodes: Box::new(episodes),
+                });
+            }
+            return Ok(());
+        }
+
         let db = Arc::clone(&self.0.db);
+        let title_owned = title.to_owned();
         let (resolved_mal, ru_title, positions) = tokio::task::spawn_blocking(move || {
             let resolved_mal = match mal_id {
                 Some(m) => Some(m),
@@ -602,46 +735,92 @@ impl CoreHandle {
         })
         .await??;
 
-        let search_title = ru_title.as_deref().unwrap_or(title);
-        let cancel = CancellationToken::new();
+        let flight_res = self
+            .0
+            .video_sources_flight
+            .execute(media_id, async {
+                let search_title = ru_title.as_deref().unwrap_or(&title_owned);
+                let alib_fut = self.0.aniliberty.search_releases(search_title, cancel);
+                let kodik_fut = self
+                    .0
+                    .kodik
+                    .search_by_mal_or_title(resolved_mal, &title_owned, cancel);
 
-        let (alib_res, kodik_res) = tokio::join!(
-            self.0.aniliberty.search_releases(search_title, &cancel),
-            self.0
-                .kodik
-                .search_by_mal_or_title(resolved_mal, title, &cancel),
-        );
+                tokio::pin!(alib_fut);
+                tokio::pin!(kodik_fut);
 
-        let aniliberty = alib_res.ok().and_then(|mut list| list.drain(..).next());
-        let kodik = kodik_res.unwrap_or_default();
+                let aniliberty: Option<AnilibertyRelease>;
+                let kodik: Vec<KodikTranslationData>;
+                let mut emitted_first = false;
 
-        let mut translations = Vec::new();
-        let mut active_episodes = EpisodeTable::new();
+                tokio::select! {
+                    alib_res = &mut alib_fut => {
+                        aniliberty = first_non_empty_aniliberty(alib_res);
+                        if emit_events && aniliberty.is_some() {
+                            let partial = VideoSourcesState {
+                                aniliberty: aniliberty.clone(),
+                                kodik: Vec::new(),
+                                fetched_at_ms: now_unix_ms(),
+                            };
+                            let (translations, mut episodes) = build_sources_snapshot(&partial, None);
+                            merge_watch_positions(&mut episodes, &positions);
+                            self.0.emit(CoreEvent::VideoSourcesLoaded {
+                                media_id,
+                                translations,
+                                episodes: Box::new(episodes),
+                            });
+                            emitted_first = true;
+                        }
+                        let kodik_res = kodik_fut.await;
+                        kodik = filter_non_empty_kodik(kodik_res);
+                    }
+                    kodik_res = &mut kodik_fut => {
+                        kodik = filter_non_empty_kodik(kodik_res);
+                        if emit_events && !kodik.is_empty() {
+                            let partial = VideoSourcesState {
+                                aniliberty: None,
+                                kodik: kodik.clone(),
+                                fetched_at_ms: now_unix_ms(),
+                            };
+                            let (translations, mut episodes) = build_sources_snapshot(&partial, None);
+                            merge_watch_positions(&mut episodes, &positions);
+                            self.0.emit(CoreEvent::VideoSourcesLoaded {
+                                media_id,
+                                translations,
+                                episodes: Box::new(episodes),
+                            });
+                            emitted_first = true;
+                        }
+                        let alib_res = alib_fut.await;
+                        aniliberty = first_non_empty_aniliberty(alib_res);
+                    }
+                }
 
-        if let Some(ref rel) = aniliberty {
-            translations.push(rel.to_translation_option());
-            active_episodes = rel.episodes.clone();
-        }
-        for k in &kodik {
-            translations.push(k.option.clone());
-            if active_episodes.is_empty() {
-                active_episodes = k.episodes.clone();
-            }
-        }
+                let final_state = VideoSourcesState {
+                    aniliberty,
+                    kodik,
+                    fetched_at_ms: now_unix_ms(),
+                };
+                {
+                    let mut cache = self.0.video_sources.lock();
+                    cache.insert(media_id, final_state.clone());
+                }
 
-        merge_watch_positions(&mut active_episodes, &positions);
+                if emit_events && (!emitted_first || !final_state.kodik.is_empty() || final_state.aniliberty.is_some()) {
+                    let (translations, mut episodes) = build_sources_snapshot(&final_state, None);
+                    merge_watch_positions(&mut episodes, &positions);
+                    self.0.emit(CoreEvent::VideoSourcesLoaded {
+                        media_id,
+                        translations,
+                        episodes: Box::new(episodes),
+                    });
+                }
 
-        {
-            let mut cache = self.0.video_sources.lock();
-            cache.insert(media_id, VideoSourcesState { aniliberty, kodik });
-        }
+                Ok(())
+            })
+            .await;
 
-        self.0.emit(CoreEvent::VideoSourcesLoaded {
-            media_id,
-            translations: translations.into_boxed_slice(),
-            episodes: Box::new(active_episodes),
-        });
-        Ok(())
+        flight_res.map_err(CoreError::Net)
     }
 
     /// Switches active translation from the cached video sources and re-emits `VideoSourcesLoaded`.
@@ -656,24 +835,7 @@ impl CoreHandle {
             let Some(state) = cache.get(&media_id) else {
                 return Ok(());
             };
-            let mut translations = Vec::new();
-            let mut selected = EpisodeTable::new();
-
-            if let Some(ref rel) = state.aniliberty {
-                translations.push(rel.to_translation_option());
-                if source == VideoSourceKind::Aniliberty
-                    && translation_id == ANILIBERTY_TRANSLATION_ID
-                {
-                    selected = rel.episodes.clone();
-                }
-            }
-            for k in &state.kodik {
-                translations.push(k.option.clone());
-                if source == VideoSourceKind::Kodik && k.option.id.as_str() == translation_id {
-                    selected = k.episodes.clone();
-                }
-            }
-            (translations, selected)
+            build_sources_snapshot(state, Some((source, translation_id)))
         };
 
         let positions = self.0.db.list_watch_positions(media_id)?;
@@ -681,7 +843,7 @@ impl CoreHandle {
 
         self.0.emit(CoreEvent::VideoSourcesLoaded {
             media_id,
-            translations: translations.into_boxed_slice(),
+            translations,
             episodes: Box::new(episodes),
         });
         Ok(())
@@ -696,6 +858,56 @@ impl CoreHandle {
         episode: EpisodeNumber,
         quality: VideoQuality,
     ) -> Result<ResolvedStream, CoreError> {
+        let cancel = CancellationToken::new();
+        self.resolve_stream_inner(
+            media_id,
+            source,
+            translation_id,
+            episode,
+            quality,
+            true,
+            &cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_stream_inner(
+        &self,
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: &str,
+        episode: EpisodeNumber,
+        quality: VideoQuality,
+        emit_events: bool,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedStream, CoreError> {
+        let cache_key: StreamCacheKey = (
+            media_id,
+            source,
+            SmolStr::from(translation_id),
+            episode,
+            quality,
+        );
+        let now_ms = now_unix_ms();
+
+        {
+            let cache = self.0.resolved_streams.lock();
+            if let Some((stream, fetched_at_ms)) = cache.get(&cache_key) {
+                if now_ms.saturating_sub(*fetched_at_ms) < STREAM_TTL_MS {
+                    let cached = stream.clone();
+                    if emit_events {
+                        self.0.emit(CoreEvent::StreamResolved {
+                            media_id,
+                            episode,
+                            stream: Box::new(cached.clone()),
+                        });
+                    }
+                    return Ok(cached);
+                }
+            }
+        }
+
         enum Lookup {
             Aniliberty(Option<ResolvedStream>),
             KodikUrl(Option<Box<str>>),
@@ -708,12 +920,18 @@ impl CoreHandle {
                 VideoSourceKind::Aniliberty => {
                     let stream = state
                         .and_then(|s| s.aniliberty.as_ref())
-                        .and_then(|rel| resolve_aniliberty_stream(&rel.episodes, episode.get(), quality));
+                        .and_then(|rel| {
+                            resolve_aniliberty_stream(&rel.episodes, episode.get(), quality)
+                        });
                     Lookup::Aniliberty(stream)
                 }
                 VideoSourceKind::Kodik => {
                     let link = state
-                        .and_then(|s| s.kodik.iter().find(|k| k.option.id.as_str() == translation_id))
+                        .and_then(|s| {
+                            s.kodik
+                                .iter()
+                                .find(|k| k.option.id.as_str() == translation_id)
+                        })
                         .and_then(|k| {
                             k.episode_links
                                 .iter()
@@ -733,10 +951,9 @@ impl CoreHandle {
                 ))));
             }
             Lookup::KodikUrl(Some(page_url)) => {
-                let cancel = CancellationToken::new();
                 self.0
                     .kodik
-                    .resolve_stream(&page_url, quality, &cancel)
+                    .resolve_stream(&page_url, quality, cancel)
                     .await?
             }
             Lookup::KodikUrl(None) => {
@@ -746,12 +963,125 @@ impl CoreHandle {
             }
         };
 
-        self.0.emit(CoreEvent::StreamResolved {
-            media_id,
-            episode,
-            stream: Box::new(stream.clone()),
-        });
+        {
+            let mut cache = self.0.resolved_streams.lock();
+            if cache.len() >= MAX_CACHED_STREAMS {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(cache_key, (stream.clone(), now_unix_ms()));
+        }
+
+        if emit_events {
+            self.0.emit(CoreEvent::StreamResolved {
+                media_id,
+                episode,
+                stream: Box::new(stream.clone()),
+            });
+        }
         Ok(stream)
+    }
+
+    async fn prefetch_media(&self, target: PrefetchTarget) {
+        let health = self.net_health();
+        if !health.online || health.anilist_rate_limited {
+            return;
+        }
+
+        self.0.cancel_idle_prefetch();
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.0.hover_cancel.lock();
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+
+        let Ok(_permit) = tokio::select! (
+            biased;
+            () = cancel.cancelled() => return,
+            p = self.0.speculative_sem.acquire() => p,
+        ) else {
+            return;
+        };
+
+        self.warm_target(&target, &cancel).await;
+    }
+
+    async fn idle_prefetch(&self, targets: &[PrefetchTarget]) {
+        let health = self.net_health();
+        if !health.online || health.anilist_rate_limited || targets.is_empty() {
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.0.idle_cancel.lock();
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+
+        let Ok(_permit) = tokio::select! (
+            biased;
+            () = cancel.cancelled() => return,
+            p = self.0.speculative_sem.acquire() => p,
+        ) else {
+            return;
+        };
+
+        for target in targets.iter().take(3) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            self.warm_target(target, &cancel).await;
+        }
+    }
+
+    async fn warm_target(&self, target: &PrefetchTarget, cancel: &CancellationToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let db = Arc::clone(&self.0.db);
+        let id = target.media_id;
+        let has_detail = tokio::task::spawn_blocking(move || db.get_media_detail(id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .is_some();
+
+        if !has_detail && !cancel.is_cancelled() {
+            let _ = self.fetch_and_store_detail_inner(id, false, cancel).await;
+        }
+
+        if !cancel.is_cancelled() {
+            let _ = self
+                .load_video_sources_inner(id, target.mal_id, &target.title, false, cancel)
+                .await;
+        }
+
+        if let Some(ref cover_url) = target.cover_url {
+            if !cancel.is_cancelled() {
+                let _ = self
+                    .0
+                    .images
+                    .request_image(
+                        id,
+                        ImageVariant::Cover,
+                        cover_url,
+                        LoadPriority::Background,
+                        cancel,
+                    )
+                    .await;
+            }
+        }
     }
 
     /// Saves episode watch position to SQLite and auto-advances `CollectionEntry.progress`
@@ -956,6 +1286,57 @@ impl CoreHandle {
     pub fn net_health(&self) -> NetHealth {
         self.0.net_health()
     }
+}
+
+fn first_non_empty_aniliberty(
+    res: Result<Vec<AnilibertyRelease>, NetError>,
+) -> Option<AnilibertyRelease> {
+    res.ok()?
+        .into_iter()
+        .find(|rel| !rel.episodes.is_empty())
+}
+
+fn filter_non_empty_kodik(
+    res: Result<Vec<KodikTranslationData>, NetError>,
+) -> Vec<KodikTranslationData> {
+    res.unwrap_or_default()
+        .into_iter()
+        .filter(|k| !k.episodes.is_empty() && k.option.episodes_count > 0)
+        .collect()
+}
+
+fn build_sources_snapshot(
+    state: &VideoSourcesState,
+    selected: Option<(VideoSourceKind, &str)>,
+) -> (Box<[TranslationOption]>, EpisodeTable) {
+    let mut translations = Vec::new();
+    let mut active_episodes = EpisodeTable::new();
+
+    if let Some(ref rel) = state.aniliberty {
+        if !rel.episodes.is_empty() {
+            translations.push(rel.to_translation_option());
+            let is_selected = selected.is_some_and(|(src, id)| {
+                src == VideoSourceKind::Aniliberty && id == ANILIBERTY_TRANSLATION_ID
+            });
+            if is_selected || (selected.is_none() && active_episodes.is_empty()) {
+                active_episodes = rel.episodes.clone();
+            }
+        }
+    }
+
+    for k in &state.kodik {
+        if k.episodes.is_empty() || k.option.episodes_count == 0 {
+            continue;
+        }
+        translations.push(k.option.clone());
+        let is_selected = selected
+            .is_some_and(|(src, id)| src == VideoSourceKind::Kodik && k.option.id.as_str() == id);
+        if is_selected || (selected.is_none() && active_episodes.is_empty()) {
+            active_episodes = k.episodes.clone();
+        }
+    }
+
+    (translations.into_boxed_slice(), active_episodes)
 }
 
 fn merge_watch_positions(episodes: &mut EpisodeTable, positions: &[WatchPosition]) {
@@ -1269,5 +1650,177 @@ mod tests {
         assert_eq!(col.len(), 1);
         assert_eq!(col[0].progress, 2);
         assert_eq!(col[0].status, WatchStatus::Watching);
+    }
+
+    async fn spawn_http_json_mock(body: &'static str, hits: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn empty_video_sources_are_filtered_and_cache_hits_on_repeat() {
+        let dir = tempdir().unwrap();
+        let alib_hits = Arc::new(AtomicUsize::new(0));
+        let kodik_hits = Arc::new(AtomicUsize::new(0));
+
+        // Aniliberty returns empty episodes; Kodik returns 1 empty + 1 non-empty translation.
+        let alib_body = r#"[{"id":1,"alias":"empty","name":{"main":"Empty"},"episodes":[]}]"#;
+        let kodik_body = r#"{"results":[
+            {"translation":{"id":10,"title":"EmptyDub"},"episodes_count":0,"seasons":{}},
+            {"translation":{"id":20,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"https://kodik.info/s/1"}}}}
+        ]}"#;
+
+        let alib_base = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+        let kodik_base = spawn_http_json_mock(kodik_body, Arc::clone(&kodik_hits)).await;
+
+        let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+        cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+        cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+
+        let id = MediaId::try_from(154587u32).unwrap();
+        let mut rx = handle.subscribe();
+        handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+        let mut last_translations = None;
+        while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(100)).await {
+            if let CoreEvent::VideoSourcesLoaded { translations, .. } = ev {
+                last_translations = Some(translations);
+            }
+        }
+        let translations = last_translations.expect("expected VideoSourcesLoaded");
+        assert_eq!(translations.len(), 1);
+        assert_eq!(translations[0].id, "20");
+        assert_eq!(translations[0].title, "AniDUB");
+        assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(kodik_hits.load(Ordering::SeqCst), 1);
+
+        // Repeat call must serve from TTL cache without hitting HTTP servers again.
+        handle.load_video_sources(id, None, "Frieren").await.unwrap();
+        assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(kodik_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn prefetch_stream_warms_cache_silently_for_resolve_stream() {
+        let dir = tempdir().unwrap();
+        let alib_hits = Arc::new(AtomicUsize::new(0));
+        let alib_body = r#"[{"id":1,"alias":"frieren","name":{"main":"Frieren"},"episodes":[{"ordinal":1,"name":"Ep 1","duration":1440,"hls_720":"https://cache.libria.fun/1/720.m3u8"}]}]"#;
+        let kodik_body = r#"{"results":[]}"#;
+
+        let alib_base = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+        let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+
+        let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+        cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+        cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+
+        let id = MediaId::try_from(154587u32).unwrap();
+        let ep1 = EpisodeNumber::try_from(1u16).unwrap();
+        handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+        let mut rx = handle.subscribe();
+        // Drain VideoSourcesLoaded
+        while recv_event_timeout(&mut rx, Duration::from_millis(50))
+            .await
+            .is_some()
+        {}
+
+        // PrefetchStream must NOT emit StreamResolved.
+        handle
+            .execute(CoreCommand::PrefetchStream {
+                media_id: id,
+                source: VideoSourceKind::Aniliberty,
+                translation_id: SmolStr::new_static(ANILIBERTY_TRANSLATION_ID),
+                episode: ep1,
+                quality: VideoQuality::Q720,
+            })
+            .await
+            .unwrap();
+        assert!(recv_event_timeout(&mut rx, Duration::from_millis(50))
+            .await
+            .is_none());
+
+        // Subsequent resolve_stream hits cache and emits StreamResolved.
+        let stream = handle
+            .resolve_stream(
+                id,
+                VideoSourceKind::Aniliberty,
+                ANILIBERTY_TRANSLATION_ID,
+                ep1,
+                VideoQuality::Q720,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.url.as_str(), "https://cache.libria.fun/1/720.m3u8");
+        assert!(matches!(
+            recv_event_timeout(&mut rx, Duration::from_millis(50)).await,
+            Some(CoreEvent::StreamResolved { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn prefetch_media_warms_silently_and_cancels_idle_prefetch() {
+        let dir = tempdir().unwrap();
+        let detail_body = r#"{"data":{"Media":{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/s.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV","bannerImage":null,"description":"Desc","studios":{"nodes":[{"name":"Madhouse"}]},"tags":[],"duration":24,"season":"FALL","isAdult":false}}}"#;
+        let anilist_hits = Arc::new(AtomicUsize::new(0));
+        let anilist_url = spawn_http_json_mock(detail_body, Arc::clone(&anilist_hits)).await;
+        let alib_base = spawn_http_json_mock(r#"[]"#, Arc::new(AtomicUsize::new(0))).await;
+        let kodik_base =
+            spawn_http_json_mock(r#"{"results":[]}"#, Arc::new(AtomicUsize::new(0))).await;
+
+        let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+        cfg.anilist_endpoint = Some(anilist_url.into_boxed_str());
+        cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+        cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+
+        let id = MediaId::try_from(154587u32).unwrap();
+        let mut rx = handle.subscribe();
+
+        // Start IdlePrefetch, then immediately trigger PrefetchMedia which cancels idle_cancel.
+        let idle_target = PrefetchTarget {
+            media_id: MediaId::try_from(999u32).unwrap(),
+            mal_id: None,
+            title: SmolStr::new_static("Other"),
+            cover_url: None,
+        };
+        handle.dispatch(CoreCommand::IdlePrefetch(Box::new([idle_target])));
+        handle
+            .execute(CoreCommand::PrefetchMedia(Box::new(PrefetchTarget {
+                media_id: id,
+                mal_id: None,
+                title: SmolStr::new_static("Frieren"),
+                cover_url: None,
+            })))
+            .await
+            .unwrap();
+
+        // Detail must be warmed in SQLite, and NO MediaLoaded / VideoSourcesLoaded events emitted.
+        assert!(handle.inner().db().get_media_detail(id).unwrap().is_some());
+        assert!(recv_event_timeout(&mut rx, Duration::from_millis(50))
+            .await
+            .is_none());
     }
 }

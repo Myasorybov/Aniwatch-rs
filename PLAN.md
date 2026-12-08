@@ -60,6 +60,7 @@
 ## Phase 4: Video Sources & Playback
 - [x] Implement Aniliberty API client & release matcher in `aniwatch-net` / `aniwatch-core`
 - [x] Implement Kodik client with safe HTTPS/SSRF-guarded stream URL resolution and translation selection
+- [x] Implement progressive video sources (`tokio::select!`), strict empty-source hiding, TTL stream cache + `PrefetchStream`, and speculative hover (`120ms`) / idle (`1000ms`) preloading
 - [ ] Implement AnimeThemes client (OP/ED video themes)
 - [x] Implement Desktop playback integration (`MpvController` UNIX socket JSON IPC with 2s position polling & status bar)
 - [x] Implement watch progress & episode tracking in SQLite (`watch_positions`, auto-mark watched at >=85% and advance `CollectionEntry.progress`)

@@ -5,7 +5,8 @@ use aniwatch_core::CoreCommand;
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
-    CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority, MediaDetail, MediaId, WatchStatus,
+    CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority, MediaDetail, MediaId, SafeImageUrl,
+    WatchStatus,
 };
 use gpui::{
     Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
@@ -18,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::player::MpvLaunchRequest;
 use crate::runtime::{CoreBridge, ImageDecodeRequest};
 use crate::theme::Theme;
+use crate::views::card::CardSelected;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DetailBack;
@@ -38,6 +40,7 @@ pub struct DetailView {
 
     // Watch panel state
     sources_loading: bool,
+    sources_dispatched_for: Option<MediaId>,
     translations: Vec<TranslationOption>,
     episodes: EpisodeTable,
     selected_source: VideoSourceKind,
@@ -64,6 +67,7 @@ impl DetailView {
             edit_progress: 0,
             in_collection: false,
             sources_loading: false,
+            sources_dispatched_for: None,
             translations: Vec::new(),
             episodes: EpisodeTable::new(),
             selected_source: VideoSourceKind::Aniliberty,
@@ -86,19 +90,20 @@ impl DetailView {
         }
     }
 
-    pub fn open_media(&mut self, media_id: MediaId, cx: &mut Context<Self>) {
+    pub fn open_media(&mut self, req: CardSelected, cx: &mut Context<Self>) {
         self.cancel_pending();
-        self.loading_id = Some(media_id);
+        self.loading_id = Some(req.media_id);
         self.detail = None;
         self.poster = None;
         self.translations.clear();
         self.episodes = EpisodeTable::new();
         self.selected_translation = None;
         self.sources_loading = true;
+        self.sources_dispatched_for = Some(req.media_id);
         self.selected_episode = 1;
 
         if let Ok(entries) = self.bridge.core().list_collection() {
-            if let Some(existing) = entries.into_iter().find(|e| e.media_id == media_id) {
+            if let Some(existing) = entries.into_iter().find(|e| e.media_id == req.media_id) {
                 self.edit_status = existing.status;
                 self.edit_progress = existing.progress;
                 self.in_collection = true;
@@ -109,47 +114,33 @@ impl DetailView {
                 self.in_collection = false;
             }
         }
-        self.bridge.dispatch(CoreCommand::LoadDetail(media_id));
+
+        self.bridge.dispatch(CoreCommand::LoadDetail(req.media_id));
+        if !req.title.is_empty() {
+            self.bridge.dispatch(CoreCommand::LoadVideoSources {
+                media_id: req.media_id,
+                mal_id: req.mal_id,
+                title: req.title,
+            });
+        } else {
+            self.sources_dispatched_for = None;
+        }
+        if let Some(cover_url) = req.cover_url {
+            self.spawn_cover_decode(req.media_id, ImageVariant::Cover, cover_url, cx);
+        }
         cx.notify();
     }
 
-    pub fn apply_detail(&mut self, detail: &MediaDetail, cx: &mut Context<Self>) {
-        self.loading_id = None;
-        self.detail = Some(detail.clone());
-        if !self.in_collection {
-            if let Some(status) = detail.card.watch_status {
-                self.edit_status = status;
-            }
-        }
-
-        self.sources_loading = true;
-        self.bridge.dispatch(CoreCommand::LoadVideoSources {
-            media_id: detail.card.id,
-            mal_id: detail.card.mal_id,
-            title: detail.card.title.clone(),
-        });
-
-        let Some((variant, url)) = detail
-            .card
-            .cover_url
-            .clone()
-            .map(|u| (ImageVariant::Cover, u))
-            .or_else(|| {
-                detail
-                    .card
-                    .thumb_url
-                    .clone()
-                    .map(|u| (ImageVariant::Thumb, u))
-            })
-        else {
-            cx.notify();
-            return;
-        };
-
+    fn spawn_cover_decode(
+        &mut self,
+        media_id: MediaId,
+        variant: ImageVariant,
+        url: SafeImageUrl,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending();
         let cancel = CancellationToken::new();
         self.cancel_token = Some(cancel.clone());
-        let media_id = detail.card.id;
         let bridge = self.bridge.clone();
         let cache = bridge.image_cache().clone();
 
@@ -175,8 +166,51 @@ impl DetailView {
                     view.cancel_token = None;
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |view, _cx| {
+                    view.decode_task = None;
+                    view.cancel_token = None;
+                });
             }
         }));
+    }
+
+    pub fn apply_detail(&mut self, detail: &MediaDetail, cx: &mut Context<Self>) {
+        self.loading_id = None;
+        self.detail = Some(detail.clone());
+        if !self.in_collection {
+            if let Some(status) = detail.card.watch_status {
+                self.edit_status = status;
+            }
+        }
+
+        if self.sources_dispatched_for != Some(detail.card.id) {
+            self.sources_loading = true;
+            self.sources_dispatched_for = Some(detail.card.id);
+            self.bridge.dispatch(CoreCommand::LoadVideoSources {
+                media_id: detail.card.id,
+                mal_id: detail.card.mal_id,
+                title: detail.card.title.clone(),
+            });
+        }
+
+        if self.poster.is_none() && self.decode_task.is_none() {
+            if let Some((variant, url)) = detail
+                .card
+                .cover_url
+                .clone()
+                .map(|u| (ImageVariant::Cover, u))
+                .or_else(|| {
+                    detail
+                        .card
+                        .thumb_url
+                        .clone()
+                        .map(|u| (ImageVariant::Thumb, u))
+                })
+            {
+                self.spawn_cover_decode(detail.card.id, variant, url, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -221,7 +255,32 @@ impl DetailView {
         {
             self.selected_episode = self.episodes.numbers[0];
         }
+        self.prefetch_selected_stream();
         cx.notify();
+    }
+
+    fn prefetch_selected_stream(&self) {
+        let Some(media_id) = self
+            .detail
+            .as_ref()
+            .map(|d| d.card.id)
+            .or(self.loading_id)
+        else {
+            return;
+        };
+        let Some(tr_id) = &self.selected_translation else {
+            return;
+        };
+        let Ok(ep) = EpisodeNumber::try_from(self.selected_episode) else {
+            return;
+        };
+        self.bridge.dispatch(CoreCommand::PrefetchStream {
+            media_id,
+            source: self.selected_source,
+            translation_id: tr_id.clone(),
+            episode: ep,
+            quality: self.selected_quality,
+        });
     }
 
     pub fn apply_resolved_stream(
@@ -461,35 +520,48 @@ impl Render for DetailView {
             .map_or_else(|| "?".to_owned(), |e| e.to_string());
         let title_str = SharedString::from(display_detail_title(detail, self.prefer_russian).to_owned());
 
-        // Watch panel controls
-        let source_tabs = [
-            (VideoSourceKind::Aniliberty, "Aniliberty"),
-            (VideoSourceKind::Kodik, "Kodik"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (kind, label))| {
-            let active = self.selected_source == kind;
-            div()
-                .id(("src-tab", idx))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .bg(if active {
-                    theme.accent_muted
-                } else {
-                    theme.bg_surface
-                })
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.text_primary)
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.select_source(kind, cx);
-                }))
-                .child(label)
-        });
+        // Watch panel controls: build source tabs dynamically only for sources with episodes_count > 0.
+        let mut available_sources: Vec<(VideoSourceKind, &'static str)> = Vec::with_capacity(2);
+        if self
+            .translations
+            .iter()
+            .any(|t| t.kind == VideoSourceKind::Aniliberty && t.episodes_count > 0)
+        {
+            available_sources.push((VideoSourceKind::Aniliberty, "Aniliberty"));
+        }
+        if self
+            .translations
+            .iter()
+            .any(|t| t.kind == VideoSourceKind::Kodik && t.episodes_count > 0)
+        {
+            available_sources.push((VideoSourceKind::Kodik, "Kodik"));
+        }
+
+        let source_tabs = available_sources
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (kind, label))| {
+                let active = self.selected_source == kind;
+                div()
+                    .id(("src-tab", idx))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent_muted
+                    } else {
+                        theme.bg_surface
+                    })
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.select_source(kind, cx);
+                    }))
+                    .child(label)
+            });
 
         let tr_chips: Vec<_> = self
             .translations
@@ -548,6 +620,7 @@ impl Render for DetailView {
                 .text_color(theme.text_primary)
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.selected_quality = q;
+                    this.prefetch_selected_stream();
                     cx.notify();
                 }))
                 .child(label)
@@ -571,18 +644,30 @@ impl Render for DetailView {
         };
 
         let selected_ep = self.selected_episode;
-        let episodes_body = if self.sources_loading && self.episodes.is_empty() {
+        let episodes_body = if self.sources_loading && self.translations.is_empty() {
             div()
                 .p(px(12.0))
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child("Loading video sources...")
+                .child("Поиск озвучек...")
+        } else if !self.sources_loading && self.translations.is_empty() {
+            div()
+                .p(px(12.0))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("Озвучки не найдены")
+        } else if self.sources_loading && self.episodes.is_empty() {
+            div()
+                .p(px(12.0))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("Поиск серий...")
         } else if self.episodes.is_empty() {
             div()
                 .p(px(12.0))
                 .text_xs()
                 .text_color(theme.text_muted)
-                .child("No episodes found for selected source.")
+                .child("Серии не найдены")
         } else {
             let ep_count = self.episodes.len();
             let scroll = self.episodes_scroll.clone();

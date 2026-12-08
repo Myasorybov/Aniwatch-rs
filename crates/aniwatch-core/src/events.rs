@@ -18,6 +18,15 @@ pub struct ImageTarget {
     pub banner_url: Option<SafeImageUrl>,
 }
 
+/// Target for speculative hover or idle preloading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchTarget {
+    pub media_id: MediaId,
+    pub mal_id: Option<MalId>,
+    pub title: SmolStr,
+    pub cover_url: Option<SafeImageUrl>,
+}
+
 /// Commands dispatched from UI / FFI into [`crate::AppCore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreCommand {
@@ -58,6 +67,15 @@ pub enum CoreCommand {
         episode: EpisodeNumber,
         quality: VideoQuality,
     },
+    PrefetchStream {
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: SmolStr,
+        episode: EpisodeNumber,
+        quality: VideoQuality,
+    },
+    PrefetchMedia(Box<PrefetchTarget>),
+    IdlePrefetch(Box<[PrefetchTarget]>),
     SaveWatchPosition {
         media_id: MediaId,
         episode: EpisodeNumber,

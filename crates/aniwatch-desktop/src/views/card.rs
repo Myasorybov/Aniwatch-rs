@@ -1,14 +1,20 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use aniwatch_core::ImageTarget;
+use aniwatch_core::events::PrefetchTarget;
+use aniwatch_core::CoreCommand;
 use aniwatch_types::soa::MediaCardRef;
-use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaFormat, MediaId};
+use aniwatch_types::{
+    ImageId, ImageKey, ImageVariant, LoadPriority, MalId, MediaFormat, MediaId, SafeImageUrl,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
     Window, div, img, px,
 };
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::DecodedImageKey;
@@ -17,13 +23,21 @@ use crate::theme::Theme;
 
 const CARD_DECODE_WIDTH: u16 = 352;
 const CARD_DECODE_HEIGHT: u16 = 480;
+const HOVER_PREFETCH_DEBOUNCE_MS: u64 = 120;
 
-#[derive(Clone, Copy, Debug)]
-pub struct CardSelected(pub MediaId);
+#[derive(Clone, Debug)]
+pub struct CardSelected {
+    pub media_id: MediaId,
+    pub mal_id: Option<MalId>,
+    pub title: SmolStr,
+    pub cover_url: Option<SafeImageUrl>,
+}
 
 /// Fine-grained card entity so poster decode / hover updates notify only this card.
 pub struct MediaCardView {
     pub id: MediaId,
+    mal_id: Option<MalId>,
+    raw_title: SmolStr,
     title: SharedString,
     format_badge: SharedString,
     score_badge: Option<SharedString>,
@@ -31,7 +45,9 @@ pub struct MediaCardView {
     image_target: ImageTarget,
     poster: Option<Arc<RenderImage>>,
     decode_task: Option<Task<()>>,
+    hover_prefetch_task: Option<Task<()>>,
     cancel_token: Option<CancellationToken>,
+    bridge: CoreBridge,
     theme: Theme,
 }
 
@@ -39,10 +55,17 @@ impl EventEmitter<CardSelected> for MediaCardView {}
 
 impl MediaCardView {
     #[must_use]
-    pub fn from_ref(card: MediaCardRef<'_>, prefer_russian: bool, theme: Theme) -> Self {
+    pub fn from_ref(
+        card: MediaCardRef<'_>,
+        prefer_russian: bool,
+        bridge: CoreBridge,
+        theme: Theme,
+    ) -> Self {
         let display_title = card.display_title(prefer_russian);
         Self {
             id: card.id,
+            mal_id: card.mal_id,
+            raw_title: SmolStr::new(card.title),
             title: SharedString::from(display_title.to_owned()),
             format_badge: format_label(card.format),
             score_badge: card
@@ -59,7 +82,9 @@ impl MediaCardView {
             },
             poster: None,
             decode_task: None,
+            hover_prefetch_task: None,
             cancel_token: None,
+            bridge,
             theme,
         }
     }
@@ -163,6 +188,17 @@ impl MediaCardView {
             token.cancel();
         }
         self.decode_task = None;
+        self.hover_prefetch_task = None;
+    }
+
+    fn dispatch_hover_prefetch(&self) {
+        self.bridge
+            .dispatch(CoreCommand::PrefetchMedia(Box::new(PrefetchTarget {
+                media_id: self.id,
+                mal_id: self.mal_id,
+                title: self.raw_title.clone(),
+                cover_url: self.image_target.cover_url.clone(),
+            })));
     }
 }
 
@@ -208,8 +244,28 @@ impl Render for MediaCardView {
             .cursor_pointer()
             .flex()
             .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, _win, cx| {
+                if *hovered {
+                    this.hover_prefetch_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(HOVER_PREFETCH_DEBOUNCE_MS))
+                            .await;
+                        let _ = this.update(cx, |card, _cx| {
+                            card.dispatch_hover_prefetch();
+                        });
+                    }));
+                } else {
+                    this.hover_prefetch_task = None;
+                }
+            }))
             .on_click(cx.listener(|this, _event, _window, cx| {
-                cx.emit(CardSelected(this.id));
+                this.hover_prefetch_task = None;
+                cx.emit(CardSelected {
+                    media_id: this.id,
+                    mal_id: this.mal_id,
+                    title: this.raw_title.clone(),
+                    cover_url: this.image_target.cover_url.clone(),
+                });
             }))
             .child(cover)
             .child(

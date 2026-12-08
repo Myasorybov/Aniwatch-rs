@@ -83,11 +83,13 @@ impl CatalogView {
         let mut cards = Vec::with_capacity(results.cards.len());
         for idx in 0..results.cards.len() {
             if let Some(row) = results.cards.get(idx) {
-                let entity = cx.new(|_| MediaCardView::from_ref(row, prefer_russian, theme));
+                let bridge_clone = self.bridge.clone();
+                let entity =
+                    cx.new(|_| MediaCardView::from_ref(row, prefer_russian, bridge_clone, theme));
                 subscriptions.push(cx.subscribe(
                     &entity,
                     |_this, _emitter, event: &CardSelected, cx| {
-                        cx.emit(*event);
+                        cx.emit(event.clone());
                     },
                 ));
                 cards.push(entity);
