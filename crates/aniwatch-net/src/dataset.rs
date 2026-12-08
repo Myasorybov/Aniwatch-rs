@@ -247,15 +247,17 @@ pub fn decode_titles_json(json_bytes: &[u8]) -> Result<Vec<(u32, SmolStr)>, NetE
     struct Row<'a> {
         id: u32,
         #[serde(default, borrow)]
-        russian: Cow<'a, str>,
+        russian: Option<Cow<'a, str>>,
     }
 
     let parsed: Payload<'_> = serde_json::from_slice(json_bytes)?;
     let mut out = Vec::with_capacity(parsed.titles.len());
     for row in parsed.titles {
-        let ru = row.russian.trim();
-        if row.id > 0 && !ru.is_empty() {
-            out.push((row.id, SmolStr::from(ru)));
+        if let Some(raw_ru) = row.russian {
+            let ru = raw_ru.trim();
+            if row.id > 0 && !ru.is_empty() {
+                out.push((row.id, SmolStr::from(ru)));
+            }
         }
     }
     Ok(out)
@@ -297,7 +299,8 @@ mod tests {
           "count": 2,
           "titles": [
             { "id": 52991, "name": "Sousou no Frieren", "russian": "Провожающая в последний путь Фрирен", "kind": "tv" },
-            { "id": 1, "name": "Cowboy Bebop", "russian": "", "kind": "tv" }
+            { "id": 1, "name": "Cowboy Bebop", "russian": "", "kind": "tv" },
+            { "id": 2, "name": "Null Title", "russian": null, "kind": "tv" }
           ]
         }"#
         .as_bytes();

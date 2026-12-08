@@ -146,41 +146,51 @@ impl HomeView {
         }
         self.last_viewport = Some(range);
 
-        let mut visible_targets: Vec<ImageTarget> = Vec::with_capacity(visible_end - visible_start);
-        for (idx, card) in shelf.cards.iter().enumerate() {
-            if idx >= visible_start && idx < visible_end {
-                card.update(cx, |c, cx| {
-                    c.ensure_poster(&self.bridge, LoadPriority::Visible, cx);
-                });
-                visible_targets.push(ImageTarget {
-                    media_id: shelf.table.ids[idx],
-                    thumb_url: shelf.table.thumb_urls[idx].clone(),
-                    cover_url: shelf.table.cover_urls[idx].clone(),
-                    banner_url: None,
-                });
-            } else if (idx >= preload_start && idx < visible_start)
-                || (idx >= visible_end && idx < preload_end)
-            {
-                card.update(cx, |c, cx| {
-                    c.ensure_poster(&self.bridge, LoadPriority::Preload, cx);
-                });
-            } else {
-                card.update(cx, |c, _| c.cancel_pending());
-            }
-        }
+        let active_shelf = self.active_shelf;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let Some(shelf) = this.shelves.get(active_shelf) else {
+                    return;
+                };
+                let mut visible_targets: Vec<ImageTarget> =
+                    Vec::with_capacity(visible_end.saturating_sub(visible_start));
+                for (idx, card) in shelf.cards.iter().enumerate() {
+                    if idx >= visible_start && idx < visible_end {
+                        card.update(cx, |c, cx| {
+                            c.ensure_poster(&this.bridge, LoadPriority::Visible, cx);
+                        });
+                        visible_targets.push(ImageTarget {
+                            media_id: shelf.table.ids[idx],
+                            thumb_url: shelf.table.thumb_urls[idx].clone(),
+                            cover_url: shelf.table.cover_urls[idx].clone(),
+                            banner_url: None,
+                        });
+                    } else if (idx >= preload_start && idx < visible_start)
+                        || (idx >= visible_end && idx < preload_end)
+                    {
+                        card.update(cx, |c, cx| {
+                            c.ensure_poster(&this.bridge, LoadPriority::Preload, cx);
+                        });
+                    } else {
+                        card.update(cx, |c, _| c.cancel_pending());
+                    }
+                }
 
-        let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
-            .filter(|&idx| idx < visible_start || idx >= visible_end)
-            .map(|idx| ImageTarget {
-                media_id: shelf.table.ids[idx],
-                thumb_url: shelf.table.thumb_urls[idx].clone(),
-                cover_url: shelf.table.cover_urls[idx].clone(),
-                banner_url: None,
-            })
-            .collect();
+                let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
+                    .filter(|&idx| idx < visible_start || idx >= visible_end)
+                    .map(|idx| ImageTarget {
+                        media_id: shelf.table.ids[idx],
+                        thumb_url: shelf.table.thumb_urls[idx].clone(),
+                        cover_url: shelf.table.cover_urls[idx].clone(),
+                        banner_url: None,
+                    })
+                    .collect();
 
-        self.bridge
-            .update_viewport(range, &visible_targets, &preload_targets);
+                this.bridge
+                    .update_viewport(range, &visible_targets, &preload_targets);
+            });
+        });
     }
 }
 
@@ -282,31 +292,40 @@ impl Render for HomeView {
             } else {
                 let row_count = shelf.cards.len().div_ceil(GRID_COLUMNS);
                 let scroll_handle = self.scroll_handle.clone();
-                div().flex_1().h_full().px(px(16.0)).pb(px(16.0)).child(
-                    uniform_list(
-                        ("home-grid", active_idx),
-                        row_count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
-                            this.report_viewport(range.clone(), cx);
-                            let Some(shelf) = this.shelves.get(this.active_shelf) else {
-                                return Vec::new();
-                            };
-                            range
-                                .map(|row_idx| {
-                                    let start = row_idx * GRID_COLUMNS;
-                                    let end = (start + GRID_COLUMNS).min(shelf.cards.len());
-                                    div()
-                                        .flex()
-                                        .gap(px(12.0))
-                                        .pb(px(12.0))
-                                        .children(shelf.cards[start..end].iter().cloned())
-                                })
-                                .collect()
-                        }),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(16.0))
+                    .pb(px(16.0))
+                    .child(
+                        uniform_list(
+                            ("home-grid", active_idx),
+                            row_count,
+                            cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
+                                this.report_viewport(range.clone(), cx);
+                                let Some(shelf) = this.shelves.get(this.active_shelf) else {
+                                    return Vec::new();
+                                };
+                                range
+                                    .map(|row_idx| {
+                                        let start = row_idx * GRID_COLUMNS;
+                                        let end = (start + GRID_COLUMNS).min(shelf.cards.len());
+                                        div()
+                                            .w_full()
+                                            .h(px(324.0))
+                                            .flex()
+                                            .gap(px(12.0))
+                                            .pb(px(12.0))
+                                            .children(shelf.cards[start..end].iter().cloned())
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(scroll_handle)
+                        .size_full(),
                     )
-                    .track_scroll(scroll_handle)
-                    .size_full(),
-                )
             }
         } else {
             div()
@@ -320,10 +339,11 @@ impl Render for HomeView {
         };
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .child(header)
             .when(true, |el| el.child(body))
     }

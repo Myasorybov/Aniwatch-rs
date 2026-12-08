@@ -92,12 +92,8 @@ impl CoreBridge {
 
     /// Dispatches a command onto the background Tokio runtime without blocking the UI thread.
     pub fn dispatch(&self, cmd: CoreCommand) {
-        let core = self.core.clone();
-        self.runtime.spawn(async move {
-            if let Err(err) = core.execute(cmd).await {
-                tracing::warn!(error = %err, "core command failed");
-            }
-        });
+        let _guard = self.runtime.enter();
+        self.core.dispatch(cmd);
     }
 
     pub fn update_viewport(
@@ -106,6 +102,7 @@ impl CoreBridge {
         visible: &[ImageTarget],
         preload: &[ImageTarget],
     ) {
+        let _guard = self.runtime.enter();
         self.core.update_viewport(range, visible, preload);
     }
 
@@ -169,4 +166,45 @@ fn default_data_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("aniwatch")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use aniwatch_types::{MediaId, SafeImageUrl};
+
+    use super::*;
+
+    #[test]
+    fn update_viewport_entered_from_std_thread_does_not_panic() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let tmp = std::env::temp_dir().join(format!("aniwatch-rt-test-{}", std::process::id()));
+        let core = CoreHandle::new(&CoreConfig::in_memory(tmp.clone())).expect("core handle");
+
+        let range = ViewportRange::new(0, 0, 4, 0, 8).expect("valid range");
+        let target = ImageTarget {
+            media_id: MediaId::new(NonZeroU32::new(1).unwrap()),
+            thumb_url: Some(
+                SafeImageUrl::try_from("https://s4.anilist.co/file/anilistcdn/media/anime/small/1.jpg".to_owned())
+                    .unwrap(),
+            ),
+            cover_url: None,
+            banner_url: None,
+        };
+
+        // Calling from a plain std thread (like GPUI's UI thread) with runtime.enter() must not panic.
+        std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            core.update_viewport(range, &[target], &[]);
+        })
+        .join()
+        .expect("std thread panicked");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

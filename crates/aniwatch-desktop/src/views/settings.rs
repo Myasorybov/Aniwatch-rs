@@ -192,12 +192,13 @@ impl Render for SettingsView {
         });
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .p(px(24.0))
             .flex()
             .flex_col()
             .gap(px(16.0))
+            .overflow_hidden()
             .child(
                 div()
                     .text_lg()

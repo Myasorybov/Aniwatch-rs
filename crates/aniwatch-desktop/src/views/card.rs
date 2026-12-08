@@ -199,6 +199,7 @@ impl Render for MediaCardView {
         div()
             .id(("media-card", usize::try_from(self.id.get()).unwrap_or(0)))
             .w(px(176.0))
+            .h(px(312.0))
             .bg(theme.bg_surface)
             .border_1()
             .border_color(theme.border)

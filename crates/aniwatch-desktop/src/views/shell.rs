@@ -195,22 +195,35 @@ impl ShellView {
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::HomeUpdated(snapshot) => {
+                let mut notify_shell = self.last_error.take().is_some();
                 if self.net_health != snapshot.net_health {
                     self.net_health = snapshot.net_health;
+                    notify_shell = true;
+                }
+                if notify_shell {
                     cx.notify();
                 }
                 let prefer_russian = self.prefer_russian;
-                self.calendar_view
-                    .update(cx, |v, cx| v.set_airing(snapshot.airing.clone(), prefer_russian, cx));
+                if !snapshot.airing.is_empty() {
+                    self.calendar_view.update(cx, |v, cx| {
+                        v.set_airing(snapshot.airing.clone(), prefer_russian, cx)
+                    });
+                }
                 self.home_view
                     .update(cx, |v, cx| v.apply_snapshot(&snapshot, prefer_russian, cx));
             }
             CoreEvent::SearchLoaded(results) => {
+                if self.last_error.take().is_some() {
+                    cx.notify();
+                }
                 let prefer_russian = self.prefer_russian;
                 self.catalog_view
                     .update(cx, |v, cx| v.apply_results(&results, prefer_russian, cx));
             }
             CoreEvent::MediaLoaded(detail) => {
+                if self.last_error.take().is_some() {
+                    cx.notify();
+                }
                 self.detail_view
                     .update(cx, |v, cx| v.apply_detail(&detail, cx));
             }
@@ -641,7 +654,14 @@ impl Render for ShellView {
                     .flex()
                     .flex_col()
                     .child(self.render_topbar(cx))
-                    .child(self.render_content())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(self.render_content()),
+                    )
                     .when_some(self.render_now_playing(cx), |el, bar| el.child(bar)),
             )
     }

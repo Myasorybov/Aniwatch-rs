@@ -192,41 +192,47 @@ impl CatalogView {
         }
         self.last_viewport = Some(range);
 
-        let mut visible_targets: Vec<ImageTarget> = Vec::with_capacity(visible_end - visible_start);
-        for (idx, card) in self.cards.iter().enumerate() {
-            if idx >= visible_start && idx < visible_end {
-                card.update(cx, |c, cx| {
-                    c.ensure_poster(&self.bridge, LoadPriority::Visible, cx);
-                });
-                visible_targets.push(ImageTarget {
-                    media_id: self.table.ids[idx],
-                    thumb_url: self.table.thumb_urls[idx].clone(),
-                    cover_url: self.table.cover_urls[idx].clone(),
-                    banner_url: None,
-                });
-            } else if (idx >= preload_start && idx < visible_start)
-                || (idx >= visible_end && idx < preload_end)
-            {
-                card.update(cx, |c, cx| {
-                    c.ensure_poster(&self.bridge, LoadPriority::Preload, cx);
-                });
-            } else {
-                card.update(cx, |c, _| c.cancel_pending());
-            }
-        }
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let mut visible_targets: Vec<ImageTarget> =
+                    Vec::with_capacity(visible_end.saturating_sub(visible_start));
+                for (idx, card) in this.cards.iter().enumerate() {
+                    if idx >= visible_start && idx < visible_end {
+                        card.update(cx, |c, cx| {
+                            c.ensure_poster(&this.bridge, LoadPriority::Visible, cx);
+                        });
+                        visible_targets.push(ImageTarget {
+                            media_id: this.table.ids[idx],
+                            thumb_url: this.table.thumb_urls[idx].clone(),
+                            cover_url: this.table.cover_urls[idx].clone(),
+                            banner_url: None,
+                        });
+                    } else if (idx >= preload_start && idx < visible_start)
+                        || (idx >= visible_end && idx < preload_end)
+                    {
+                        card.update(cx, |c, cx| {
+                            c.ensure_poster(&this.bridge, LoadPriority::Preload, cx);
+                        });
+                    } else {
+                        card.update(cx, |c, _| c.cancel_pending());
+                    }
+                }
 
-        let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
-            .filter(|&idx| idx < visible_start || idx >= visible_end)
-            .map(|idx| ImageTarget {
-                media_id: self.table.ids[idx],
-                thumb_url: self.table.thumb_urls[idx].clone(),
-                cover_url: self.table.cover_urls[idx].clone(),
-                banner_url: None,
-            })
-            .collect();
+                let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
+                    .filter(|&idx| idx < visible_start || idx >= visible_end)
+                    .map(|idx| ImageTarget {
+                        media_id: this.table.ids[idx],
+                        thumb_url: this.table.thumb_urls[idx].clone(),
+                        cover_url: this.table.cover_urls[idx].clone(),
+                        banner_url: None,
+                    })
+                    .collect();
 
-        self.bridge
-            .update_viewport(range, &visible_targets, &preload_targets);
+                this.bridge
+                    .update_viewport(range, &visible_targets, &preload_targets);
+            });
+        });
     }
 }
 
@@ -356,35 +362,45 @@ impl Render for CatalogView {
         } else {
             let row_count = self.cards.len().div_ceil(GRID_COLUMNS);
             let scroll_handle = self.scroll_handle.clone();
-            div().flex_1().h_full().px(px(16.0)).pb(px(16.0)).child(
-                uniform_list(
-                    "catalog-grid",
-                    row_count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
-                        this.report_viewport(range.clone(), cx);
-                        range
-                            .map(|row_idx| {
-                                let start = row_idx * GRID_COLUMNS;
-                                let end = (start + GRID_COLUMNS).min(this.cards.len());
-                                div()
-                                    .flex()
-                                    .gap(px(12.0))
-                                    .pb(px(12.0))
-                                    .children(this.cards[start..end].iter().cloned())
-                            })
-                            .collect()
-                    }),
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .px(px(16.0))
+                .pb(px(16.0))
+                .child(
+                    uniform_list(
+                        "catalog-grid",
+                        row_count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
+                            this.report_viewport(range.clone(), cx);
+                            range
+                                .map(|row_idx| {
+                                    let start = row_idx * GRID_COLUMNS;
+                                    let end = (start + GRID_COLUMNS).min(this.cards.len());
+                                    div()
+                                        .w_full()
+                                        .h(px(324.0))
+                                        .flex()
+                                        .gap(px(12.0))
+                                        .pb(px(12.0))
+                                        .children(this.cards[start..end].iter().cloned())
+                                })
+                                .collect()
+                        }),
+                    )
+                    .track_scroll(scroll_handle)
+                    .size_full(),
                 )
-                .track_scroll(scroll_handle)
-                .size_full(),
-            )
         };
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .child(controls)
             .child(body)
     }

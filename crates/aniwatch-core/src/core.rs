@@ -211,7 +211,9 @@ impl CoreHandle {
         tokio::spawn(async move {
             if let Err(err) = handle.execute(cmd).await {
                 if !matches!(err, CoreError::Cancelled) {
+                    tracing::warn!(%err, "command execution failed");
                     handle.0.emit(CoreEvent::Error(SmolStr::from(err.to_string())));
+                    handle.0.emit(CoreEvent::NetHealthChanged(handle.net_health()));
                 }
             }
         });
@@ -224,6 +226,16 @@ impl CoreHandle {
 
     /// Executes a [`CoreCommand`] to completion (useful for deterministic awaiting/testing).
     pub async fn execute(&self, cmd: CoreCommand) -> Result<(), CoreError> {
+        let res = self.execute_inner(cmd).await;
+        if let Err(ref err) = res {
+            if !matches!(err, CoreError::Cancelled) {
+                self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+            }
+        }
+        res
+    }
+
+    async fn execute_inner(&self, cmd: CoreCommand) -> Result<(), CoreError> {
         match cmd {
             CoreCommand::LoadHome => {
                 let _ = self.load_home(false).await?;
@@ -338,7 +350,9 @@ impl CoreHandle {
         // Non-blocking throttled background dataset sync.
         let bg_ds = self.clone();
         tokio::spawn(async move {
-            let _ = bg_ds.sync_dataset(false).await;
+            if let Err(err) = bg_ds.sync_dataset(false).await {
+                tracing::warn!(%err, "background dataset sync failed");
+            }
         });
 
         if !force_refresh {
@@ -513,8 +527,7 @@ impl CoreHandle {
         let db = Arc::clone(&self.0.db);
         let (last_checked, cached_etag) = tokio::task::spawn_blocking(move || {
             let checked = db
-                .get_dataset_meta("checked_at_ms")?
-                .and_then(|s| s.parse::<u64>().ok())
+                .get_setting::<u64>("dataset_checked_at_ms")?
                 .unwrap_or(0);
             let etag = db.get_dataset_meta("etag")?;
             Ok::<_, aniwatch_store::StoreError>((checked, etag))
@@ -556,7 +569,8 @@ impl CoreHandle {
                         &payload.mal_map,
                         &payload.built_at,
                         etag.as_deref(),
-                    )
+                    )?;
+                    db.set_setting("dataset_checked_at_ms", &now_ms, now_ms)
                 })
                 .await??;
 

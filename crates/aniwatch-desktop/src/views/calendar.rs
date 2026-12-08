@@ -184,12 +184,13 @@ impl Render for CalendarView {
         let scroll_handle = self.scroll_handle.clone();
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .overflow_hidden()
             .child(
                 div()
                     .text_lg()
@@ -197,25 +198,50 @@ impl Render for CalendarView {
                     .child("Airing Calendar"),
             )
             .child(
-                uniform_list(
-                    "calendar-rows",
-                    count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
-                        range
-                            .filter_map(|row_idx| match this.rows.get(row_idx)? {
-                                CalendarRow::DayHeader(label) => Some(
-                                    div()
-                                        .pt(px(8.0))
-                                        .pb(px(4.0))
-                                        .text_xs()
-                                        .text_color(theme.accent)
-                                        .child(label.clone())
-                                        .into_any_element(),
-                                ),
-                                CalendarRow::Entry(idx) => {
-                                    let idx = *idx;
-                                    this.ensure_thumb(idx, cx);
-                                    let entry = this.table.get(idx)?;
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        uniform_list(
+                            "calendar-rows",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
+                                let to_fetch: Vec<usize> = range
+                                    .clone()
+                                    .filter_map(|r| match this.rows.get(r)? {
+                                        CalendarRow::Entry(idx) => Some(*idx),
+                                        CalendarRow::DayHeader(_) => None,
+                                    })
+                                    .collect();
+                                if !to_fetch.is_empty() {
+                                    let weak = cx.weak_entity();
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            for idx in to_fetch {
+                                                this.ensure_thumb(idx, cx);
+                                            }
+                                        });
+                                    });
+                                }
+                                range
+                                    .filter_map(|row_idx| match this.rows.get(row_idx)? {
+                                        CalendarRow::DayHeader(label) => Some(
+                                            div()
+                                                .w_full()
+                                                .h(px(84.0))
+                                                .flex()
+                                                .items_end()
+                                                .pb(px(6.0))
+                                                .text_xs()
+                                                .text_color(theme.accent)
+                                                .child(label.clone())
+                                                .into_any_element(),
+                                        ),
+                                        CalendarRow::Entry(idx) => {
+                                            let idx = *idx;
+                                            let entry = this.table.get(idx)?;
                                     let media_id = entry.media_id;
                                     let id_usize = usize::try_from(media_id.get()).unwrap_or(0);
                                     let title = entry.display_title(this.prefer_russian);
@@ -250,6 +276,8 @@ impl Render for CalendarView {
                                     Some(
                                         div()
                                             .id(("cal-entry", id_usize))
+                                            .w_full()
+                                            .h(px(84.0))
                                             .pb(px(6.0))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |_this, _ev, _win, cx| {
@@ -320,6 +348,7 @@ impl Render for CalendarView {
                 )
                 .track_scroll(scroll_handle)
                 .size_full(),
+                    ),
             )
     }
 }

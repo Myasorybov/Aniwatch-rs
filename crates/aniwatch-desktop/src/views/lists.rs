@@ -249,16 +249,36 @@ impl Render for ListsView {
         } else {
             let count = filtered.len();
             let scroll_handle = self.scroll_handle.clone();
-            div().flex_1().h_full().px(px(16.0)).pb(px(16.0)).child(
-                uniform_list(
-                    "lists-rows",
-                    count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
-                        range
-                            .filter_map(|row_idx| {
-                                let entry_idx = *filtered.get(row_idx)?;
-                                this.ensure_thumb(entry_idx, cx);
-                                let row = this.table.get(entry_idx)?;
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .px(px(16.0))
+                .pb(px(16.0))
+                .child(
+                    uniform_list(
+                        "lists-rows",
+                        count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
+                            let to_fetch: Vec<usize> = range
+                                .clone()
+                                .filter_map(|r| filtered.get(r).copied())
+                                .collect();
+                            if !to_fetch.is_empty() {
+                                let weak = cx.weak_entity();
+                                cx.defer(move |cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        for entry_idx in to_fetch {
+                                            this.ensure_thumb(entry_idx, cx);
+                                        }
+                                    });
+                                });
+                            }
+                            range
+                                .filter_map(|row_idx| {
+                                    let entry_idx = *filtered.get(row_idx)?;
+                                    let row = this.table.get(entry_idx)?;
                                 let media_id = row.media_id;
                                 let next_status = next_watch_status(row.status);
                                 let id_usize = usize::try_from(media_id.get()).unwrap_or(0);
@@ -295,7 +315,7 @@ impl Render for ListsView {
                                 };
 
                                 Some(
-                                    div().pb(px(8.0)).child(
+                                    div().w_full().h(px(74.0)).pb(px(8.0)).child(
                                         div()
                                             .px(px(12.0))
                                             .py(px(8.0))
@@ -397,10 +417,11 @@ impl Render for ListsView {
         };
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .child(div().p(px(16.0)).flex().gap(px(8.0)).children(tab_bar))
             .child(body)
     }

@@ -385,12 +385,13 @@ impl Render for DetailView {
                 None => "Select an anime card to view details.".to_owned(),
             };
             return div()
-                .flex_1()
-                .h_full()
+                .size_full()
+                .min_h_0()
                 .p(px(20.0))
                 .flex()
                 .flex_col()
                 .gap(px(16.0))
+                .overflow_hidden()
                 .child(div().flex().child(back_btn))
                 .child(div().text_sm().text_color(theme.text_muted).child(msg));
         };
@@ -585,7 +586,7 @@ impl Render for DetailView {
         } else {
             let ep_count = self.episodes.len();
             let scroll = self.episodes_scroll.clone();
-            div().flex_1().h(px(220.0)).child(
+            div().flex_1().min_h_0().w_full().overflow_hidden().child(
                 uniform_list(
                     "detail-episodes",
                     ep_count,
@@ -613,7 +614,7 @@ impl Render for DetailView {
                                 };
 
                                 Some(
-                                    div().pb(px(4.0)).child(
+                                    div().w_full().h(px(36.0)).pb(px(4.0)).child(
                                         div()
                                             .id(("ep-row", usize::from(num)))
                                             .px(px(10.0))
@@ -655,12 +656,13 @@ impl Render for DetailView {
         };
 
         div()
-            .flex_1()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .p(px(20.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .overflow_hidden()
             .child(div().flex().child(back_btn))
             .child(
                 div()
@@ -788,6 +790,9 @@ impl Render for DetailView {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(theme.bg_surface)
@@ -796,6 +801,7 @@ impl Render for DetailView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
