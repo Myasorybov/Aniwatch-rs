@@ -1,9 +1,11 @@
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
-use aniwatch_types::soa::{AiringTable, CollectionTable};
+use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
+use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
-    AppSettings, CollectionEntry, HomeSnapshot, ImageKey, MediaDetail, MediaId, NetHealth,
-    SafeImageUrl, SearchFilter, SearchResults, UiCommand, ViewportRange, WatchStatus,
+    AppSettings, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageKey, MalId, MediaDetail,
+    MediaId, NetHealth, SafeImageUrl, SearchFilter, SearchResults, UiCommand, ViewportRange,
+    WatchStatus,
 };
 use smol_str::SmolStr;
 
@@ -39,6 +41,30 @@ pub enum CoreCommand {
     UpdateSettings(Box<AppSettings>),
     UpdateProxy(Box<ProxySettings>),
     LoadAiringSchedule,
+    LoadVideoSources {
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        title: SmolStr,
+    },
+    SelectTranslation {
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: SmolStr,
+    },
+    ResolveStream {
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: SmolStr,
+        episode: EpisodeNumber,
+        quality: VideoQuality,
+    },
+    SaveWatchPosition {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        position_sec: u32,
+        duration_sec: u32,
+    },
+    SyncDataset,
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -80,6 +106,20 @@ pub enum CoreEvent {
     CacheCleared(BlobStats),
     SettingsUpdated(Box<AppSettings>),
     NetHealthChanged(NetHealth),
+    VideoSourcesLoaded {
+        media_id: MediaId,
+        translations: Box<[TranslationOption]>,
+        episodes: Box<EpisodeTable>,
+    },
+    StreamResolved {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        stream: Box<ResolvedStream>,
+    },
+    DatasetSynced {
+        titles_count: u32,
+        pairs_count: u32,
+    },
     Error(SmolStr),
 }
 

@@ -1,14 +1,15 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aniwatch_core::{CoreCommand, CoreConfig, CoreError, CoreEvent, CoreHandle, ImageTarget};
 use aniwatch_types::{ImageKey, ImageVariant, LoadPriority, MediaId, SafeImageUrl, ViewportRange};
 use gpui::{App, Entity, RenderImage};
 use tokio::runtime::Runtime;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache, decode_and_resize_to_render_image};
+use crate::player::{MpvController, MpvLaunchRequest, PlayerState};
 
 /// Parameters for fetching and off-thread decoding an image.
 pub struct ImageDecodeRequest {
@@ -27,6 +28,7 @@ pub struct CoreBridge {
     runtime: Arc<Runtime>,
     core: CoreHandle,
     image_cache: Entity<L1ImageCache>,
+    player: Arc<Mutex<MpvController>>,
 }
 
 impl CoreBridge {
@@ -49,6 +51,7 @@ impl CoreBridge {
             runtime,
             core,
             image_cache,
+            player: Arc::new(Mutex::new(MpvController::new())),
         })
     }
 
@@ -65,6 +68,28 @@ impl CoreBridge {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.core.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_player(&self) -> watch::Receiver<PlayerState> {
+        self.player
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribe()
+    }
+
+    #[allow(dead_code)]
+    pub fn play_in_mpv(&self, req: MpvLaunchRequest) {
+        if let Ok(mut guard) = self.player.lock() {
+            guard.launch(&self.runtime, req, self.core.clone());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_player(&self) {
+        if let Ok(mut guard) = self.player.lock() {
+            guard.stop();
+        }
     }
 
     /// Dispatches a command onto the background Tokio runtime without blocking the UI thread.

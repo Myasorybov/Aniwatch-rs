@@ -1,6 +1,7 @@
 //! Desktop UI shell (`gpui = "0.2.2"`).
 
 mod image_cache;
+mod player;
 mod runtime;
 mod theme;
 mod views;

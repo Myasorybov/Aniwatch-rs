@@ -1,5 +1,4 @@
 use aniwatch_core::{CoreCommand, CoreEvent};
-use aniwatch_types::soa::AiringTable;
 use aniwatch_types::NetHealth;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -10,8 +9,10 @@ use gpui::{
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::image_cache::L1ImageCache;
+use crate::player::PlayerState;
 use crate::runtime::CoreBridge;
 use crate::theme::{Theme, ThemeMode};
+use crate::views::calendar::CalendarView;
 use crate::views::card::CardSelected;
 use crate::views::catalog::CatalogView;
 use crate::views::detail::{DetailBack, DetailView};
@@ -71,17 +72,19 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     theme: Theme,
     net_health: NetHealth,
+    player_state: PlayerState,
     prefer_russian: bool,
-    airing: AiringTable,
     last_error: Option<SharedString>,
     focus_handle: FocusHandle,
     bridge: CoreBridge,
     home_view: Entity<HomeView>,
     catalog_view: Entity<CatalogView>,
     lists_view: Entity<ListsView>,
+    calendar_view: Entity<CalendarView>,
     detail_view: Entity<DetailView>,
     settings_view: Entity<SettingsView>,
     _event_pump: Task<()>,
+    _player_pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -101,6 +104,7 @@ impl ShellView {
         let home_view = cx.new(|cx| HomeView::new(bridge.clone(), theme, cx));
         let catalog_view = cx.new(|cx| CatalogView::new(bridge.clone(), theme, cx));
         let lists_view = cx.new(|cx| ListsView::new(bridge.clone(), theme, prefer_russian, cx));
+        let calendar_view = cx.new(|cx| CalendarView::new(bridge.clone(), theme, prefer_russian, cx));
         let detail_view = cx.new(|cx| DetailView::new(bridge.clone(), theme, cx));
         let settings_view = cx.new(|cx| SettingsView::new(bridge.clone(), theme_mode, theme, cx));
 
@@ -112,6 +116,9 @@ impl ShellView {
             this.open_detail(ev.0, cx);
         }));
         subscriptions.push(cx.subscribe(&lists_view, |this, _em, ev: &CardSelected, cx| {
+            this.open_detail(ev.0, cx);
+        }));
+        subscriptions.push(cx.subscribe(&calendar_view, |this, _em, ev: &CardSelected, cx| {
             this.open_detail(ev.0, cx);
         }));
         subscriptions.push(cx.subscribe(&detail_view, |this, _em, _: &DetailBack, cx| {
@@ -145,6 +152,20 @@ impl ShellView {
             }
         });
 
+        let mut player_rx = bridge.subscribe_player();
+        let player_pump = cx.spawn(async move |this, cx| {
+            while player_rx.changed().await.is_ok() {
+                let state = player_rx.borrow().clone();
+                let res = this.update(cx, |shell, cx| {
+                    shell.player_state = state;
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+
         bridge.dispatch(CoreCommand::LoadHome);
         bridge.dispatch(CoreCommand::LoadAiringSchedule);
 
@@ -154,17 +175,19 @@ impl ShellView {
             theme_mode,
             theme,
             net_health: bridge.core().net_health(),
+            player_state: PlayerState::Idle,
             prefer_russian,
-            airing: AiringTable::new(),
             last_error: None,
             focus_handle: cx.focus_handle(),
             bridge,
             home_view,
             catalog_view,
             lists_view,
+            calendar_view,
             detail_view,
             settings_view,
             _event_pump: event_pump,
+            _player_pump: player_pump,
             _subscriptions: subscriptions,
         }
     }
@@ -176,8 +199,9 @@ impl ShellView {
                     self.net_health = snapshot.net_health;
                     cx.notify();
                 }
-                self.airing = snapshot.airing.clone();
                 let prefer_russian = self.prefer_russian;
+                self.calendar_view
+                    .update(cx, |v, cx| v.set_airing(snapshot.airing.clone(), prefer_russian, cx));
                 self.home_view
                     .update(cx, |v, cx| v.apply_snapshot(&snapshot, prefer_russian, cx));
             }
@@ -196,10 +220,9 @@ impl ShellView {
                     .update(cx, |v, cx| v.set_table(*table, prefer_russian, cx));
             }
             CoreEvent::AiringLoaded(table) => {
-                self.airing = *table;
-                if self.active_section == NavSection::Calendar {
-                    cx.notify();
-                }
+                let prefer_russian = self.prefer_russian;
+                self.calendar_view
+                    .update(cx, |v, cx| v.set_airing(*table, prefer_russian, cx));
             }
             CoreEvent::CacheCleared(stats) => {
                 self.settings_view
@@ -222,7 +245,10 @@ impl ShellView {
                 self.last_error = Some(SharedString::from(msg.as_str().to_owned()));
                 cx.notify();
             }
-            CoreEvent::ImageReady { .. } => {}
+            CoreEvent::ImageReady { .. }
+            | CoreEvent::VideoSourcesLoaded { .. }
+            | CoreEvent::StreamResolved { .. }
+            | CoreEvent::DatasetSynced { .. } => {}
         }
     }
 
@@ -260,6 +286,7 @@ impl ShellView {
         self.home_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.catalog_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.lists_view.update(cx, |v, cx| v.set_theme(theme, cx));
+        self.calendar_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.detail_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.settings_view
             .update(cx, |v, cx| v.set_theme(mode, theme, cx));
@@ -434,69 +461,12 @@ impl ShellView {
             )
     }
 
-    fn render_calendar(&self) -> impl IntoElement {
-        let theme = self.theme;
-        if self.airing.is_empty() {
-            return div()
-                .flex_1()
-                .p(px(24.0))
-                .text_sm()
-                .text_color(theme.text_muted)
-                .child("No upcoming airing schedule cached yet.");
-        }
-
-        let rows = (0..self.airing.len().min(40)).filter_map(|idx| {
-            let entry = self.airing.get(idx)?;
-            let title = entry.display_title(self.prefer_russian);
-            let label = if title.is_empty() {
-                format!("Media #{} — Episode {}", entry.media_id, entry.episode.get())
-            } else {
-                format!("{title} — Episode {}", entry.episode.get())
-            };
-            Some(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(theme.bg_surface)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(theme.text_primary)
-                    .child(label)
-                    .child(
-                        div()
-                            .text_color(theme.text_secondary)
-                            .child(format!("unix: {}", entry.airing_at_sec)),
-                    ),
-            )
-        });
-
-        div()
-            .flex_1()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(theme.text_primary)
-                    .pb(px(8.0))
-                    .child("Airing Calendar"),
-            )
-            .children(rows)
-    }
-
     fn render_content(&self) -> impl IntoElement {
         match self.active_section {
             NavSection::Home => self.home_view.clone().into_any_element(),
             NavSection::Catalog => self.catalog_view.clone().into_any_element(),
             NavSection::MyLists => self.lists_view.clone().into_any_element(),
-            NavSection::Calendar => self.render_calendar().into_any_element(),
+            NavSection::Calendar => self.calendar_view.clone().into_any_element(),
             NavSection::Settings => self.settings_view.clone().into_any_element(),
             NavSection::Detail => self.detail_view.clone().into_any_element(),
         }

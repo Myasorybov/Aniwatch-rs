@@ -123,6 +123,7 @@ impl CatalogView {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let ctrl_u = event.keystroke.modifiers.control && key == "u";
         if key == "backspace" {
             if !self.query.is_empty() {
                 self.query.pop();
@@ -132,19 +133,21 @@ impl CatalogView {
             }
         } else if key == "enter" {
             self.trigger_search_now();
-        } else if key == "escape" {
+        } else if key == "escape" || ctrl_u {
             if !self.query.is_empty() {
                 self.query.clear();
                 self.query_display = SharedString::new_static("");
                 self.schedule_debounced_search(cx);
                 cx.notify();
             }
-        } else if let Some(ch) = &event.keystroke.key_char {
-            if !ch.chars().any(char::is_control) {
-                self.query.push_str(ch);
-                self.query_display = SharedString::from(self.query.clone());
-                self.schedule_debounced_search(cx);
-                cx.notify();
+        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+            if let Some(ch) = &event.keystroke.key_char {
+                if !ch.chars().any(char::is_control) {
+                    self.query.push_str(ch);
+                    self.query_display = SharedString::from(self.query.clone());
+                    self.schedule_debounced_search(cx);
+                    cx.notify();
+                }
             }
         }
     }
@@ -224,9 +227,10 @@ impl Focusable for CatalogView {
 }
 
 impl Render for CatalogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let selected_fmt = self.selected_format;
+        let search_focused = self.focus_handle.is_focused(window);
 
         let formats: [(Option<MediaFormat>, &'static str); 6] = [
             (None, "All"),
@@ -286,6 +290,9 @@ impl Render for CatalogView {
                         div()
                             .id("catalog-search-input")
                             .track_focus(&self.focus_handle)
+                            .on_click(cx.listener(|this, _ev, window, _cx| {
+                                window.focus(&this.focus_handle);
+                            }))
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
                                 this.handle_key_down(ev, cx);
                             }))
@@ -295,7 +302,12 @@ impl Render for CatalogView {
                             .rounded(px(6.0))
                             .bg(theme.bg_surface)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if search_focused {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
+                            .cursor_text()
                             .text_sm()
                             .text_color(if self.query_display.is_empty() {
                                 theme.text_muted

@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod card;
 pub mod catalog;
 pub mod detail;

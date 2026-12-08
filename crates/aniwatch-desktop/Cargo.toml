@@ -16,6 +16,7 @@ gpui.workspace = true
 image.workspace = true
 smallvec.workspace = true
 smol_str.workspace = true
+serde_json.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

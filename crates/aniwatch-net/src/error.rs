@@ -22,6 +22,10 @@ pub enum NetError {
     InvalidProxy(&'static str),
     #[error("response exceeded {limit} byte limit")]
     ResponseTooLarge { limit: usize },
+    #[error("decompression error: {0}")]
+    Decompress(SmolStr),
+    #[error("integrity mismatch: {0}")]
+    IntegrityMismatch(&'static str),
     #[error("singleflight leader dropped before completing")]
     SingleflightClosed,
     #[error("no image URL available")]

@@ -287,6 +287,37 @@ pub fn select_card_image(card: &MediaCard) -> Option<(ImageVariant, &SafeImageUr
     select_smallest_variant(card.thumb_url.as_ref(), card.cover_url.as_ref(), None)
 }
 
+/// Validates an external video stream URL (`https://` only, no loopback/private IP SSRF targets).
+pub fn validate_stream_url(raw: &str) -> Result<SafeImageUrl, NetError> {
+    let url = SafeImageUrl::try_from(raw)?;
+    let rest = url
+        .as_str()
+        .strip_prefix("https://")
+        .ok_or(NetError::InvalidUrl("stream URL must use https://"))?;
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || is_private_ipv4(host)
+    {
+        return Err(NetError::InvalidUrl("stream host is private or loopback"));
+    }
+    Ok(url)
+}
+
+fn is_private_ipv4(host: &str) -> bool {
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

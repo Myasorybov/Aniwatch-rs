@@ -113,15 +113,28 @@ impl SettingsView {
 
     fn handle_proxy_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let ctrl_u = event.keystroke.modifiers.control && key == "u";
         if key == "backspace" {
-            self.proxy_url.pop();
-            self.proxy_url_display = SharedString::from(self.proxy_url.clone());
-            cx.notify();
-        } else if let Some(ch) = &event.keystroke.key_char {
-            if !ch.chars().any(char::is_control) {
-                self.proxy_url.push_str(ch);
+            if !self.proxy_url.is_empty() {
+                self.proxy_url.pop();
                 self.proxy_url_display = SharedString::from(self.proxy_url.clone());
                 cx.notify();
+            }
+        } else if key == "escape" || ctrl_u {
+            if !self.proxy_url.is_empty() {
+                self.proxy_url.clear();
+                self.proxy_url_display = SharedString::new_static("");
+                cx.notify();
+            }
+        } else if key == "enter" {
+            self.apply_proxy();
+        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+            if let Some(ch) = &event.keystroke.key_char {
+                if !ch.chars().any(char::is_control) {
+                    self.proxy_url.push_str(ch);
+                    self.proxy_url_display = SharedString::from(self.proxy_url.clone());
+                    cx.notify();
+                }
             }
         }
     }
@@ -134,8 +147,9 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let proxy_focused = self.focus_handle.is_focused(window);
         let low_bw = self.settings.max_concurrent_images <= 2;
         let cache_mib = self.blob_stats.total_bytes as f64 / (1024.0 * 1024.0);
 
@@ -318,6 +332,9 @@ impl Render for SettingsView {
                                 div()
                                     .id("proxy-url-input")
                                     .track_focus(&self.focus_handle)
+                                    .on_click(cx.listener(|this, _ev, window, _cx| {
+                                        window.focus(&this.focus_handle);
+                                    }))
                                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
                                         this.handle_proxy_key(ev, cx);
                                     }))
@@ -327,7 +344,12 @@ impl Render for SettingsView {
                                     .rounded(px(6.0))
                                     .bg(theme.bg_app)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(if proxy_focused {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
+                                    .cursor_text()
                                     .text_xs()
                                     .text_color(theme.text_primary)
                                     .child(self.proxy_url_display.clone()),
