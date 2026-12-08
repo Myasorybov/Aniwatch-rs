@@ -8,6 +8,18 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aniwatch-types.workspace = true
-aniwatch-store.workspace = true
 aniwatch-net.workspace = true
+aniwatch-store.workspace = true
+aniwatch-types.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

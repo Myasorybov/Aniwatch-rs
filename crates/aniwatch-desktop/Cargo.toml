@@ -9,8 +9,14 @@ workspace = true
 
 [dependencies]
 aniwatch-types.workspace = true
+aniwatch-store.workspace = true
+aniwatch-net.workspace = true
 aniwatch-core.workspace = true
 gpui.workspace = true
 image.workspace = true
 smallvec.workspace = true
+smol_str.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true

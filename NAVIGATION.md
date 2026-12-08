@@ -27,15 +27,15 @@
 
 | Область | Планируемый путь | Назначение | Статус |
 |---|---|---|---|
-| **Rust Workspace** | `Cargo.toml`, `rust-toolchain.toml`, `deny.toml` | Единый workspace, профили релиза, clippy-гейты и аудит зависимостей | `[ ]` Фаза 0 (Stage B) |
-| Типы и контракты | `crates/aniwatch-types/` | `NonZero*` ID (`MediaId`, `MalId`, `ImageId`), newtypes + `TryFrom`, `ViewportRange`, `UiCommand`, layout asserts | `[ ]` Фаза 0 (Stage B) |
-| Хранилище и кэш | `crates/aniwatch-store/` | SQLite WAL (миграции, SWR-кэш, индекс `animori-data`), дисковый кэш обложек (`BlobStore`), лимиты LRU | `[ ]` Фаза 0 (Stage B) |
-| Сеть и API-клиенты | `crates/aniwatch-net/` | `reqwest` + `rustls` (HTTP/2), singleflight coalescing, адаптивный rate-limiter, AniList/Shikimori/Kodik/Aniliberty/AnimeThemes | `[ ]` Фаза 0 (Stage B) |
-| Ядро приложения | `crates/aniwatch-core/` | SWR-оркестрация (`<50ms` старт), планировщик обложек (viewport priority + cancel-on-scroll-away), модели экранов, плеер-логика | `[ ]` Фаза 0 (Stage B) |
-| Desktop UI (GPUI) | `crates/aniwatch-desktop/` | Основной интерфейс на `gpui = "0.2.2"`: `uniform_list`, off-thread декод `RenderImage`, тонкие подписки `Entity<T>` | `[ ]` Фаза 0 (Stage B) |
+| **Rust Workspace** | [Cargo.toml](Cargo.toml) | Единый workspace, профили релиза (`lto = "thin"`), clippy-гейты и `[workspace.dependencies]` | `[x]` Создан |
+| Типы и контракты | `crates/aniwatch-types/` (`ids.rs`, `media.rs`, `ui.rs`) | `NonZero*` ID (`MediaId`, `MalId`, `ImageId`), newtypes + `TryFrom`, `ViewportRange`, `UiCommand`, layout asserts | `[x]` Создан |
+| Хранилище и кэш | `crates/aniwatch-store/` (`sqlite.rs`, `blob.rs`, `error.rs`) | SQLite WAL (миграции, SWR-кэш с ±20% джиттером, коллекции, настройки), дисковый `BlobStore` с LRU-вытеснением | `[x]` Создан |
+| Сеть и API-клиенты | `crates/aniwatch-net/` (`client.rs`, `singleflight.rs`, `scheduler.rs`, `anilist.rs`, `error.rs`) | `reqwest` + `rustls` (HTTP/2 + proxy), singleflight coalescing, приоритетный планировщик с отменой, batched AniList GraphQL + 429 | `[x]` Создан |
+| Ядро приложения | `crates/aniwatch-core/` (`core.rs`, `images.rs`, `events.rs`, `error.rs`) | `CoreHandle` / `AppCore`, SWR-оркестрация (`<50ms` старт), `ImagePipeline` + `update_viewport`, диспетчер команд | `[x]` Создан |
+| Desktop UI (GPUI) | `crates/aniwatch-desktop/` (`main.rs`, `runtime.rs`, `theme.rs`, `image_cache.rs`, `views/{shell,home,catalog,lists,detail,settings,card}.rs`) | Основной интерфейс на `gpui = "0.2.2"`: `uniform_list`, off-thread декод `RenderImage`, тонкие `Entity<T>` | `[x]` Создан |
 | Мост UniFFI (Фаза 6) | `crates/aniwatch-ffi/` | Proc-macro экспорт в Kotlin (`Flow`/`suspend`), `BlobId`/URI медиа-граница, `panic_hook` | `[ ]` Фаза 6 |
 | Android App (Фаза 6) | `android/` | Gradle-проект Kotlin + Jetpack Compose (тонкий UI + Media3 ExoPlayer) | `[ ]` Фаза 6 |
-| Скрипты и CI | `scripts/`, `.github/workflows/` | Проверка Rust-правил (`dyn`/`async_trait`), clippy, `criterion`, `dhat`, бюджеты | `[ ]` Фаза 0 (Stage B) |
+| Скрипты и CI | [scripts/check-rust-rules.sh](scripts/check-rust-rules.sh) | Статический гейт на запрет `#[async_trait]` и `dyn Trait` | `[x]` Создан |
 
 ---
 

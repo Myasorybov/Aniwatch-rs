@@ -1,0 +1,823 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aniwatch_net::{AniListClient, NetClient, NetConfig, ProxySettings, ANILIST_GRAPHQL_ENDPOINT};
+use aniwatch_store::{BlobStats, BlobStore, CacheLookup, SqliteStore, DEFAULT_BLOB_BUDGET_BYTES};
+use aniwatch_types::{
+    AiringEntry, AppSettings, CollectionEntry, HomeSnapshot, ImageVariant, LoadPriority,
+    MediaDetail, MediaId, MediaSeason, NetHealth, SafeImageUrl, SearchFilter, SearchResults,
+    ShelfSnapshot, UiCommand, ViewportRange, WatchStatus,
+};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use smol_str::SmolStr;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CoreError;
+use crate::events::{CoreCommand, CoreEvent, ImageTarget};
+use crate::images::ImagePipeline;
+
+const HOME_SWR_KEY: &str = "anilist:home:shelves:v1";
+const AIRING_SWR_KEY: &str = "anilist:airing:v1";
+const DEFAULT_HOME_TTL_SECS: u64 = 900;
+const DEFAULT_DETAIL_TTL_SECS: u64 = 3600;
+const DEFAULT_AIRING_TTL_SECS: u64 = 600;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Configuration for initializing [`AppCore`] / [`CoreHandle`].
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// Path to SQLite database file, or `None` for in-memory SQLite (useful in tests).
+    pub db_path: Option<PathBuf>,
+    /// Directory for the disk image [`BlobStore`].
+    pub blob_dir: PathBuf,
+    /// Optional override for the AniList GraphQL endpoint (defaults to `ANILIST_GRAPHQL_ENDPOINT`).
+    pub anilist_endpoint: Option<Box<str>>,
+    pub proxy: ProxySettings,
+    pub home_ttl_secs: u64,
+    pub detail_ttl_secs: u64,
+    pub https_only: bool,
+}
+
+impl CoreConfig {
+    #[must_use]
+    pub fn new(db_path: PathBuf, blob_dir: PathBuf) -> Self {
+        Self {
+            db_path: Some(db_path),
+            blob_dir,
+            anilist_endpoint: None,
+            proxy: ProxySettings::default(),
+            home_ttl_secs: DEFAULT_HOME_TTL_SECS,
+            detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
+            https_only: true,
+        }
+    }
+
+    #[must_use]
+    pub fn in_memory(blob_dir: PathBuf) -> Self {
+        Self {
+            db_path: None,
+            blob_dir,
+            anilist_endpoint: None,
+            proxy: ProxySettings::default(),
+            home_ttl_secs: DEFAULT_HOME_TTL_SECS,
+            detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
+            https_only: true,
+        }
+    }
+}
+
+/// Core application engine owning local storage, HTTP/2 networking, SWR cache, and image pipeline.
+pub struct AppCore {
+    db: Arc<SqliteStore>,
+    blobs: Arc<BlobStore>,
+    anilist: Arc<AniListClient>,
+    images: Arc<ImagePipeline>,
+    events_tx: broadcast::Sender<CoreEvent>,
+    blob_dir: PathBuf,
+    home_ttl_secs: u64,
+    detail_ttl_secs: u64,
+    search_cancel: Mutex<Option<CancellationToken>>,
+}
+
+impl AppCore {
+    pub fn new(config: &CoreConfig) -> Result<Self, CoreError> {
+        let db = match &config.db_path {
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                Arc::new(SqliteStore::open(path)?)
+            }
+            None => Arc::new(SqliteStore::open_in_memory()?),
+        };
+
+        let settings = db.get_app_settings()?;
+        let budget_bytes = u64::from(settings.cover_cache_budget_mib.max(16)) * 1024 * 1024;
+        let blobs = Arc::new(BlobStore::new(
+            &config.blob_dir,
+            budget_bytes.max(DEFAULT_BLOB_BUDGET_BYTES.min(budget_bytes)),
+            Arc::clone(&db),
+        )?);
+
+        let mut net_cfg = NetConfig::from_settings(&settings, config.proxy.clone());
+        net_cfg.https_only = config.https_only;
+        let net = Arc::new(NetClient::new(&net_cfg)?);
+
+        let endpoint = config
+            .anilist_endpoint
+            .as_deref()
+            .unwrap_or(ANILIST_GRAPHQL_ENDPOINT);
+        let anilist = Arc::new(AniListClient::with_endpoint(Arc::clone(&net), endpoint));
+        let images = Arc::new(ImagePipeline::new(Arc::clone(&blobs), Arc::clone(&net)));
+        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+
+        Ok(Self {
+            db,
+            blobs,
+            anilist,
+            images,
+            events_tx,
+            blob_dir: config.blob_dir.clone(),
+            home_ttl_secs: config.home_ttl_secs,
+            detail_ttl_secs: config.detail_ttl_secs,
+            search_cancel: Mutex::new(None),
+        })
+    }
+
+    #[must_use]
+    pub fn db(&self) -> &Arc<SqliteStore> {
+        &self.db
+    }
+
+    #[must_use]
+    pub fn blobs(&self) -> &Arc<BlobStore> {
+        &self.blobs
+    }
+
+    #[must_use]
+    pub fn images(&self) -> &Arc<ImagePipeline> {
+        &self.images
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.events_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn net_health(&self) -> NetHealth {
+        self.anilist.health()
+    }
+
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.events_tx.send(event);
+    }
+}
+
+/// UniFFI-ready thread-safe handle to [`AppCore`].
+#[derive(Clone)]
+pub struct CoreHandle(Arc<AppCore>);
+
+impl CoreHandle {
+    pub fn new(config: &CoreConfig) -> Result<Self, CoreError> {
+        Ok(Self(Arc::new(AppCore::new(config)?)))
+    }
+
+    #[must_use]
+    pub fn inner(&self) -> &Arc<AppCore> {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.0.subscribe()
+    }
+
+    /// Dispatches a [`CoreCommand`] asynchronously onto the current Tokio runtime.
+    pub fn dispatch(&self, cmd: CoreCommand) {
+        let handle = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle.execute(cmd).await {
+                if !matches!(err, CoreError::Cancelled) {
+                    handle.0.emit(CoreEvent::Error(SmolStr::from(err.to_string())));
+                }
+            }
+        });
+    }
+
+    /// Dispatches a [`UiCommand`] asynchronously onto the current Tokio runtime.
+    pub fn dispatch_ui(&self, cmd: UiCommand) {
+        self.dispatch(CoreCommand::from(cmd));
+    }
+
+    /// Executes a [`CoreCommand`] to completion (useful for deterministic awaiting/testing).
+    pub async fn execute(&self, cmd: CoreCommand) -> Result<(), CoreError> {
+        match cmd {
+            CoreCommand::LoadHome => {
+                let _ = self.load_home(false).await?;
+            }
+            CoreCommand::RefreshHome => {
+                let _ = self.load_home(true).await?;
+            }
+            CoreCommand::Search(filter) => {
+                let _ = self.search(*filter).await?;
+            }
+            CoreCommand::LoadDetail(id) => {
+                let _ = self.load_detail(id).await?;
+            }
+            CoreCommand::UpsertCollection(entry) => {
+                self.upsert_collection(&entry)?;
+            }
+            CoreCommand::DeleteCollection(id) => {
+                let _ = self.delete_collection(id)?;
+            }
+            CoreCommand::SetWatchStatus {
+                media_id,
+                status,
+                progress,
+            } => {
+                self.set_watch_status(media_id, status, progress)?;
+            }
+            CoreCommand::UpdateViewport {
+                range,
+                visible,
+                preload,
+            } => {
+                self.update_viewport(range, &visible, &preload);
+            }
+            CoreCommand::ClearCache => {
+                let _ = self.clear_cache()?;
+            }
+            CoreCommand::UpdateSettings(settings) => {
+                self.update_settings(*settings)?;
+            }
+            CoreCommand::UpdateProxy(_) => {
+                // Proxy updates take effect on next client initialization.
+                self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+            }
+            CoreCommand::LoadAiringSchedule => {
+                let _ = self.load_airing_schedule().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Local-first Home loader:
+    /// - Immediately emits cached SQLite shelves & collection if present.
+    /// - Triggers background SWR refresh when stale; fetches synchronously only on cache miss or `force_refresh`.
+    pub async fn load_home(&self, force_refresh: bool) -> Result<HomeSnapshot, CoreError> {
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let (lookup, collection) = tokio::task::spawn_blocking(move || {
+            let lookup = db.swr_get::<Vec<ShelfSnapshot>>(HOME_SWR_KEY, now_ms)?;
+            let collection = db.list_collection()?;
+            Ok::<_, aniwatch_store::StoreError>((lookup, collection))
+        })
+        .await??;
+
+        let status_map = build_status_map(&collection);
+        self.0
+            .emit(CoreEvent::CollectionUpdated(collection.into_boxed_slice()));
+
+        if !force_refresh {
+            match lookup {
+                CacheLookup::Fresh(mut shelves) => {
+                    apply_watch_statuses(&mut shelves, &status_map);
+                    let snap = HomeSnapshot {
+                        shelves: shelves.into_boxed_slice(),
+                        airing: Box::new([]),
+                        net_health: self.net_health(),
+                        from_cache: true,
+                        generated_at_ms: now_ms,
+                    };
+                    self.0.emit(CoreEvent::HomeUpdated(Box::new(snap.clone())));
+                    return Ok(snap);
+                }
+                CacheLookup::Stale(mut shelves) => {
+                    apply_watch_statuses(&mut shelves, &status_map);
+                    let snap = HomeSnapshot {
+                        shelves: shelves.into_boxed_slice(),
+                        airing: Box::new([]),
+                        net_health: self.net_health(),
+                        from_cache: true,
+                        generated_at_ms: now_ms,
+                    };
+                    self.0.emit(CoreEvent::HomeUpdated(Box::new(snap.clone())));
+
+                    // Background SWR refresh.
+                    let bg = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = bg.refresh_home_network().await {
+                            bg.0.emit(CoreEvent::Error(SmolStr::from(err.to_string())));
+                        }
+                    });
+                    return Ok(snap);
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+
+        self.refresh_home_network().await
+    }
+
+    async fn refresh_home_network(&self) -> Result<HomeSnapshot, CoreError> {
+        let (season, year) = current_season_and_year();
+        let cancel = CancellationToken::new();
+        let mut shelves = self
+            .0
+            .anilist
+            .fetch_home_shelves(season, year, 20, &cancel)
+            .await?
+            .into_vec();
+
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let ttl = self.0.home_ttl_secs;
+        let shelves_to_store = shelves.clone();
+        let collection = tokio::task::spawn_blocking(move || {
+            db.swr_set(HOME_SWR_KEY, &shelves_to_store, now_ms, ttl, None)?;
+            for shelf in &shelves_to_store {
+                for card in shelf.cards.iter() {
+                    db.upsert_media_card(card, now_ms)?;
+                }
+            }
+            db.list_collection()
+        })
+        .await??;
+
+        let status_map = build_status_map(&collection);
+        apply_watch_statuses(&mut shelves, &status_map);
+
+        let snap = HomeSnapshot {
+            shelves: shelves.into_boxed_slice(),
+            airing: Box::new([]),
+            net_health: self.net_health(),
+            from_cache: false,
+            generated_at_ms: now_ms,
+        };
+        self.0.emit(CoreEvent::HomeUpdated(Box::new(snap.clone())));
+        self.0.emit(CoreEvent::NetHealthChanged(snap.net_health));
+        Ok(snap)
+    }
+
+    /// Searches anime, cancelling any previous in-flight search request.
+    pub async fn search(&self, filter: SearchFilter) -> Result<SearchResults, CoreError> {
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.0.search_cancel.lock();
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+
+        let results = self.0.anilist.search(&filter, 24, &cancel).await?;
+        self.0
+            .emit(CoreEvent::SearchLoaded(Box::new(results.clone())));
+        Ok(results)
+    }
+
+    /// Loads full media details with SQLite SWR caching.
+    pub async fn load_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
+        let db = Arc::clone(&self.0.db);
+        let cached = tokio::task::spawn_blocking(move || db.get_media_detail(id)).await??;
+
+        if let Some(detail) = cached {
+            self.0
+                .emit(CoreEvent::MediaLoaded(Box::new(detail.clone())));
+            // Background refresh if stale is handled via SWR key if needed; keep it fresh.
+            let bg = self.clone();
+            tokio::spawn(async move {
+                let _ = bg.fetch_and_store_detail(id).await;
+            });
+            return Ok(detail);
+        }
+
+        self.fetch_and_store_detail(id).await
+    }
+
+    async fn fetch_and_store_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
+        let cancel = CancellationToken::new();
+        let detail = self.0.anilist.fetch_media_detail(id, &cancel).await?;
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let ttl = self.0.detail_ttl_secs;
+        let to_store = detail.clone();
+        tokio::task::spawn_blocking(move || {
+            db.upsert_media_detail(&to_store, now_ms)?;
+            let key = format!("anilist:detail:{}", id.get());
+            db.swr_set(&key, &to_store, now_ms, ttl, None)
+        })
+        .await??;
+
+        self.0
+            .emit(CoreEvent::MediaLoaded(Box::new(detail.clone())));
+        Ok(detail)
+    }
+
+    /// Loads the airing schedule with SWR caching.
+    pub async fn load_airing_schedule(&self) -> Result<Box<[AiringEntry]>, CoreError> {
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let lookup = tokio::task::spawn_blocking(move || {
+            db.swr_get::<Vec<AiringEntry>>(AIRING_SWR_KEY, now_ms)
+        })
+        .await??;
+
+        if let CacheLookup::Fresh(entries) = lookup {
+            let boxed = entries.into_boxed_slice();
+            self.0.emit(CoreEvent::AiringLoaded(boxed.clone()));
+            return Ok(boxed);
+        }
+
+        let now_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
+        let week_sec = 7 * 24 * 3600;
+        let cancel = CancellationToken::new();
+        let entries = self
+            .0
+            .anilist
+            .fetch_airing_schedule(now_sec, now_sec + week_sec, 1, 50, &cancel)
+            .await?;
+
+        let db = Arc::clone(&self.0.db);
+        let to_store = entries.to_vec();
+        tokio::task::spawn_blocking(move || {
+            db.swr_set(AIRING_SWR_KEY, &to_store, now_ms, DEFAULT_AIRING_TTL_SECS, None)
+        })
+        .await??;
+
+        self.0.emit(CoreEvent::AiringLoaded(entries.clone()));
+        Ok(entries)
+    }
+
+    /// Requests an image via L2 `BlobStore` -> L3 `Singleflight` + `PriorityScheduler`.
+    pub async fn request_image(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+        url: SafeImageUrl,
+        priority: LoadPriority,
+        cancel: CancellationToken,
+    ) -> Result<Bytes, CoreError> {
+        self.0
+            .images
+            .request_image(media_id, variant, &url, priority, &cancel)
+            .await
+    }
+
+    /// Updates active viewport, cancelling obsolete image fetches and scheduling visible/preload ones.
+    pub fn update_viewport(
+        &self,
+        range: ViewportRange,
+        visible: &[ImageTarget],
+        preload: &[ImageTarget],
+    ) {
+        self.0
+            .images
+            .update_viewport(range, visible, preload, &self.0.events_tx);
+    }
+
+    pub fn list_collection(&self) -> Result<Vec<CollectionEntry>, CoreError> {
+        Ok(self.0.db.list_collection()?)
+    }
+
+    pub fn upsert_collection(&self, entry: &CollectionEntry) -> Result<(), CoreError> {
+        self.0.db.upsert_collection(entry)?;
+        let list = self.0.db.list_collection()?;
+        self.0
+            .emit(CoreEvent::CollectionUpdated(list.into_boxed_slice()));
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, CoreError> {
+        let deleted = self.0.db.delete_collection(media_id)?;
+        let list = self.0.db.list_collection()?;
+        self.0
+            .emit(CoreEvent::CollectionUpdated(list.into_boxed_slice()));
+        Ok(deleted)
+    }
+
+    pub fn set_watch_status(
+        &self,
+        media_id: MediaId,
+        status: WatchStatus,
+        progress: u16,
+    ) -> Result<(), CoreError> {
+        let existing = self
+            .0
+            .db
+            .list_collection()?
+            .into_iter()
+            .find(|e| e.media_id == media_id);
+        let entry = CollectionEntry {
+            media_id,
+            mal_id: existing.as_ref().and_then(|e| e.mal_id),
+            status,
+            progress,
+            score: existing.and_then(|e| e.score),
+            updated_at_ms: now_unix_ms(),
+        };
+        self.upsert_collection(&entry)
+    }
+
+    pub fn blob_stats(&self) -> Result<BlobStats, CoreError> {
+        Ok(self.0.blobs.stats()?)
+    }
+
+    pub fn clear_cache(&self) -> Result<BlobStats, CoreError> {
+        if self.0.blob_dir.exists() {
+            for entry in std::fs::read_dir(&self.0.blob_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let stats = BlobStats {
+            count: 0,
+            total_bytes: 0,
+            max_bytes: self.0.blobs.stats()?.max_bytes,
+        };
+        self.0.emit(CoreEvent::CacheCleared(stats));
+        Ok(stats)
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
+        Ok(self.0.db.get_app_settings()?)
+    }
+
+    pub fn update_settings(&self, settings: AppSettings) -> Result<(), CoreError> {
+        self.0.db.set_app_settings(&settings, now_unix_ms())?;
+        self.0
+            .emit(CoreEvent::SettingsUpdated(Box::new(settings)));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn net_health(&self) -> NetHealth {
+        self.0.net_health()
+    }
+}
+
+fn build_status_map(collection: &[CollectionEntry]) -> HashMap<MediaId, WatchStatus> {
+    collection
+        .iter()
+        .map(|entry| (entry.media_id, entry.status))
+        .collect()
+}
+
+fn apply_watch_statuses(shelves: &mut [ShelfSnapshot], statuses: &HashMap<MediaId, WatchStatus>) {
+    if statuses.is_empty() {
+        return;
+    }
+    for shelf in shelves {
+        let mut updated = shelf.cards.to_vec();
+        for card in &mut updated {
+            card.watch_status = statuses.get(&card.id).copied();
+        }
+        shelf.cards = updated.into_boxed_slice();
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn current_season_and_year() -> (MediaSeason, u16) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = secs / 86_400;
+    let approx_year = 1970 + (days / 365) as u16;
+    let day_of_year = days % 365;
+    let season = match day_of_year {
+        0..=89 => MediaSeason::Winter,
+        90..=180 => MediaSeason::Spring,
+        181..=272 => MediaSeason::Summer,
+        _ => MediaSeason::Fall,
+    };
+    (season, approx_year)
+}
+
+/// Helper for tests and callers needing a tiny timeout on event waiting.
+pub async fn recv_event_timeout(
+    rx: &mut broadcast::Receiver<CoreEvent>,
+    timeout: Duration,
+) -> Option<CoreEvent> {
+    tokio::time::timeout(timeout, rx.recv())
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aniwatch_types::{MediaFormat, Score100, ShelfKind};
+    use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn sample_shelf() -> ShelfSnapshot {
+        let id = MediaId::try_from(154587u32).unwrap();
+        let card = aniwatch_types::MediaCard {
+            id,
+            mal_id: None,
+            title: SmolStr::new_inline("Frieren"),
+            thumb_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/thumb.jpg").unwrap()),
+            cover_url: None,
+            genres: Arc::from([SmolStr::new_inline("Fantasy")]),
+            episodes: Some(28),
+            year: Some(2023),
+            score: Some(Score100::try_from(91u8).unwrap()),
+            format: MediaFormat::Tv,
+            watch_status: None,
+        };
+        ShelfSnapshot {
+            kind: ShelfKind::Trending,
+            title: SmolStr::new_inline("Trending Now"),
+            cards: vec![card].into_boxed_slice(),
+            has_more: true,
+        }
+    }
+
+    async fn spawn_mock_anilist_server(hits: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"data":{"trending":{"pageInfo":{"hasNextPage":false},"media":[{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/t.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"}]},"seasonal":{"pageInfo":{"hasNextPage":false},"media":[]},"popular":{"pageInfo":{"hasNextPage":false},"media":[]}}}"#;
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn instant_sqlite_cache_hit_and_collection_status_overlay() {
+        let dir = tempdir().unwrap();
+        let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+        let media_id = MediaId::try_from(154587u32).unwrap();
+        handle
+            .upsert_collection(&CollectionEntry {
+                media_id,
+                mal_id: None,
+                status: WatchStatus::Watching,
+                progress: 10,
+                score: None,
+                updated_at_ms: 1000,
+            })
+            .unwrap();
+
+        let now = now_unix_ms();
+        handle
+            .inner()
+            .db()
+            .swr_set(HOME_SWR_KEY, &vec![sample_shelf()], now, 900, None)
+            .unwrap();
+
+        let mut rx = handle.subscribe();
+        let snap = handle.load_home(false).await.unwrap();
+        assert!(snap.from_cache);
+        assert_eq!(snap.shelves.len(), 1);
+        assert_eq!(
+            snap.shelves[0].cards[0].watch_status,
+            Some(WatchStatus::Watching)
+        );
+
+        let ev1 = rx.recv().await.unwrap();
+        assert!(matches!(ev1, CoreEvent::CollectionUpdated(_)));
+        let ev2 = rx.recv().await.unwrap();
+        assert!(matches!(ev2, CoreEvent::HomeUpdated(s) if s.from_cache));
+    }
+
+    #[tokio::test]
+    async fn stale_cache_emits_immediately_and_triggers_swr_background_refresh() {
+        let dir = tempdir().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let endpoint = spawn_mock_anilist_server(Arc::clone(&hits)).await;
+
+        let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+        cfg.anilist_endpoint = Some(endpoint.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+
+        // Seed expired SWR entry (fetched_at = 0, ttl = 1s -> definitely stale).
+        handle
+            .inner()
+            .db()
+            .swr_set(HOME_SWR_KEY, &vec![sample_shelf()], 0, 1, None)
+            .unwrap();
+
+        let mut rx = handle.subscribe();
+        let snap = handle.load_home(false).await.unwrap();
+        assert!(snap.from_cache);
+
+        // Wait for background SWR HomeUpdated { from_cache: false }.
+        let mut got_fresh = false;
+        for _ in 0..10 {
+            if let Some(CoreEvent::HomeUpdated(fresh)) =
+                recv_event_timeout(&mut rx, Duration::from_secs(2)).await
+            {
+                if !fresh.from_cache {
+                    got_fresh = true;
+                    assert_eq!(fresh.shelves.len(), 3);
+                    assert_eq!(fresh.shelves[0].cards[0].title, "Frieren");
+                    break;
+                }
+            }
+        }
+        assert!(got_fresh, "expected background SWR refresh event");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn viewport_update_cancels_scrolled_out_tokens() {
+        let dir = tempdir().unwrap();
+        let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+        let old_id = MediaId::try_from(100u32).unwrap();
+        let keep_id = MediaId::try_from(200u32).unwrap();
+        let old_token = CancellationToken::new();
+        let keep_token = CancellationToken::new();
+
+        handle
+            .inner()
+            .images()
+            .track_token_for_test(old_id, ImageVariant::Thumb, old_token.clone());
+        handle
+            .inner()
+            .images()
+            .track_token_for_test(keep_id, ImageVariant::Thumb, keep_token.clone());
+
+        let range = ViewportRange::new(0, 1, 2, 2, 3).unwrap();
+        let visible = vec![ImageTarget {
+            media_id: keep_id,
+            thumb_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/keep.jpg").unwrap()),
+            cover_url: None,
+            banner_url: None,
+        }];
+        handle.update_viewport(range, &visible, &[]);
+
+        assert!(old_token.is_cancelled());
+        assert!(!keep_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn offline_collection_crud_persists_and_emits_events() {
+        let dir = tempdir().unwrap();
+        let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+        let mut rx = handle.subscribe();
+
+        let id = MediaId::try_from(42u32).unwrap();
+        handle
+            .set_watch_status(id, WatchStatus::Planning, 0)
+            .unwrap();
+        assert_eq!(handle.list_collection().unwrap().len(), 1);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CoreEvent::CollectionUpdated(list) if list.len() == 1 && list[0].status == WatchStatus::Planning
+        ));
+
+        handle
+            .set_watch_status(id, WatchStatus::Watching, 5)
+            .unwrap();
+        let list = handle.list_collection().unwrap();
+        assert_eq!(list[0].progress, 5);
+        assert_eq!(list[0].status, WatchStatus::Watching);
+
+        assert!(handle.delete_collection(id).unwrap());
+        assert!(handle.list_collection().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn image_pipeline_serves_l2_blob_cache_without_network() {
+        let dir = tempdir().unwrap();
+        let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+        let id = MediaId::try_from(77u32).unwrap();
+        let payload = b"fake-webp-bytes";
+        handle
+            .inner()
+            .blobs()
+            .put(id, ImageVariant::Thumb, payload, 1000)
+            .unwrap();
+
+        let url = SafeImageUrl::try_from("https://s4.anilist.co/unreachable.jpg").unwrap();
+        let bytes = handle
+            .request_image(
+                id,
+                ImageVariant::Thumb,
+                url,
+                LoadPriority::Visible,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), payload);
+    }
+}

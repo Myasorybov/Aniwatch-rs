@@ -1,29 +1,41 @@
 use std::sync::Arc;
 
-use aniwatch_types::{MediaCard, MediaFormat, MediaId};
+use aniwatch_core::ImageTarget;
+use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaCard, MediaFormat, MediaId};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, Entity, ImageSource, IntoElement, ObjectFit, ParentElement, Render, RenderImage,
-    SharedString, Styled, StyledImage, Task, Window, div, img, px,
+    Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
+    Window, div, img, px,
 };
+use tokio_util::sync::CancellationToken;
 
-use crate::image_cache::{DecodedImageKey, L1ImageCache, decode_and_resize_to_render_image};
+use crate::image_cache::DecodedImageKey;
+use crate::runtime::{CoreBridge, ImageDecodeRequest};
 use crate::theme::Theme;
 
+const CARD_DECODE_WIDTH: u16 = 352;
+const CARD_DECODE_HEIGHT: u16 = 480;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CardSelected(pub MediaId);
+
 /// Fine-grained card entity so poster decode / hover updates notify only this card.
-#[allow(dead_code)]
 pub struct MediaCardView {
     pub id: MediaId,
     title: SharedString,
     format_badge: SharedString,
     score_badge: Option<SharedString>,
     episodes_badge: Option<SharedString>,
+    image_target: ImageTarget,
     poster: Option<Arc<RenderImage>>,
     decode_task: Option<Task<()>>,
+    cancel_token: Option<CancellationToken>,
     theme: Theme,
 }
 
-#[allow(dead_code)]
+impl EventEmitter<CardSelected> for MediaCardView {}
+
 impl MediaCardView {
     #[must_use]
     pub fn new(card: &MediaCard, theme: Theme) -> Self {
@@ -37,23 +49,22 @@ impl MediaCardView {
             episodes_badge: card
                 .episodes
                 .map(|ep| SharedString::from(format!("{ep} ep"))),
+            image_target: ImageTarget {
+                media_id: card.id,
+                thumb_url: card.thumb_url.clone(),
+                cover_url: card.cover_url.clone(),
+                banner_url: None,
+            },
             poster: None,
             decode_task: None,
+            cancel_token: None,
             theme,
         }
     }
 
-    pub fn update_card(&mut self, card: &MediaCard, cx: &mut Context<Self>) {
-        self.id = card.id;
-        self.title = SharedString::from(card.title.as_str().to_owned());
-        self.format_badge = format_label(card.format);
-        self.score_badge = card
-            .score
-            .map(|s| SharedString::from(format!("{:.1}", f32::from(s.get()) / 10.0)));
-        self.episodes_badge = card
-            .episodes
-            .map(|ep| SharedString::from(format!("{ep} ep")));
-        cx.notify();
+    #[must_use]
+    pub fn image_target(&self) -> ImageTarget {
+        self.image_target.clone()
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -64,50 +75,103 @@ impl MediaCardView {
     pub fn set_poster(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         self.poster = image;
         self.decode_task = None;
+        self.cancel_token = None;
         cx.notify();
     }
 
-    /// Cancels any stale decode task and decodes/resizes raw image bytes off-thread.
-    pub fn request_decode_bytes(
+    /// Requests the card's poster via `CoreBridge` (L1 -> L2 BlobStore -> L3 Net),
+    /// preferring the smallest variant (`Thumb` -> `Cover`) first.
+    pub fn ensure_poster(
         &mut self,
-        key: DecodedImageKey,
-        raw_bytes: Vec<u8>,
-        cache: Entity<L1ImageCache>,
+        bridge: &CoreBridge,
+        priority: LoadPriority,
         cx: &mut Context<Self>,
     ) {
-        if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
-            self.set_poster(Some(hit), cx);
+        if self.poster.is_some() || self.decode_task.is_some() {
             return;
         }
 
-        let target_w = u32::from(key.target_width);
-        let target_h = u32::from(key.target_height);
+        let Some((variant, url)) = self
+            .image_target
+            .thumb_url
+            .clone()
+            .map(|u| (ImageVariant::Thumb, u))
+            .or_else(|| {
+                self.image_target
+                    .cover_url
+                    .clone()
+                    .map(|u| (ImageVariant::Cover, u))
+            })
+        else {
+            return;
+        };
 
-        // Replacing `self.decode_task` drops and cancels any previous in-flight decode.
+        let key = DecodedImageKey {
+            key: ImageKey {
+                id: ImageId::new(self.id.as_nonzero()),
+                variant,
+            },
+            target_width: CARD_DECODE_WIDTH,
+            target_height: CARD_DECODE_HEIGHT,
+        };
+
+        let cache = bridge.image_cache().clone();
+        if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
+            self.poster = Some(hit);
+            cx.notify();
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        self.cancel_token = Some(cancel.clone());
+        let media_id = self.id;
+        let bridge = bridge.clone();
+
         self.decode_task = Some(cx.spawn(async move |this, cx| {
-            let decoded = cx
-                .background_executor()
-                .spawn(async move { decode_and_resize_to_render_image(&raw_bytes, target_w, target_h) })
+            let decoded = bridge
+                .fetch_and_decode_image(ImageDecodeRequest {
+                    media_id,
+                    variant,
+                    url,
+                    priority,
+                    target_width: CARD_DECODE_WIDTH,
+                    target_height: CARD_DECODE_HEIGHT,
+                    cancel,
+                })
                 .await;
 
-            if let Ok(render_img) = decoded {
+            if let Some((decoded_key, render_img)) = decoded {
                 let _ = cache.update(cx, |c, cx| {
-                    c.insert(key, Arc::clone(&render_img), None, cx);
+                    c.insert(decoded_key, Arc::clone(&render_img), None, cx);
                 });
                 let _ = this.update(cx, |view, cx| {
                     view.set_poster(Some(render_img), cx);
+                });
+            } else {
+                let _ = this.update(cx, |view, _cx| {
+                    view.decode_task = None;
+                    view.cancel_token = None;
                 });
             }
         }));
     }
 
     pub fn cancel_pending(&mut self) {
+        if let Some(token) = self.cancel_token.take() {
+            token.cancel();
+        }
         self.decode_task = None;
     }
 }
 
+impl Drop for MediaCardView {
+    fn drop(&mut self) {
+        self.cancel_pending();
+    }
+}
+
 impl Render for MediaCardView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
         let cover = if let Some(poster) = &self.poster {
@@ -131,14 +195,19 @@ impl Render for MediaCardView {
         };
 
         div()
+            .id(("media-card", usize::try_from(self.id.get()).unwrap_or(0)))
             .w(px(176.0))
             .bg(theme.bg_surface)
             .border_1()
             .border_color(theme.border)
             .rounded(px(8.0))
             .overflow_hidden()
+            .cursor_pointer()
             .flex()
             .flex_col()
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                cx.emit(CardSelected(this.id));
+            }))
             .child(cover)
             .child(
                 div()
@@ -185,7 +254,6 @@ impl Render for MediaCardView {
     }
 }
 
-#[allow(dead_code)]
 const fn format_label(format: MediaFormat) -> SharedString {
     match format {
         MediaFormat::Tv => SharedString::new_static("TV"),

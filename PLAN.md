@@ -1,8 +1,8 @@
 # PLAN — План разработки Aniwatch-rs
 
 ## Resume Header
-- **Current Phase:** Phase 0 — Foundation (Stage B: Workspace & Crate Skeleton)
-- **Next Step:** Implement `aniwatch-core` (`CoreHandle`, `UiCommand` loop, SWR orchestration, viewport-priority image scheduler) and wire it to `aniwatch-desktop`
+- **Current Phase:** Phase 3 — GPUI Desktop Core Screens (Phases 0–3 core foundation complete)
+- **Next Step:** Implement `animori-data` SQLite indexer, Shikimori sync, and Phase 4 Video Sources & Playback (Aniliberty, Kodik, AnimeThemes, MPV)
 
 ---
 
@@ -23,35 +23,36 @@
 - [x] Add `scripts/check-rust-rules.sh` (static gate banning `#[async_trait]` and `dyn Trait`) and verify `cargo test -p aniwatch-types` + `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] Implement `crates/aniwatch-store`: SQLite WAL connection pool, schema migrations, SWR cache table, `BlobStore` / poster disk store
 - [x] Implement `crates/aniwatch-net`: `reqwest` (`rustls`, HTTP/2), singleflight coalescing, adaptive rate-limiter
-- [ ] Implement `crates/aniwatch-core`: `CoreHandle`, `UiCommand` loop, bounded channels (`mpsc`/`watch`), SWR orchestration
+- [x] Implement `crates/aniwatch-core`: `CoreHandle`, `UiCommand` loop, bounded channels (`mpsc`/`watch`), SWR orchestration
 - [x] Implement `crates/aniwatch-desktop`: minimal `gpui = "0.2.2"` `Application` window booting `<50ms` from core snapshot (theme, shell, card, L1 image cache)
 
 ---
 
 ## Phase 1: Local-First Storage, SWR Engine & Batched API
-- [ ] Implement SQLite SWR cache (`fresh` / `stale` / `miss`) with per-key ±20% TTL jitter (`cache-life` rules)
+- [x] Implement SQLite SWR cache (`fresh` / `stale` / `miss`) with per-key ±20% TTL jitter (`cache-life` rules)
 - [ ] Implement `animori-data` downloader (SHA-256 + gzip stream) and SQLite indexer (replace full-JSON startup parse with indexed `MAL <-> AniList` & Russian title lookups `<1ms`)
-- [ ] Implement HTTP/2 AniList GraphQL client with compact queries (strip unused `tags`/`relations` from shelf cards) and multi-shelf query batching (`alias0: Page...`)
-- [ ] Implement singleflight request coalescing + 429/backoff state persisted in SQLite
-- [ ] Wire `<50ms` cold start: emit cached shelves/collection immediately on boot, revalidate stale entries in background
+- [x] Implement HTTP/2 AniList GraphQL client with compact queries (strip unused `tags`/`relations` from shelf cards) and multi-shelf query batching (`alias0: Page...`)
+- [x] Implement singleflight request coalescing + 429/backoff state persisted in SQLite
+- [x] Wire `<50ms` cold start: emit cached shelves/collection immediately on boot, revalidate stale entries in background
 
 ---
 
 ## Phase 2: Multi-Tier Image Pipeline & Viewport Priority
-- [ ] Implement 3-tier image cache: L1 decoded `RenderImage` LRU (GPUI), L2 compressed disk `BlobStore` (bounded 256 MiB LRU, zero base64), L3 network
-- [ ] Implement `ViewportRange` tracking from GPUI `uniform_list` to `aniwatch-core`
-- [ ] Implement priority image scheduler: `Visible` > `Preload` (adjacent rows) > `Background`, with `CancellationToken` / dropped `Task` cancellation on scroll-away
-- [ ] Implement smallest-variant-first loading (`medium` thumbnail before `large` cover/banner) with bounded concurrent download + decode slots (e.g. 4 network, 2–4 CPU decode)
-- [ ] Implement per-card `Entity<CardState>` or targeted image-ready events (eliminate global reactive stamp invalidation)
+- [x] Implement 3-tier image cache: L1 decoded `RenderImage` LRU (GPUI), L2 compressed disk `BlobStore` (bounded 256 MiB LRU, zero base64), L3 network
+- [x] Implement `ViewportRange` tracking from GPUI `uniform_list` to `aniwatch-core`
+- [x] Implement priority image scheduler: `Visible` > `Preload` (adjacent rows) > `Background`, with `CancellationToken` / dropped `Task` cancellation on scroll-away
+- [x] Implement smallest-variant-first loading (`medium` thumbnail before `large` cover/banner) with bounded concurrent download + decode slots (4 network, bounded CPU decode)
+- [x] Implement per-card `Entity<MediaCardView>` targeted updates (eliminate global reactive stamp invalidation)
 
 ---
 
 ## Phase 3: GPUI Desktop Core Screens
-- [ ] Implement Home screen: hero banner + virtualized horizontal/vertical shelves (`uniform_list`)
-- [ ] Implement Catalog & Search screen: filters, debounced search, infinite scroll `LoadMore`
-- [ ] Implement Media Details screen: synopsis, Russian title from indexed dataset, episodes, recommendations, relations
-- [ ] Implement User Lists / Collection screen (AniList / Shikimori sync + offline optimistic updates)
-- [ ] Implement Settings screen: cache stats/eviction, network health, OAuth account connection (OS keyring)
+- [x] Implement Home screen: virtualized `uniform_list` shelves (Trending, Seasonal, Popular) with `ViewportRange` reporting
+- [x] Implement Catalog & Search screen: format filters, debounced search (`Task` cancellation), virtualized results grid
+- [x] Implement Media Details screen: cover, synopsis, episodes, score, format, status, Add/Edit/Remove My List controls
+- [x] Implement User Lists / Collection screen: offline-first tabs (`All`/`Watching`/`Completed`/`Planned`/`Paused`/`Dropped`), `+1` episode, SQLite persistence
+- [x] Implement Settings screen: Dark/Light theme toggle, disk cache stats + Clear Cache, low-bandwidth mode toggle, proxy config, live `NetHealth` badge
+- [ ] Add AniList/Shikimori OAuth account sync & Russian title dataset integration in Details/Search
 
 ---
 
