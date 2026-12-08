@@ -99,7 +99,7 @@ impl DatasetClient {
 
         let manifest: DatasetManifest = serde_json::from_slice(&manifest_bytes)?;
         if manifest.built_at.is_empty() {
-            return Err(NetError::Decode(SmolStr::new_inline(
+            return Err(NetError::Decode(SmolStr::new_static(
                 "dataset manifest missing builtAt",
             )));
         }
@@ -108,13 +108,13 @@ impl DatasetClient {
             .files
             .iter()
             .find(|f| f.name.as_ref() == "titles-anime.json.gz")
-            .ok_or_else(|| NetError::Decode(SmolStr::new_inline("missing titles-anime.json.gz")))?;
+            .ok_or_else(|| NetError::Decode(SmolStr::new_static("missing titles-anime.json.gz")))?;
         let map_ref = manifest
             .files
             .iter()
             .find(|f| f.name.as_ref() == "map-mal-anilist.json.gz")
             .ok_or_else(|| {
-                NetError::Decode(SmolStr::new_inline("missing map-mal-anilist.json.gz"))
+                NetError::Decode(SmolStr::new_static("missing map-mal-anilist.json.gz"))
             })?;
 
         let titles_url = format!("{}/{}", self.base_url.trim_end_matches('/'), titles_ref.name);

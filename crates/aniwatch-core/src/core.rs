@@ -728,7 +728,7 @@ impl CoreHandle {
         let stream = match lookup {
             Lookup::Aniliberty(Some(stream)) => stream,
             Lookup::Aniliberty(None) => {
-                return Err(CoreError::Net(NetError::Decode(SmolStr::new_inline(
+                return Err(CoreError::Net(NetError::Decode(SmolStr::new_static(
                     "aniliberty stream not found for episode",
                 ))));
             }
@@ -740,7 +740,7 @@ impl CoreHandle {
                     .await?
             }
             Lookup::KodikUrl(None) => {
-                return Err(CoreError::Net(NetError::Decode(SmolStr::new_inline(
+                return Err(CoreError::Net(NetError::Decode(SmolStr::new_static(
                     "kodik episode link not found",
                 ))));
             }
@@ -1038,10 +1038,10 @@ mod tests {
         let card = aniwatch_types::MediaCard {
             id,
             mal_id: None,
-            title: SmolStr::new_inline("Frieren"),
+            title: SmolStr::new_static("Frieren"),
             thumb_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/thumb.jpg").unwrap()),
             cover_url: None,
-            genres: Arc::from([SmolStr::new_inline("Fantasy")]),
+            genres: Arc::from([SmolStr::new_static("Fantasy")]),
             episodes: Some(28),
             year: Some(2023),
             score: Some(Score100::try_from(91u8).unwrap()),
@@ -1052,7 +1052,7 @@ mod tests {
         cards.push(card, None);
         ShelfSnapshot {
             kind: ShelfKind::Trending,
-            title: SmolStr::new_inline("Trending Now"),
+            title: SmolStr::new_static("Trending Now"),
             cards,
             has_more: true,
         }

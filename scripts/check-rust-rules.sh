@@ -31,10 +31,11 @@ check_pattern() {
 
 check_pattern "forbidden #[async_trait]" '#\[[[:space:]]*async_trait'
 check_pattern "forbidden dyn Trait" '(^|[^[:alnum:]_])dyn[[:space:]]+[A-Za-z_(]'
+check_pattern "forbidden SmolStr::new_inline" 'SmolStr::new_inline'
 
 if [[ "$violations" -gt 0 ]]; then
   echo "Found $violations Rust rule violation(s)." >&2
   exit 1
 fi
 
-echo "check-rust-rules.sh: OK (no #[async_trait] or dyn Trait found in crates/)"
+echo "check-rust-rules.sh: OK (no #[async_trait], dyn Trait, or SmolStr::new_inline found in crates/)"

@@ -104,7 +104,7 @@ impl KodikClient {
 
         let html_bytes = self.get_bytes(&normalized, Some(&referer), cancel).await?;
         let html = std::str::from_utf8(&html_bytes)
-            .map_err(|_| NetError::Decode(SmolStr::new_inline("kodik page not utf-8")))?;
+            .map_err(|_| NetError::Decode(SmolStr::new_static("kodik page not utf-8")))?;
 
         let fields = extract_page_fields(html)?;
         let ftor_url = format!("{}/ftor", self.player_base.trim_end_matches('/'));
@@ -306,7 +306,7 @@ pub fn decode_kodik_search(json_bytes: &[u8]) -> Result<Vec<KodikTranslationData
         } else if let Some(movie_link) = item.link {
             ep_rows.push((
                 1,
-                SmolStr::new_inline("Фильм"),
+                SmolStr::new_static("Фильм"),
                 movie_link.into_owned().into_boxed_str(),
             ));
         }
@@ -376,22 +376,22 @@ impl KodikPageFields {
 pub fn extract_page_fields(html: &str) -> Result<KodikPageFields, NetError> {
     let d = extract_js_var(html, "domain").unwrap_or("");
     let d_sign = extract_js_var(html, "d_sign").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_inline("kodik page missing d_sign"))
+        NetError::Decode(SmolStr::new_static("kodik page missing d_sign"))
     })?;
     let pd = extract_js_var(html, "pd").unwrap_or("");
     let pd_sign = extract_js_var(html, "pd_sign").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_inline("kodik page missing pd_sign"))
+        NetError::Decode(SmolStr::new_static("kodik page missing pd_sign"))
     })?;
     let r#ref = extract_js_var(html, "ref").unwrap_or("");
     let ref_sign = extract_js_var(html, "ref_sign").unwrap_or("");
     let media_type = extract_url_param_or_var(html, "type").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_inline("kodik page missing videoInfo.type"))
+        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.type"))
     })?;
     let hash = extract_url_param_or_var(html, "hash").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_inline("kodik page missing videoInfo.hash"))
+        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.hash"))
     })?;
     let id = extract_url_param_or_var(html, "id").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_inline("kodik page missing videoInfo.id"))
+        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.id"))
     })?;
 
     Ok(KodikPageFields {

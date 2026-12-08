@@ -31,8 +31,8 @@ impl AnilibertyRelease {
     #[must_use]
     pub fn to_translation_option(&self) -> TranslationOption {
         TranslationOption {
-            id: SmolStr::new_inline(ANILIBERTY_TRANSLATION_ID),
-            title: SmolStr::new_inline("AniLiberty"),
+            id: SmolStr::new_static(ANILIBERTY_TRANSLATION_ID),
+            title: SmolStr::new_static("AniLiberty"),
             kind: VideoSourceKind::Aniliberty,
             episodes_count: u16::try_from(self.episodes.len()).unwrap_or(u16::MAX),
         }

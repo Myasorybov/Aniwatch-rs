@@ -619,7 +619,7 @@ fn check_gql_data<'a, T>(env: GqlEnvelope<'a, T>) -> Result<T, NetError> {
         return Err(NetError::GraphQl(SmolStr::from(first_err.message.as_ref())));
     }
     env.data
-        .ok_or_else(|| NetError::GraphQl(SmolStr::new_inline("missing GraphQL data field")))
+        .ok_or_else(|| NetError::GraphQl(SmolStr::new_static("missing GraphQL data field")))
 }
 
 fn convert_card(raw: &RawMedia<'_>) -> Option<MediaCard> {
@@ -687,7 +687,7 @@ fn convert_page_to_shelf(
     }
     ShelfSnapshot {
         kind,
-        title: SmolStr::new_inline(title),
+        title: SmolStr::new_static(title),
         cards,
         has_more: page.page_info.is_some_and(|p| p.has_next_page),
     }
@@ -758,10 +758,10 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
     let data = check_gql_data(env)?;
     let raw = data
         .media
-        .ok_or_else(|| NetError::GraphQl(SmolStr::new_inline("media not found")))?;
+        .ok_or_else(|| NetError::GraphQl(SmolStr::new_static("media not found")))?;
 
     let card = convert_card(&raw)
-        .ok_or_else(|| NetError::GraphQl(SmolStr::new_inline("invalid media id")))?;
+        .ok_or_else(|| NetError::GraphQl(SmolStr::new_static("invalid media id")))?;
     let native_title = raw
         .title
         .as_ref()
@@ -1034,8 +1034,8 @@ mod tests {
     fn decodes_media_detail_and_airing_fixtures() {
         let detail = decode_media_detail(DETAIL_FIXTURE).expect("decode detail");
         assert_eq!(detail.card.id.get(), 154587);
-        assert_eq!(detail.studios.as_slice(), &[SmolStr::new_inline("Madhouse")]);
-        assert_eq!(detail.tags.as_ref(), &[SmolStr::new_inline("Travel")]);
+        assert_eq!(detail.studios.as_slice(), &[SmolStr::new_static("Madhouse")]);
+        assert_eq!(detail.tags.as_ref(), &[SmolStr::new_static("Travel")]);
         assert_eq!(detail.duration_mins, Some(24));
         assert_eq!(detail.season, Some(MediaSeason::Fall));
         assert!(!detail.is_adult);
