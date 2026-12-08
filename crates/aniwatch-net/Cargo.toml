@@ -9,3 +9,14 @@ workspace = true
 
 [dependencies]
 aniwatch-types.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

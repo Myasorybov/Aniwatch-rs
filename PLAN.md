@@ -2,7 +2,7 @@
 
 ## Resume Header
 - **Current Phase:** Phase 0 — Foundation (Stage B: Workspace & Crate Skeleton)
-- **Next Step:** Implement `aniwatch-store` (SQLite WAL, SWR cache, dataset indexer, BlobStore) and `aniwatch-net` (HTTP/2, singleflight, AniList/Shikimori/dataset clients)
+- **Next Step:** Implement `aniwatch-core` (`CoreHandle`, `UiCommand` loop, SWR orchestration, viewport-priority image scheduler) and wire it to `aniwatch-desktop`
 
 ---
 
@@ -21,10 +21,10 @@
 - [x] Create `crates/aniwatch-types`: `NonZero*` IDs (`MediaId`, `MalId`, `ImageId`), validated newtypes (`TryFrom`), `ViewportRange`, `UiCommand`, `UiEvent`, `const assert` layout checks, and unit tests
 - [x] Create compiling stubs for `crates/aniwatch-store`, `crates/aniwatch-net`, `crates/aniwatch-core`, `crates/aniwatch-desktop`
 - [x] Add `scripts/check-rust-rules.sh` (static gate banning `#[async_trait]` and `dyn Trait`) and verify `cargo test -p aniwatch-types` + `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] Implement `crates/aniwatch-store`: SQLite WAL connection pool, schema migrations, SWR cache table, `BlobStore` / poster disk store
-- [ ] Implement `crates/aniwatch-net`: `reqwest` (`rustls`, HTTP/2), singleflight coalescing, adaptive rate-limiter
+- [x] Implement `crates/aniwatch-store`: SQLite WAL connection pool, schema migrations, SWR cache table, `BlobStore` / poster disk store
+- [x] Implement `crates/aniwatch-net`: `reqwest` (`rustls`, HTTP/2), singleflight coalescing, adaptive rate-limiter
 - [ ] Implement `crates/aniwatch-core`: `CoreHandle`, `UiCommand` loop, bounded channels (`mpsc`/`watch`), SWR orchestration
-- [ ] Implement `crates/aniwatch-desktop`: minimal `gpui = "0.2.2"` `Application` window booting `<50ms` from core snapshot
+- [x] Implement `crates/aniwatch-desktop`: minimal `gpui = "0.2.2"` `Application` window booting `<50ms` from core snapshot (theme, shell, card, L1 image cache)
 
 ---
 

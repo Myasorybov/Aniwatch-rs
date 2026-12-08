@@ -1,5 +1,9 @@
-//! Local-first SQLite WAL storage and bounded cover BlobStore.
+//! Local-first SQLite WAL storage, SWR cache, and bounded disk BlobStore.
 
-pub fn store_crate_ready() -> bool {
-    true
-}
+pub mod blob;
+pub mod error;
+pub mod sqlite;
+
+pub use blob::{BlobStats, BlobStore, DEFAULT_BLOB_BUDGET_BYTES, MAX_SINGLE_BLOB_BYTES};
+pub use error::StoreError;
+pub use sqlite::{CacheLookup, SqliteStore};

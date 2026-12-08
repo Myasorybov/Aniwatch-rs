@@ -10,3 +10,7 @@ workspace = true
 [dependencies]
 aniwatch-types.workspace = true
 aniwatch-core.workspace = true
+gpui.workspace = true
+image.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
