@@ -2,9 +2,8 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::ids::{MediaId, ValidationError};
-use crate::media::{
-    AiringEntry, ImageKey, MediaCard, MediaDetail, SearchFilter, ShelfKind, WatchStatus,
-};
+use crate::media::{ImageKey, MediaDetail, SearchFilter, ShelfKind, WatchStatus};
+use crate::soa::{AiringTable, MediaCardTable};
 
 /// Visible and preload index ranges reported by virtualized UI lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,14 +76,14 @@ impl Default for AppSettings {
 pub struct ShelfSnapshot {
     pub kind: ShelfKind,
     pub title: SmolStr,
-    pub cards: Box<[MediaCard]>,
+    pub cards: MediaCardTable,
     pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeSnapshot {
     pub shelves: Box<[ShelfSnapshot]>,
-    pub airing: Box<[AiringEntry]>,
+    pub airing: AiringTable,
     pub net_health: NetHealth,
     pub from_cache: bool,
     pub generated_at_ms: u64,
@@ -93,7 +92,7 @@ pub struct HomeSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResults {
     pub query: SmolStr,
-    pub cards: Box<[MediaCard]>,
+    pub cards: MediaCardTable,
     pub has_more: bool,
 }
 

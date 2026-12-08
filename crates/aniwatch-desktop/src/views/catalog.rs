@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use aniwatch_core::{CoreCommand, ImageTarget};
+use aniwatch_types::soa::MediaCardTable;
 use aniwatch_types::{LoadPriority, MediaFormat, SearchFilter, SearchResults, ViewportRange};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -24,6 +25,7 @@ pub struct CatalogView {
     query: String,
     query_display: SharedString,
     selected_format: Option<MediaFormat>,
+    table: MediaCardTable,
     cards: Vec<Entity<MediaCardView>>,
     debounce_task: Option<Task<()>>,
     scroll_handle: UniformListScrollHandle,
@@ -42,6 +44,7 @@ impl CatalogView {
             query: String::new(),
             query_display: SharedString::new_static(""),
             selected_format: None,
+            table: MediaCardTable::new(),
             cards: Vec::new(),
             debounce_task: None,
             scroll_handle: UniformListScrollHandle::default(),
@@ -59,17 +62,28 @@ impl CatalogView {
         cx.notify();
     }
 
-    pub fn apply_results(&mut self, results: &SearchResults, cx: &mut Context<Self>) {
+    pub fn apply_results(
+        &mut self,
+        results: &SearchResults,
+        prefer_russian: bool,
+        cx: &mut Context<Self>,
+    ) {
         let theme = self.theme;
         let mut subscriptions = Vec::with_capacity(results.cards.len());
         let mut cards = Vec::with_capacity(results.cards.len());
-        for card in &results.cards {
-            let entity = cx.new(|_| MediaCardView::new(card, theme));
-            subscriptions.push(cx.subscribe(&entity, |_this, _emitter, event: &CardSelected, cx| {
-                cx.emit(*event);
-            }));
-            cards.push(entity);
+        for idx in 0..results.cards.len() {
+            if let Some(row) = results.cards.get(idx) {
+                let entity = cx.new(|_| MediaCardView::from_ref(row, prefer_russian, theme));
+                subscriptions.push(cx.subscribe(
+                    &entity,
+                    |_this, _emitter, event: &CardSelected, cx| {
+                        cx.emit(*event);
+                    },
+                ));
+                cards.push(entity);
+            }
         }
+        self.table = results.cards.clone();
         self.cards = cards;
         self.last_viewport = None;
         self._subscriptions = subscriptions;
@@ -168,11 +182,15 @@ impl CatalogView {
         let mut visible_targets: Vec<ImageTarget> = Vec::with_capacity(visible_end - visible_start);
         for (idx, card) in self.cards.iter().enumerate() {
             if idx >= visible_start && idx < visible_end {
-                let target = card.update(cx, |c, cx| {
+                card.update(cx, |c, cx| {
                     c.ensure_poster(&self.bridge, LoadPriority::Visible, cx);
-                    c.image_target()
                 });
-                visible_targets.push(target);
+                visible_targets.push(ImageTarget {
+                    media_id: self.table.ids[idx],
+                    thumb_url: self.table.thumb_urls[idx].clone(),
+                    cover_url: self.table.cover_urls[idx].clone(),
+                    banner_url: None,
+                });
             } else if (idx >= preload_start && idx < visible_start)
                 || (idx >= visible_end && idx < preload_end)
             {
@@ -184,14 +202,14 @@ impl CatalogView {
             }
         }
 
-        let preload_targets: Vec<ImageTarget> = self.cards[preload_start..preload_end]
-            .iter()
-            .enumerate()
-            .filter(|(offset, _)| {
-                let idx = preload_start + *offset;
-                idx < visible_start || idx >= visible_end
+        let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
+            .filter(|&idx| idx < visible_start || idx >= visible_end)
+            .map(|idx| ImageTarget {
+                media_id: self.table.ids[idx],
+                thumb_url: self.table.thumb_urls[idx].clone(),
+                cover_url: self.table.cover_urls[idx].clone(),
+                banner_url: None,
             })
-            .map(|(_, card)| card.read(cx).image_target())
             .collect();
 
         self.bridge

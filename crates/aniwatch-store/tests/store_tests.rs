@@ -167,3 +167,92 @@ fn blob_store_put_get_and_lru_eviction() {
     assert_eq!(stats.count, 2);
     assert_eq!(stats.total_bytes, 90);
 }
+
+#[test]
+fn dataset_soa_collection_and_watch_positions() {
+    use aniwatch_types::{EpisodeNumber, MediaCardTable, WatchPosition};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id1 = MediaId::try_from(1u32).unwrap();
+    let id2 = MediaId::try_from(2u32).unwrap();
+    let mal1 = MalId::try_from(101u32).unwrap();
+
+    // Populate indexed dataset.
+    store
+        .bulk_replace_dataset(
+            &[(101, "Ковбой Бибоп"), (102, "Триган")],
+            &[(101, 1), (102, 2)],
+            "2026-12-01",
+            Some("\"etag-ds\""),
+        )
+        .unwrap();
+
+    assert_eq!(store.lookup_mal_id(id1).unwrap(), Some(mal1));
+    assert_eq!(
+        store.lookup_russian_title(mal1).unwrap().as_deref(),
+        Some("Ковбой Бибоп")
+    );
+    assert_eq!(
+        store.lookup_russian_title_by_anilist(id2).unwrap().as_deref(),
+        Some("Триган")
+    );
+    assert_eq!(store.get_dataset_meta("built_at").unwrap().as_deref(), Some("2026-12-01"));
+
+    // SoA MediaCardTable batch upsert + Russian title enrichment.
+    let mut cards = MediaCardTable::new();
+    let mut c1 = sample_card(1);
+    c1.mal_id = None;
+    cards.push(c1, None);
+    cards.push(sample_card(2), None);
+
+    store.enrich_cards_with_russian_titles(&mut cards).unwrap();
+    assert_eq!(cards.mal_ids[0], Some(mal1));
+    assert_eq!(cards.russian_titles[0].as_deref(), Some("Ковбой Бибоп"));
+    store.upsert_media_card_table(&cards, 1000).unwrap();
+
+    // CollectionTable joined with media_cards + dataset_titles.
+    store
+        .upsert_collection(&CollectionEntry {
+            media_id: id1,
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 4,
+            score: Some(Score100::try_from(95u8).unwrap()),
+            updated_at_ms: 500,
+        })
+        .unwrap();
+
+    let coll = store.load_collection_table().unwrap();
+    coll.assert_invariants();
+    assert_eq!(coll.len(), 1);
+    let row = coll.get(0).unwrap();
+    assert_eq!(row.title, "Anime #1");
+    assert_eq!(row.russian_title, Some("Ковбой Бибоп"));
+    assert_eq!(row.display_title(true), "Ковбой Бибоп");
+
+    // Watch positions.
+    store
+        .upsert_watch_position(&WatchPosition {
+            media_id: id1,
+            episode: EpisodeNumber::try_from(1u16).unwrap(),
+            position_sec: 420,
+            duration_sec: 1440,
+            updated_at_ms: 1000,
+        })
+        .unwrap();
+    store
+        .upsert_watch_position(&WatchPosition {
+            media_id: id1,
+            episode: EpisodeNumber::try_from(2u16).unwrap(),
+            position_sec: 120,
+            duration_sec: 1440,
+            updated_at_ms: 2000,
+        })
+        .unwrap();
+
+    let positions = store.list_watch_positions(id1).unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].episode.get(), 1);
+    assert_eq!(positions[0].position_sec, 420);
+    assert_eq!(positions[1].episode.get(), 2);
+}

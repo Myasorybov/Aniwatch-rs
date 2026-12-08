@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use aniwatch_core::ImageTarget;
-use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaCard, MediaFormat, MediaId};
+use aniwatch_types::soa::MediaCardRef;
+use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaFormat, MediaId};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
@@ -38,10 +39,11 @@ impl EventEmitter<CardSelected> for MediaCardView {}
 
 impl MediaCardView {
     #[must_use]
-    pub fn new(card: &MediaCard, theme: Theme) -> Self {
+    pub fn from_ref(card: MediaCardRef<'_>, prefer_russian: bool, theme: Theme) -> Self {
+        let display_title = card.display_title(prefer_russian);
         Self {
             id: card.id,
-            title: SharedString::from(card.title.as_str().to_owned()),
+            title: SharedString::from(display_title.to_owned()),
             format_badge: format_label(card.format),
             score_badge: card
                 .score
@@ -51,8 +53,8 @@ impl MediaCardView {
                 .map(|ep| SharedString::from(format!("{ep} ep"))),
             image_target: ImageTarget {
                 media_id: card.id,
-                thumb_url: card.thumb_url.clone(),
-                cover_url: card.cover_url.clone(),
+                thumb_url: card.thumb_url.cloned(),
+                cover_url: card.cover_url.cloned(),
                 banner_url: None,
             },
             poster: None,
@@ -60,11 +62,6 @@ impl MediaCardView {
             cancel_token: None,
             theme,
         }
-    }
-
-    #[must_use]
-    pub fn image_target(&self) -> ImageTarget {
-        self.image_target.clone()
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {

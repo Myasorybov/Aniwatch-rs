@@ -14,6 +14,7 @@ serde.workspace = true
 postcard.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
+smol_str.workspace = true
 bytes.workspace = true
 sha2.workspace = true
 tracing.workspace = true

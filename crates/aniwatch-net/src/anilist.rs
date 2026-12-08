@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
-    AiringEntry, EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, MediaSeason,
-    NetHealth, SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
+    EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, MediaSeason, NetHealth,
+    SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
 };
 use bytes::BytesMut;
 use reqwest::header::HeaderMap;
@@ -152,6 +153,8 @@ query AiringSchedule($from: Int, $to: Int, $page: Int, $perPage: Int) {
       media {
         id
         isAdult
+        title { romaji english native }
+        coverImage { medium }
       }
     }
   }
@@ -317,7 +320,7 @@ impl AniListClient {
         page: u16,
         per_page: u8,
         cancel: &CancellationToken,
-    ) -> Result<Box<[AiringEntry]>, NetError> {
+    ) -> Result<AiringTable, NetError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Vars {
@@ -676,12 +679,12 @@ fn convert_page_to_shelf(
     title: &'static str,
     page: RawMediaPage<'_>,
 ) -> ShelfSnapshot {
-    let cards: Box<[MediaCard]> = page
-        .media
-        .iter()
-        .filter_map(convert_card)
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let mut cards = MediaCardTable::with_capacity(page.media.len());
+    for raw in &page.media {
+        if let Some(card) = convert_card(raw) {
+            cards.push(card, None);
+        }
+    }
     ShelfSnapshot {
         kind,
         title: SmolStr::new_inline(title),
@@ -728,13 +731,12 @@ pub fn decode_search_results(
     let env: GqlEnvelope<'_, SearchData<'_>> = serde_json::from_slice(json_bytes)?;
     let data = check_gql_data(env)?;
 
-    let cards: Box<[MediaCard]> = data
-        .page
-        .media
-        .iter()
-        .filter_map(convert_card)
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let mut cards = MediaCardTable::with_capacity(data.page.media.len());
+    for raw in &data.page.media {
+        if let Some(card) = convert_card(raw) {
+            cards.push(card, None);
+        }
+    }
 
     Ok(SearchResults {
         query,
@@ -799,61 +801,86 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
     })
 }
 
-/// Decodes an Airing Schedule GraphQL JSON response into [`AiringEntry`] items.
-pub fn decode_airing_schedule(json_bytes: &[u8]) -> Result<Box<[AiringEntry]>, NetError> {
+/// Decodes an Airing Schedule GraphQL JSON response into an [`AiringTable`].
+pub fn decode_airing_schedule(json_bytes: &[u8]) -> Result<AiringTable, NetError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
-    struct AiringData {
-        page: RawAiringPage,
+    struct AiringData<'a> {
+        #[serde(borrow)]
+        page: RawAiringPage<'a>,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct RawAiringPage {
-        #[serde(default)]
-        airing_schedules: Vec<RawAiringSchedule>,
+    struct RawAiringPage<'a> {
+        #[serde(default, borrow)]
+        airing_schedules: Vec<RawAiringSchedule<'a>>,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct RawAiringSchedule {
+    struct RawAiringSchedule<'a> {
         episode: u16,
         airing_at: i64,
-        media: Option<RawAiringMedia>,
+        #[serde(borrow)]
+        media: Option<RawAiringMedia<'a>>,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct RawAiringMedia {
+    struct RawAiringMedia<'a> {
         id: u32,
         #[serde(default)]
         is_adult: bool,
+        #[serde(default, borrow)]
+        title: Option<RawTitle<'a>>,
+        #[serde(default, borrow)]
+        cover_image: Option<RawCoverImage<'a>>,
     }
 
-    let env: GqlEnvelope<'_, AiringData> = serde_json::from_slice(json_bytes)?;
+    let env: GqlEnvelope<'_, AiringData<'_>> = serde_json::from_slice(json_bytes)?;
     let data = check_gql_data(env)?;
 
-    let entries = data
-        .page
-        .airing_schedules
-        .into_iter()
-        .filter_map(|item| {
-            let media = item.media?;
-            if media.is_adult {
-                return None;
-            }
-            let media_id = MediaId::try_from(media.id).ok()?;
-            let episode = EpisodeNumber::try_from(item.episode).ok()?;
-            Some(AiringEntry {
-                media_id,
-                episode,
-                airing_at_sec: item.airing_at,
+    let mut table = AiringTable::with_capacity(data.page.airing_schedules.len());
+    for item in data.page.airing_schedules {
+        let Some(media) = item.media else {
+            continue;
+        };
+        if media.is_adult {
+            continue;
+        }
+        let Ok(media_id) = MediaId::try_from(media.id) else {
+            continue;
+        };
+        let Ok(episode) = EpisodeNumber::try_from(item.episode) else {
+            continue;
+        };
+        let title_str = media
+            .title
+            .as_ref()
+            .and_then(|t| {
+                t.english
+                    .as_deref()
+                    .or(t.romaji.as_deref())
+                    .or(t.native.as_deref())
             })
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+            .unwrap_or("");
+        let thumb_url = media
+            .cover_image
+            .as_ref()
+            .and_then(|c| c.medium.as_deref())
+            .and_then(|u| SafeImageUrl::try_from(u).ok());
+        table.push(
+            media_id,
+            episode,
+            item.airing_at,
+            SmolStr::from(title_str),
+            None,
+            thumb_url,
+        );
+    }
 
-    Ok(entries)
+    Ok(table)
 }
 
 #[cfg(test)]
@@ -984,7 +1011,7 @@ mod tests {
         assert_eq!(shelves[0].kind, ShelfKind::Trending);
         assert!(shelves[0].has_more);
         assert_eq!(shelves[0].cards.len(), 1);
-        let frieren = &shelves[0].cards[0];
+        let frieren = shelves[0].cards.get(0).unwrap();
         assert_eq!(frieren.id.get(), 154587);
         assert_eq!(frieren.mal_id.unwrap().get(), 52991);
         assert_eq!(frieren.title, "Frieren: Beyond Journey's End");
@@ -997,7 +1024,10 @@ mod tests {
         assert!(shelves[1].cards.is_empty());
 
         assert_eq!(shelves[2].kind, ShelfKind::Top);
-        assert_eq!(shelves[2].cards[0].title, "Fullmetal Alchemist: Brotherhood");
+        assert_eq!(
+            shelves[2].cards.get(0).unwrap().title,
+            "Fullmetal Alchemist: Brotherhood"
+        );
     }
 
     #[test]
@@ -1012,9 +1042,10 @@ mod tests {
 
         let airing = decode_airing_schedule(AIRING_FIXTURE).expect("decode airing");
         assert_eq!(airing.len(), 1);
-        assert_eq!(airing[0].media_id.get(), 154587);
-        assert_eq!(airing[0].episode.get(), 12);
-        assert_eq!(airing[0].airing_at_sec, 1_733_688_000);
+        let entry = airing.get(0).unwrap();
+        assert_eq!(entry.media_id.get(), 154587);
+        assert_eq!(entry.episode.get(), 12);
+        assert_eq!(entry.airing_at_sec, 1_733_688_000);
     }
 
     #[test]

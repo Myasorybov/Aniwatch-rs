@@ -1,5 +1,6 @@
 use aniwatch_core::{CoreCommand, CoreEvent};
-use aniwatch_types::{AiringEntry, NetHealth};
+use aniwatch_types::soa::AiringTable;
+use aniwatch_types::NetHealth;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -70,7 +71,8 @@ pub struct ShellView {
     theme_mode: ThemeMode,
     theme: Theme,
     net_health: NetHealth,
-    airing: Vec<AiringEntry>,
+    prefer_russian: bool,
+    airing: AiringTable,
     last_error: Option<SharedString>,
     focus_handle: FocusHandle,
     bridge: CoreBridge,
@@ -90,9 +92,15 @@ impl ShellView {
         let theme_mode = ThemeMode::Dark;
         let theme = Theme::dark();
 
+        let prefer_russian = bridge
+            .core()
+            .get_settings()
+            .map(|s| s.prefer_russian_titles)
+            .unwrap_or(true);
+
         let home_view = cx.new(|cx| HomeView::new(bridge.clone(), theme, cx));
         let catalog_view = cx.new(|cx| CatalogView::new(bridge.clone(), theme, cx));
-        let lists_view = cx.new(|cx| ListsView::new(bridge.clone(), theme, cx));
+        let lists_view = cx.new(|cx| ListsView::new(bridge.clone(), theme, prefer_russian, cx));
         let detail_view = cx.new(|cx| DetailView::new(bridge.clone(), theme, cx));
         let settings_view = cx.new(|cx| SettingsView::new(bridge.clone(), theme_mode, theme, cx));
 
@@ -146,7 +154,8 @@ impl ShellView {
             theme_mode,
             theme,
             net_health: bridge.core().net_health(),
-            airing: Vec::new(),
+            prefer_russian,
+            airing: AiringTable::new(),
             last_error: None,
             focus_handle: cx.focus_handle(),
             bridge,
@@ -167,23 +176,27 @@ impl ShellView {
                     self.net_health = snapshot.net_health;
                     cx.notify();
                 }
-                self.airing = snapshot.airing.to_vec();
-                self.home_view.update(cx, |v, cx| v.apply_snapshot(&snapshot, cx));
+                self.airing = snapshot.airing.clone();
+                let prefer_russian = self.prefer_russian;
+                self.home_view
+                    .update(cx, |v, cx| v.apply_snapshot(&snapshot, prefer_russian, cx));
             }
             CoreEvent::SearchLoaded(results) => {
+                let prefer_russian = self.prefer_russian;
                 self.catalog_view
-                    .update(cx, |v, cx| v.apply_results(&results, cx));
+                    .update(cx, |v, cx| v.apply_results(&results, prefer_russian, cx));
             }
             CoreEvent::MediaLoaded(detail) => {
                 self.detail_view
                     .update(cx, |v, cx| v.apply_detail(&detail, cx));
             }
-            CoreEvent::CollectionUpdated(entries) => {
+            CoreEvent::CollectionUpdated(table) => {
+                let prefer_russian = self.prefer_russian;
                 self.lists_view
-                    .update(cx, |v, cx| v.set_entries(&entries, cx));
+                    .update(cx, |v, cx| v.set_table(*table, prefer_russian, cx));
             }
-            CoreEvent::AiringLoaded(entries) => {
-                self.airing = entries.to_vec();
+            CoreEvent::AiringLoaded(table) => {
+                self.airing = *table;
                 if self.active_section == NavSection::Calendar {
                     cx.notify();
                 }
@@ -193,6 +206,7 @@ impl ShellView {
                     .update(cx, |v, cx| v.set_blob_stats(stats, cx));
             }
             CoreEvent::SettingsUpdated(settings) => {
+                self.prefer_russian = settings.prefer_russian_titles;
                 self.settings_view
                     .update(cx, |v, cx| v.set_settings(*settings, cx));
             }
@@ -431,25 +445,34 @@ impl ShellView {
                 .child("No upcoming airing schedule cached yet.");
         }
 
-        let rows = self.airing.iter().take(40).map(|entry| {
-            div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme.bg_surface)
-                .border_1()
-                .border_color(theme.border)
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .text_color(theme.text_primary)
-                .child(format!("Media #{} — Episode {}", entry.media_id, entry.episode.get()))
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(format!("unix: {}", entry.airing_at_sec)),
-                )
+        let rows = (0..self.airing.len().min(40)).filter_map(|idx| {
+            let entry = self.airing.get(idx)?;
+            let title = entry.display_title(self.prefer_russian);
+            let label = if title.is_empty() {
+                format!("Media #{} — Episode {}", entry.media_id, entry.episode.get())
+            } else {
+                format!("{title} — Episode {}", entry.episode.get())
+            };
+            Some(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .child(label)
+                    .child(
+                        div()
+                            .text_color(theme.text_secondary)
+                            .child(format!("unix: {}", entry.airing_at_sec)),
+                    ),
+            )
         });
 
         div()

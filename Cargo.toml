@@ -33,7 +33,7 @@ aniwatch-core = { path = "crates/aniwatch-core" }
 gpui = "0.2.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "zstd", "socks", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -46,6 +46,7 @@ bytes = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 sha2 = "0.10"
 tempfile = "3"
+flate2 = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 

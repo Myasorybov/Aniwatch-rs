@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use aniwatch_types::{
-    AppSettings, EpisodeNumber, HomeSnapshot, ImageId, ImageKey, ImageVariant, MalId, MediaCard,
-    MediaFormat, MediaId, NetHealth, SafeImageUrl, Score100, ShelfKind, ShelfSnapshot, UiCommand,
-    UiEvent, ViewportRange, WatchStatus,
+    AiringTable, AppSettings, CollectionEntry, CollectionTable, EpisodeNumber, EpisodeTable,
+    HomeSnapshot, ImageId, ImageKey, ImageVariant, MalId, MediaCard, MediaCardTable, MediaFormat,
+    MediaId, NetHealth, SafeImageUrl, Score100, ShelfKind, ShelfSnapshot, UiCommand, UiEvent,
+    ViewportRange, WatchStatus,
 };
 
 #[test]
@@ -76,14 +77,17 @@ fn postcard_roundtrip_home_and_commands() {
         watch_status: Some(WatchStatus::Completed),
     };
 
+    let mut cards = MediaCardTable::new();
+    cards.push(card, Some("Ковбой Бибоп".into()));
+
     let event = UiEvent::HomeUpdated(Box::new(HomeSnapshot {
         shelves: Box::new([ShelfSnapshot {
             kind: ShelfKind::Top,
             title: "Top Rated".into(),
-            cards: Box::new([card]),
+            cards,
             has_more: true,
         }]),
-        airing: Box::new([]),
+        airing: AiringTable::new(),
         net_health: NetHealth {
             online: true,
             anilist_rate_limited: false,
@@ -110,4 +114,95 @@ fn postcard_roundtrip_home_and_commands() {
     let key_bytes = postcard::to_allocvec(&key).unwrap();
     let key_decoded: ImageKey = postcard::from_bytes(&key_bytes).unwrap();
     assert_eq!(key, key_decoded);
+}
+
+#[test]
+fn soa_tables_invariants_filter_and_sort() {
+    let mut table = MediaCardTable::with_capacity(2);
+    table.push(
+        MediaCard {
+            id: MediaId::try_from(1u32).unwrap(),
+            mal_id: Some(MalId::try_from(1u32).unwrap()),
+            title: "Show A".into(),
+            thumb_url: None,
+            cover_url: None,
+            genres: Arc::from([]),
+            episodes: Some(12),
+            year: Some(2024),
+            score: Some(Score100::try_from(88u8).unwrap()),
+            format: MediaFormat::Tv,
+            watch_status: Some(WatchStatus::Watching),
+        },
+        Some("Шоу А".into()),
+    );
+    table.push(
+        MediaCard {
+            id: MediaId::try_from(2u32).unwrap(),
+            mal_id: None,
+            title: "Movie B".into(),
+            thumb_url: None,
+            cover_url: None,
+            genres: Arc::from([]),
+            episodes: Some(1),
+            year: Some(2023),
+            score: Some(Score100::try_from(70u8).unwrap()),
+            format: MediaFormat::Movie,
+            watch_status: None,
+        },
+        None,
+    );
+    table.assert_invariants();
+    assert_eq!(table.ids_slice(0..10).len(), 2);
+    assert_eq!(
+        table.filter_indices(Some(MediaFormat::Tv), Some(Score100::try_from(80u8).unwrap()), None),
+        vec![0]
+    );
+    assert_eq!(table.get(0).unwrap().display_title(true), "Шоу А");
+    assert!(table.set_watch_status(MediaId::try_from(2u32).unwrap(), Some(WatchStatus::Planning)));
+    assert_eq!(table.watch_statuses[1], Some(WatchStatus::Planning));
+
+    let mut coll = CollectionTable::new();
+    coll.push(
+        &CollectionEntry {
+            media_id: MediaId::try_from(1u32).unwrap(),
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 3,
+            score: None,
+            updated_at_ms: 100,
+        },
+        Some(12),
+        "Show A".into(),
+        None,
+        None,
+    );
+    coll.assert_invariants();
+    assert_eq!(coll.filter_by_status(Some(WatchStatus::Watching)), vec![0]);
+    assert_eq!(coll.find_index(MediaId::try_from(1u32).unwrap()), Some(0));
+
+    let mut airing = AiringTable::new();
+    airing.push(
+        MediaId::try_from(2u32).unwrap(),
+        EpisodeNumber::try_from(5u16).unwrap(),
+        200,
+        "Later".into(),
+        None,
+        None,
+    );
+    airing.push(
+        MediaId::try_from(1u32).unwrap(),
+        EpisodeNumber::try_from(1u16).unwrap(),
+        100,
+        "Earlier".into(),
+        None,
+        None,
+    );
+    airing.sort_by_airing_at();
+    airing.assert_invariants();
+    assert_eq!(airing.get(0).unwrap().title, "Earlier");
+
+    let mut eps = EpisodeTable::new();
+    eps.push(1, "Ep 1".into(), None, None, None, Some(90), Some(180), false, 45, 1440);
+    eps.assert_invariants();
+    assert_eq!(eps.find_by_number(1), Some(0));
 }

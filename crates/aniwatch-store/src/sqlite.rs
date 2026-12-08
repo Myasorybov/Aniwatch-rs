@@ -1,16 +1,18 @@
 use std::path::Path;
 
 use aniwatch_types::{
-    AppSettings, CollectionEntry, MalId, MediaCard, MediaDetail, MediaId, Score100, WatchStatus,
+    AiringTable, AppSettings, CollectionEntry, CollectionTable, EpisodeNumber, MalId, MediaCard,
+    MediaCardTable, MediaDetail, MediaId, Score100, WatchPosition, WatchStatus,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use smol_str::SmolStr;
 
 use crate::error::StoreError;
 
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 const JITTER_SPREAD: f64 = 0.20;
 
 /// Result of an SWR cache lookup.
@@ -122,6 +124,35 @@ impl SqliteStore {
                     source TEXT PRIMARY KEY NOT NULL,
                     pause_until_ms INTEGER NOT NULL,
                     fail_streak INTEGER NOT NULL
+                );
+                ",
+            )?;
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS dataset_titles (
+                    mal_id INTEGER PRIMARY KEY NOT NULL,
+                    ru_title TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dataset_mal_map (
+                    anilist_id INTEGER PRIMARY KEY NOT NULL,
+                    mal_id INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dataset_meta (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS watch_positions (
+                    media_id INTEGER NOT NULL,
+                    episode INTEGER NOT NULL,
+                    position_sec INTEGER NOT NULL,
+                    duration_sec INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (media_id, episode)
                 );
                 ",
             )?;
@@ -528,6 +559,340 @@ impl SqliteStore {
         let mut stmt = conn.prepare_cached("DELETE FROM blob_index WHERE blob_key = ?1")?;
         stmt.execute(params![blob_key])?;
         Ok(())
+    }
+
+    /// Batch-upserts all cards in a `MediaCardTable` inside a single SQLite transaction.
+    pub fn upsert_media_card_table(
+        &self,
+        table: &MediaCardTable,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO media_cards (media_id, mal_id, payload_blob, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(media_id) DO UPDATE SET
+                     mal_id = excluded.mal_id,
+                     payload_blob = excluded.payload_blob,
+                     updated_at_ms = excluded.updated_at_ms",
+            )?;
+            for i in 0..table.len() {
+                if let Some(card) = table.to_card(i) {
+                    let blob = postcard::to_allocvec(&card)?;
+                    stmt.execute(params![
+                        i64::from(card.id.get()),
+                        card.mal_id.map(|m| i64::from(m.get())),
+                        blob,
+                        now_i64,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads the user's collection as an SoA `CollectionTable`, joining cached `media_cards`
+    /// and `dataset_titles` / `dataset_mal_map` for titles and thumbnails.
+    pub fn load_collection_table(&self) -> Result<CollectionTable, StoreError> {
+        type RawJoinedRow = (
+            i64,
+            Option<i64>,
+            i64,
+            i64,
+            Option<i64>,
+            i64,
+            Option<Vec<u8>>,
+            Option<String>,
+        );
+        let rows: Vec<RawJoinedRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.media_id,
+                        COALESCE(c.mal_id, m.mal_id, dm.mal_id) AS resolved_mal_id,
+                        c.status,
+                        c.progress,
+                        c.score,
+                        c.updated_at_ms,
+                        m.payload_blob,
+                        dt.ru_title
+                 FROM collection_entries c
+                 LEFT JOIN media_cards m ON m.media_id = c.media_id
+                 LEFT JOIN dataset_mal_map dm ON dm.anilist_id = c.media_id
+                 LEFT JOIN dataset_titles dt ON dt.mal_id = COALESCE(c.mal_id, m.mal_id, dm.mal_id)
+                 ORDER BY c.updated_at_ms DESC",
+            )?;
+            let mut iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in &mut iter {
+                out.push(item?);
+            }
+            out
+        };
+
+        let mut table = CollectionTable::with_capacity(rows.len());
+        for (media_raw, mal_raw, status_raw, progress_raw, score_raw, updated_raw, card_blob, ru) in
+            rows
+        {
+            let media_id = MediaId::try_from(media_raw)?;
+            let mal_id = mal_raw.map(MalId::try_from).transpose()?;
+            let status = decode_watch_status(status_raw)?;
+            let progress = u16::try_from(progress_raw).unwrap_or(u16::MAX);
+            let score = score_raw.map(Score100::try_from).transpose()?;
+            let updated_at_ms = u64::try_from(updated_raw).unwrap_or(0);
+
+            let card: Option<MediaCard> = card_blob
+                .as_deref()
+                .map(postcard::from_bytes)
+                .transpose()?;
+            let (episodes, title, thumb_url) = match card {
+                Some(c) => (c.episodes, c.title, c.thumb_url),
+                None => (None, SmolStr::new(format!("#{}", media_id.get())), None),
+            };
+            let russian_title = ru.filter(|s| !s.is_empty()).map(SmolStr::from);
+
+            let entry = CollectionEntry {
+                media_id,
+                mal_id,
+                status,
+                progress,
+                score,
+                updated_at_ms,
+            };
+            table.push(&entry, episodes, title, russian_title, thumb_url);
+        }
+        Ok(table)
+    }
+
+    /// Looks up a MAL ID for an AniList `MediaId` from the indexed `dataset_mal_map`.
+    pub fn lookup_mal_id(&self, anilist_id: MediaId) -> Result<Option<MalId>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare_cached("SELECT mal_id FROM dataset_mal_map WHERE anilist_id = ?1")?;
+        let raw: Option<i64> = stmt
+            .query_row(params![i64::from(anilist_id.get())], |r| r.get(0))
+            .optional()?;
+        raw.map(MalId::try_from).transpose().map_err(Into::into)
+    }
+
+    /// Looks up a Russian title by `MalId` from `dataset_titles`.
+    pub fn lookup_russian_title(&self, mal_id: MalId) -> Result<Option<SmolStr>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare_cached("SELECT ru_title FROM dataset_titles WHERE mal_id = ?1")?;
+        let raw: Option<String> = stmt
+            .query_row(params![i64::from(mal_id.get())], |r| r.get(0))
+            .optional()?;
+        Ok(raw.filter(|s| !s.is_empty()).map(SmolStr::from))
+    }
+
+    /// Looks up a Russian title directly by AniList `MediaId` via `dataset_mal_map` + `dataset_titles`.
+    pub fn lookup_russian_title_by_anilist(
+        &self,
+        anilist_id: MediaId,
+    ) -> Result<Option<SmolStr>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT dt.ru_title
+             FROM dataset_mal_map dm
+             JOIN dataset_titles dt ON dt.mal_id = dm.mal_id
+             WHERE dm.anilist_id = ?1",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![i64::from(anilist_id.get())], |r| r.get(0))
+            .optional()?;
+        Ok(raw.filter(|s| !s.is_empty()).map(SmolStr::from))
+    }
+
+    /// Atomically replaces the indexed `animori-data` dataset tables in a single transaction.
+    pub fn bulk_replace_dataset(
+        &self,
+        titles: &[(u32, &str)],
+        mal_map: &[(u32, u32)],
+        built_at: &str,
+        etag: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM dataset_titles", [])?;
+        tx.execute("DELETE FROM dataset_mal_map", [])?;
+        {
+            let mut stmt_titles = tx.prepare_cached(
+                "INSERT INTO dataset_titles (mal_id, ru_title) VALUES (?1, ?2)",
+            )?;
+            for &(mal_id, ru_title) in titles {
+                if mal_id > 0 && !ru_title.is_empty() {
+                    stmt_titles.execute(params![i64::from(mal_id), ru_title])?;
+                }
+            }
+
+            let mut stmt_map = tx.prepare_cached(
+                "INSERT INTO dataset_mal_map (anilist_id, mal_id) VALUES (?1, ?2)",
+            )?;
+            for &(mal_id, anilist_id) in mal_map {
+                if mal_id > 0 && anilist_id > 0 {
+                    stmt_map.execute(params![i64::from(anilist_id), i64::from(mal_id)])?;
+                }
+            }
+
+            let mut stmt_meta = tx.prepare_cached(
+                "INSERT INTO dataset_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            stmt_meta.execute(params!["built_at", built_at])?;
+            if let Some(tag) = etag {
+                stmt_meta.execute(params!["etag", tag])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads a metadata value from `dataset_meta`.
+    pub fn get_dataset_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT value FROM dataset_meta WHERE key = ?1")?;
+        stmt.query_row(params![key], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Populates `russian_titles` (and missing `mal_ids`) on a `MediaCardTable` from SQLite.
+    pub fn enrich_cards_with_russian_titles(
+        &self,
+        table: &mut MediaCardTable,
+    ) -> Result<(), StoreError> {
+        if table.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let mut stmt_map =
+            conn.prepare_cached("SELECT mal_id FROM dataset_mal_map WHERE anilist_id = ?1")?;
+        let mut stmt_title =
+            conn.prepare_cached("SELECT ru_title FROM dataset_titles WHERE mal_id = ?1")?;
+
+        for i in 0..table.len() {
+            let mal_id = match table.mal_ids[i] {
+                Some(m) => Some(m),
+                None => {
+                    let raw: Option<i64> = stmt_map
+                        .query_row(params![i64::from(table.ids[i].get())], |r| r.get(0))
+                        .optional()?;
+                    let mapped = raw.and_then(|v| MalId::try_from(v).ok());
+                    if mapped.is_some() {
+                        table.mal_ids[i] = mapped;
+                    }
+                    mapped
+                }
+            };
+            if table.russian_titles[i].is_none() {
+                if let Some(m) = mal_id {
+                    let ru: Option<String> = stmt_title
+                        .query_row(params![i64::from(m.get())], |r| r.get(0))
+                        .optional()?;
+                    if let Some(s) = ru.filter(|s| !s.is_empty()) {
+                        table.russian_titles[i] = Some(SmolStr::from(s));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Populates `russian_titles` on an `AiringTable` from `dataset_mal_map` + `dataset_titles`.
+    pub fn enrich_airing_with_russian_titles(
+        &self,
+        table: &mut AiringTable,
+    ) -> Result<(), StoreError> {
+        if table.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT dt.ru_title
+             FROM dataset_mal_map dm
+             JOIN dataset_titles dt ON dt.mal_id = dm.mal_id
+             WHERE dm.anilist_id = ?1",
+        )?;
+        for i in 0..table.len() {
+            if table.russian_titles[i].is_none() {
+                let ru: Option<String> = stmt
+                    .query_row(params![i64::from(table.media_ids[i].get())], |r| r.get(0))
+                    .optional()?;
+                if let Some(s) = ru.filter(|s| !s.is_empty()) {
+                    table.russian_titles[i] = Some(SmolStr::from(s));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts or updates a playback watch position for `(media_id, episode)`.
+    pub fn upsert_watch_position(&self, pos: &WatchPosition) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO watch_positions (media_id, episode, position_sec, duration_sec, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(media_id, episode) DO UPDATE SET
+                 position_sec = excluded.position_sec,
+                 duration_sec = excluded.duration_sec,
+                 updated_at_ms = excluded.updated_at_ms",
+        )?;
+        stmt.execute(params![
+            i64::from(pos.media_id.get()),
+            i64::from(pos.episode.get()),
+            i64::from(pos.position_sec),
+            i64::from(pos.duration_sec),
+            i64::try_from(pos.updated_at_ms).unwrap_or(i64::MAX),
+        ])?;
+        Ok(())
+    }
+
+    /// Lists all saved playback positions for `media_id` ordered by episode ascending.
+    pub fn list_watch_positions(&self, media_id: MediaId) -> Result<Vec<WatchPosition>, StoreError> {
+        let rows: Vec<(i64, i64, i64, i64)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT episode, position_sec, duration_sec, updated_at_ms
+                 FROM watch_positions
+                 WHERE media_id = ?1
+                 ORDER BY episode ASC",
+            )?;
+            let mut iter = stmt.query_map(params![i64::from(media_id.get())], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            let mut out = Vec::new();
+            for item in &mut iter {
+                out.push(item?);
+            }
+            out
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (ep_raw, pos_raw, dur_raw, updated_raw) in rows {
+            out.push(WatchPosition {
+                media_id,
+                episode: EpisodeNumber::try_from(ep_raw)?,
+                position_sec: u32::try_from(pos_raw).unwrap_or(0),
+                duration_sec: u32::try_from(dur_raw).unwrap_or(0),
+                updated_at_ms: u64::try_from(updated_raw).unwrap_or(0),
+            });
+        }
+        Ok(out)
     }
 }
 

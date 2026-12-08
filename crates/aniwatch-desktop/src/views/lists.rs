@@ -1,5 +1,6 @@
 use aniwatch_core::CoreCommand;
-use aniwatch_types::{CollectionEntry, MediaId, WatchStatus};
+use aniwatch_types::soa::CollectionTable;
+use aniwatch_types::{MediaId, WatchStatus};
 use gpui::{
     Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px, uniform_list,
@@ -9,11 +10,12 @@ use crate::runtime::CoreBridge;
 use crate::theme::Theme;
 use crate::views::card::CardSelected;
 
-/// Offline-first My Lists view backed by SQLite collection entries.
+/// Offline-first My Lists view backed by SoA `CollectionTable`.
 pub struct ListsView {
     bridge: CoreBridge,
     theme: Theme,
-    entries: Vec<CollectionEntry>,
+    table: CollectionTable,
+    prefer_russian: bool,
     active_tab: Option<WatchStatus>,
     scroll_handle: UniformListScrollHandle,
 }
@@ -21,12 +23,13 @@ pub struct ListsView {
 impl EventEmitter<CardSelected> for ListsView {}
 
 impl ListsView {
-    pub fn new(bridge: CoreBridge, theme: Theme, _cx: &mut Context<Self>) -> Self {
-        let entries = bridge.core().list_collection().unwrap_or_default();
+    pub fn new(bridge: CoreBridge, theme: Theme, prefer_russian: bool, _cx: &mut Context<Self>) -> Self {
+        let table = bridge.core().load_collection_table().unwrap_or_default();
         Self {
             bridge,
             theme,
-            entries,
+            table,
+            prefer_russian,
             active_tab: Some(WatchStatus::Watching),
             scroll_handle: UniformListScrollHandle::default(),
         }
@@ -37,25 +40,26 @@ impl ListsView {
         cx.notify();
     }
 
-    pub fn set_entries(&mut self, entries: &[CollectionEntry], cx: &mut Context<Self>) {
-        self.entries = entries.to_vec();
+    pub fn set_table(
+        &mut self,
+        table: CollectionTable,
+        prefer_russian: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.table = table;
+        self.prefer_russian = prefer_russian;
         cx.notify();
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| self.active_tab.is_none_or(|tab| e.status == tab))
-            .map(|(idx, _)| idx)
-            .collect()
+        self.table.filter_by_status(self.active_tab)
     }
 
     fn increment_episode(&mut self, media_id: MediaId, cx: &mut Context<Self>) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.media_id == media_id) {
-            entry.progress = entry.progress.saturating_add(1);
-            let status = entry.status;
-            let progress = entry.progress;
+        if let Some(idx) = self.table.find_index(media_id) {
+            self.table.progress[idx] = self.table.progress[idx].saturating_add(1);
+            let status = self.table.statuses[idx];
+            let progress = self.table.progress[idx];
             self.bridge.dispatch(CoreCommand::SetWatchStatus {
                 media_id,
                 status,
@@ -66,9 +70,9 @@ impl ListsView {
     }
 
     fn set_status(&mut self, media_id: MediaId, status: WatchStatus, cx: &mut Context<Self>) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.media_id == media_id) {
-            entry.status = status;
-            let progress = entry.progress;
+        if let Some(idx) = self.table.find_index(media_id) {
+            self.table.statuses[idx] = status;
+            let progress = self.table.progress[idx];
             self.bridge.dispatch(CoreCommand::SetWatchStatus {
                 media_id,
                 status,
@@ -79,9 +83,20 @@ impl ListsView {
     }
 
     fn delete_entry(&mut self, media_id: MediaId, cx: &mut Context<Self>) {
-        self.entries.retain(|e| e.media_id != media_id);
         self.bridge.dispatch(CoreCommand::DeleteCollection(media_id));
-        cx.notify();
+        if let Some(idx) = self.table.find_index(media_id) {
+            self.table.media_ids.remove(idx);
+            self.table.mal_ids.remove(idx);
+            self.table.statuses.remove(idx);
+            self.table.progress.remove(idx);
+            self.table.scores.remove(idx);
+            self.table.updated_at_ms.remove(idx);
+            self.table.episodes.remove(idx);
+            self.table.titles.remove(idx);
+            self.table.russian_titles.remove(idx);
+            self.table.thumb_urls.remove(idx);
+            cx.notify();
+        }
     }
 }
 
@@ -149,10 +164,20 @@ impl Render for ListsView {
                         range
                             .filter_map(|row_idx| {
                                 let entry_idx = *filtered.get(row_idx)?;
-                                let entry = this.entries.get(entry_idx)?;
-                                let media_id = entry.media_id;
-                                let next_status = next_watch_status(entry.status);
+                                let row = this.table.get(entry_idx)?;
+                                let media_id = row.media_id;
+                                let next_status = next_watch_status(row.status);
                                 let id_usize = usize::try_from(media_id.get()).unwrap_or(0);
+                                let display_title = row.display_title(this.prefer_russian);
+                                let title_label = if display_title.is_empty() {
+                                    SharedString::from(format!("Media #{media_id}"))
+                                } else {
+                                    SharedString::from(display_title.to_owned())
+                                };
+                                let ep_label = match row.episodes {
+                                    Some(total) => format!("ep {}/{}", row.progress, total),
+                                    None => format!("ep {}", row.progress),
+                                };
 
                                 Some(
                                     div()
@@ -175,10 +200,11 @@ impl Render for ListsView {
                                                         .cursor_pointer()
                                                         .text_sm()
                                                         .text_color(theme.text_primary)
+                                                        .truncate()
                                                         .on_click(cx.listener(move |_this, _ev, _win, cx| {
                                                             cx.emit(CardSelected(media_id));
                                                         }))
-                                                        .child(format!("Media #{media_id}")),
+                                                        .child(title_label),
                                                 )
                                                 .child(
                                                     div()
@@ -198,13 +224,13 @@ impl Render for ListsView {
                                                                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                                                                     this.set_status(media_id, next_status, cx);
                                                                 }))
-                                                                .child(status_label(entry.status)),
+                                                                .child(status_label(row.status)),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(theme.text_secondary)
-                                                                .child(format!("ep {}", entry.progress)),
+                                                                .child(ep_label),
                                                         )
                                                         .child(
                                                             div()

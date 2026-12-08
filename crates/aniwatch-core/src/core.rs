@@ -5,10 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aniwatch_net::{AniListClient, NetClient, NetConfig, ProxySettings, ANILIST_GRAPHQL_ENDPOINT};
 use aniwatch_store::{BlobStats, BlobStore, CacheLookup, SqliteStore, DEFAULT_BLOB_BUDGET_BYTES};
+use aniwatch_types::soa::{AiringTable, CollectionTable};
 use aniwatch_types::{
-    AiringEntry, AppSettings, CollectionEntry, HomeSnapshot, ImageVariant, LoadPriority,
-    MediaDetail, MediaId, MediaSeason, NetHealth, SafeImageUrl, SearchFilter, SearchResults,
-    ShelfSnapshot, UiCommand, ViewportRange, WatchStatus,
+    AppSettings, CollectionEntry, HomeSnapshot, ImageVariant, LoadPriority, MediaDetail, MediaId,
+    MediaSeason, NetHealth, SafeImageUrl, SearchFilter, SearchResults, ShelfSnapshot, UiCommand,
+    ViewportRange, WatchStatus,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -255,15 +256,23 @@ impl CoreHandle {
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
         let (lookup, collection) = tokio::task::spawn_blocking(move || {
-            let lookup = db.swr_get::<Vec<ShelfSnapshot>>(HOME_SWR_KEY, now_ms)?;
-            let collection = db.list_collection()?;
+            let mut lookup = db.swr_get::<Vec<ShelfSnapshot>>(HOME_SWR_KEY, now_ms)?;
+            match &mut lookup {
+                CacheLookup::Fresh(shelves) | CacheLookup::Stale(shelves) => {
+                    for shelf in shelves.iter_mut() {
+                        db.enrich_cards_with_russian_titles(&mut shelf.cards)?;
+                    }
+                }
+                CacheLookup::Miss => {}
+            }
+            let collection = db.load_collection_table()?;
             Ok::<_, aniwatch_store::StoreError>((lookup, collection))
         })
         .await??;
 
         let status_map = build_status_map(&collection);
         self.0
-            .emit(CoreEvent::CollectionUpdated(collection.into_boxed_slice()));
+            .emit(CoreEvent::CollectionUpdated(Box::new(collection)));
 
         if !force_refresh {
             match lookup {
@@ -271,7 +280,7 @@ impl CoreHandle {
                     apply_watch_statuses(&mut shelves, &status_map);
                     let snap = HomeSnapshot {
                         shelves: shelves.into_boxed_slice(),
-                        airing: Box::new([]),
+                        airing: AiringTable::new(),
                         net_health: self.net_health(),
                         from_cache: true,
                         generated_at_ms: now_ms,
@@ -283,7 +292,7 @@ impl CoreHandle {
                     apply_watch_statuses(&mut shelves, &status_map);
                     let snap = HomeSnapshot {
                         shelves: shelves.into_boxed_slice(),
-                        airing: Box::new([]),
+                        airing: AiringTable::new(),
                         net_health: self.net_health(),
                         from_cache: true,
                         generated_at_ms: now_ms,
@@ -319,24 +328,24 @@ impl CoreHandle {
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
         let ttl = self.0.home_ttl_secs;
-        let shelves_to_store = shelves.clone();
-        let collection = tokio::task::spawn_blocking(move || {
-            db.swr_set(HOME_SWR_KEY, &shelves_to_store, now_ms, ttl, None)?;
-            for shelf in &shelves_to_store {
-                for card in shelf.cards.iter() {
-                    db.upsert_media_card(card, now_ms)?;
-                }
+        let (shelves_enriched, collection) = tokio::task::spawn_blocking(move || {
+            for shelf in &mut shelves {
+                db.upsert_media_card_table(&shelf.cards, now_ms)?;
+                db.enrich_cards_with_russian_titles(&mut shelf.cards)?;
             }
-            db.list_collection()
+            db.swr_set(HOME_SWR_KEY, &shelves, now_ms, ttl, None)?;
+            let collection = db.load_collection_table()?;
+            Ok::<_, aniwatch_store::StoreError>((shelves, collection))
         })
         .await??;
 
+        let mut shelves = shelves_enriched;
         let status_map = build_status_map(&collection);
         apply_watch_statuses(&mut shelves, &status_map);
 
         let snap = HomeSnapshot {
             shelves: shelves.into_boxed_slice(),
-            airing: Box::new([]),
+            airing: AiringTable::new(),
             net_health: self.net_health(),
             from_cache: false,
             generated_at_ms: now_ms,
@@ -356,7 +365,20 @@ impl CoreHandle {
             }
         }
 
-        let results = self.0.anilist.search(&filter, 24, &cancel).await?;
+        let mut results = self.0.anilist.search(&filter, 24, &cancel).await?;
+        let db = Arc::clone(&self.0.db);
+        let (mut results, collection) = tokio::task::spawn_blocking(move || {
+            db.enrich_cards_with_russian_titles(&mut results.cards)?;
+            let collection = db.load_collection_table()?;
+            Ok::<_, aniwatch_store::StoreError>((results, collection))
+        })
+        .await??;
+
+        let status_map = build_status_map(&collection);
+        for (idx, id) in results.cards.ids.iter().enumerate() {
+            results.cards.watch_statuses[idx] = status_map.get(id).copied();
+        }
+
         self.0
             .emit(CoreEvent::SearchLoaded(Box::new(results.clone())));
         Ok(results)
@@ -401,37 +423,44 @@ impl CoreHandle {
     }
 
     /// Loads the airing schedule with SWR caching.
-    pub async fn load_airing_schedule(&self) -> Result<Box<[AiringEntry]>, CoreError> {
+    pub async fn load_airing_schedule(&self) -> Result<AiringTable, CoreError> {
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
         let lookup = tokio::task::spawn_blocking(move || {
-            db.swr_get::<Vec<AiringEntry>>(AIRING_SWR_KEY, now_ms)
+            let mut lookup = db.swr_get::<AiringTable>(AIRING_SWR_KEY, now_ms)?;
+            if let CacheLookup::Fresh(ref mut table) = lookup {
+                db.enrich_airing_with_russian_titles(table)?;
+                table.sort_by_airing_at();
+            }
+            Ok::<_, aniwatch_store::StoreError>(lookup)
         })
         .await??;
 
         if let CacheLookup::Fresh(entries) = lookup {
-            let boxed = entries.into_boxed_slice();
-            self.0.emit(CoreEvent::AiringLoaded(boxed.clone()));
-            return Ok(boxed);
+            self.0.emit(CoreEvent::AiringLoaded(Box::new(entries.clone())));
+            return Ok(entries);
         }
 
         let now_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
         let week_sec = 7 * 24 * 3600;
         let cancel = CancellationToken::new();
-        let entries = self
+        let mut entries = self
             .0
             .anilist
             .fetch_airing_schedule(now_sec, now_sec + week_sec, 1, 50, &cancel)
             .await?;
 
         let db = Arc::clone(&self.0.db);
-        let to_store = entries.to_vec();
-        tokio::task::spawn_blocking(move || {
-            db.swr_set(AIRING_SWR_KEY, &to_store, now_ms, DEFAULT_AIRING_TTL_SECS, None)
+        let entries = tokio::task::spawn_blocking(move || {
+            db.enrich_airing_with_russian_titles(&mut entries)?;
+            entries.sort_by_airing_at();
+            db.swr_set(AIRING_SWR_KEY, &entries, now_ms, DEFAULT_AIRING_TTL_SECS, None)?;
+            Ok::<_, aniwatch_store::StoreError>(entries)
         })
         .await??;
 
-        self.0.emit(CoreEvent::AiringLoaded(entries.clone()));
+        self.0
+            .emit(CoreEvent::AiringLoaded(Box::new(entries.clone())));
         Ok(entries)
     }
 
@@ -466,19 +495,23 @@ impl CoreHandle {
         Ok(self.0.db.list_collection()?)
     }
 
+    pub fn load_collection_table(&self) -> Result<CollectionTable, CoreError> {
+        Ok(self.0.db.load_collection_table()?)
+    }
+
     pub fn upsert_collection(&self, entry: &CollectionEntry) -> Result<(), CoreError> {
         self.0.db.upsert_collection(entry)?;
-        let list = self.0.db.list_collection()?;
+        let table = self.0.db.load_collection_table()?;
         self.0
-            .emit(CoreEvent::CollectionUpdated(list.into_boxed_slice()));
+            .emit(CoreEvent::CollectionUpdated(Box::new(table)));
         Ok(())
     }
 
     pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, CoreError> {
         let deleted = self.0.db.delete_collection(media_id)?;
-        let list = self.0.db.list_collection()?;
+        let table = self.0.db.load_collection_table()?;
         self.0
-            .emit(CoreEvent::CollectionUpdated(list.into_boxed_slice()));
+            .emit(CoreEvent::CollectionUpdated(Box::new(table)));
         Ok(deleted)
     }
 
@@ -545,11 +578,12 @@ impl CoreHandle {
     }
 }
 
-fn build_status_map(collection: &[CollectionEntry]) -> HashMap<MediaId, WatchStatus> {
-    collection
-        .iter()
-        .map(|entry| (entry.media_id, entry.status))
-        .collect()
+fn build_status_map(collection: &CollectionTable) -> HashMap<MediaId, WatchStatus> {
+    let mut map = HashMap::with_capacity(collection.len());
+    for i in 0..collection.len() {
+        map.insert(collection.media_ids[i], collection.statuses[i]);
+    }
+    map
 }
 
 fn apply_watch_statuses(shelves: &mut [ShelfSnapshot], statuses: &HashMap<MediaId, WatchStatus>) {
@@ -557,11 +591,9 @@ fn apply_watch_statuses(shelves: &mut [ShelfSnapshot], statuses: &HashMap<MediaI
         return;
     }
     for shelf in shelves {
-        let mut updated = shelf.cards.to_vec();
-        for card in &mut updated {
-            card.watch_status = statuses.get(&card.id).copied();
+        for (idx, id) in shelf.cards.ids.iter().enumerate() {
+            shelf.cards.watch_statuses[idx] = statuses.get(id).copied();
         }
-        shelf.cards = updated.into_boxed_slice();
     }
 }
 
@@ -602,6 +634,7 @@ pub async fn recv_event_timeout(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use aniwatch_types::soa::MediaCardTable;
     use aniwatch_types::{MediaFormat, Score100, ShelfKind};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -624,10 +657,12 @@ mod tests {
             format: MediaFormat::Tv,
             watch_status: None,
         };
+        let mut cards = MediaCardTable::with_capacity(1);
+        cards.push(card, None);
         ShelfSnapshot {
             kind: ShelfKind::Trending,
             title: SmolStr::new_inline("Trending Now"),
-            cards: vec![card].into_boxed_slice(),
+            cards,
             has_more: true,
         }
     }
@@ -686,7 +721,7 @@ mod tests {
         assert!(snap.from_cache);
         assert_eq!(snap.shelves.len(), 1);
         assert_eq!(
-            snap.shelves[0].cards[0].watch_status,
+            snap.shelves[0].cards.watch_statuses[0],
             Some(WatchStatus::Watching)
         );
 
@@ -727,7 +762,7 @@ mod tests {
                 if !fresh.from_cache {
                     got_fresh = true;
                     assert_eq!(fresh.shelves.len(), 3);
-                    assert_eq!(fresh.shelves[0].cards[0].title, "Frieren");
+                    assert_eq!(fresh.shelves[0].cards.titles[0], "Frieren");
                     break;
                 }
             }
@@ -781,7 +816,7 @@ mod tests {
         assert_eq!(handle.list_collection().unwrap().len(), 1);
         assert!(matches!(
             rx.recv().await.unwrap(),
-            CoreEvent::CollectionUpdated(list) if list.len() == 1 && list[0].status == WatchStatus::Planning
+            CoreEvent::CollectionUpdated(table) if table.len() == 1 && table.statuses[0] == WatchStatus::Planning
         ));
 
         handle

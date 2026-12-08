@@ -1,4 +1,5 @@
 use aniwatch_core::{CoreCommand, ImageTarget};
+use aniwatch_types::soa::MediaCardTable;
 use aniwatch_types::{HomeSnapshot, LoadPriority, ShelfKind, ViewportRange};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -16,6 +17,7 @@ const GRID_COLUMNS: usize = 4;
 struct ShelfData {
     kind: ShelfKind,
     title: SharedString,
+    table: MediaCardTable,
     cards: Vec<Entity<MediaCardView>>,
 }
 
@@ -57,23 +59,34 @@ impl HomeView {
         cx.notify();
     }
 
-    pub fn apply_snapshot(&mut self, snapshot: &HomeSnapshot, cx: &mut Context<Self>) {
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot: &HomeSnapshot,
+        prefer_russian: bool,
+        cx: &mut Context<Self>,
+    ) {
         let theme = self.theme;
         let mut subscriptions = Vec::new();
         let mut shelves = Vec::with_capacity(snapshot.shelves.len());
 
         for shelf in &snapshot.shelves {
             let mut cards = Vec::with_capacity(shelf.cards.len());
-            for card in &shelf.cards {
-                let entity = cx.new(|_| MediaCardView::new(card, theme));
-                subscriptions.push(cx.subscribe(&entity, |_this, _emitter, event: &CardSelected, cx| {
-                    cx.emit(*event);
-                }));
-                cards.push(entity);
+            for idx in 0..shelf.cards.len() {
+                if let Some(row) = shelf.cards.get(idx) {
+                    let entity = cx.new(|_| MediaCardView::from_ref(row, prefer_russian, theme));
+                    subscriptions.push(cx.subscribe(
+                        &entity,
+                        |_this, _emitter, event: &CardSelected, cx| {
+                            cx.emit(*event);
+                        },
+                    ));
+                    cards.push(entity);
+                }
             }
             shelves.push(ShelfData {
                 kind: shelf.kind,
                 title: SharedString::from(shelf.title.as_str().to_owned()),
+                table: shelf.cards.clone(),
                 cards,
             });
         }
@@ -124,11 +137,15 @@ impl HomeView {
         let mut visible_targets: Vec<ImageTarget> = Vec::with_capacity(visible_end - visible_start);
         for (idx, card) in shelf.cards.iter().enumerate() {
             if idx >= visible_start && idx < visible_end {
-                let target = card.update(cx, |c, cx| {
+                card.update(cx, |c, cx| {
                     c.ensure_poster(&self.bridge, LoadPriority::Visible, cx);
-                    c.image_target()
                 });
-                visible_targets.push(target);
+                visible_targets.push(ImageTarget {
+                    media_id: shelf.table.ids[idx],
+                    thumb_url: shelf.table.thumb_urls[idx].clone(),
+                    cover_url: shelf.table.cover_urls[idx].clone(),
+                    banner_url: None,
+                });
             } else if (idx >= preload_start && idx < visible_start)
                 || (idx >= visible_end && idx < preload_end)
             {
@@ -140,14 +157,14 @@ impl HomeView {
             }
         }
 
-        let preload_targets: Vec<ImageTarget> = shelf.cards[preload_start..preload_end]
-            .iter()
-            .enumerate()
-            .filter(|(offset, _)| {
-                let idx = preload_start + *offset;
-                idx < visible_start || idx >= visible_end
+        let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
+            .filter(|&idx| idx < visible_start || idx >= visible_end)
+            .map(|idx| ImageTarget {
+                media_id: shelf.table.ids[idx],
+                thumb_url: shelf.table.thumb_urls[idx].clone(),
+                cover_url: shelf.table.cover_urls[idx].clone(),
+                banner_url: None,
             })
-            .map(|(_, card)| card.read(cx).image_target())
             .collect();
 
         self.bridge

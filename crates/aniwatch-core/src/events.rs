@@ -1,8 +1,9 @@
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
+use aniwatch_types::soa::{AiringTable, CollectionTable};
 use aniwatch_types::{
-    AiringEntry, AppSettings, CollectionEntry, ImageKey, MediaDetail, MediaId, NetHealth,
-    SafeImageUrl, SearchFilter, SearchResults, UiCommand, ViewportRange, WatchStatus, HomeSnapshot,
+    AppSettings, CollectionEntry, HomeSnapshot, ImageKey, MediaDetail, MediaId, NetHealth,
+    SafeImageUrl, SearchFilter, SearchResults, UiCommand, ViewportRange, WatchStatus,
 };
 use smol_str::SmolStr;
 
@@ -73,8 +74,8 @@ pub enum CoreEvent {
     HomeUpdated(Box<HomeSnapshot>),
     MediaLoaded(Box<MediaDetail>),
     SearchLoaded(Box<SearchResults>),
-    CollectionUpdated(Box<[CollectionEntry]>),
-    AiringLoaded(Box<[AiringEntry]>),
+    CollectionUpdated(Box<CollectionTable>),
+    AiringLoaded(Box<AiringTable>),
     ImageReady { key: ImageKey, path: Box<str> },
     CacheCleared(BlobStats),
     SettingsUpdated(Box<AppSettings>),
