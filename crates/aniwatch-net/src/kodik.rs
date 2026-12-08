@@ -106,8 +106,11 @@ impl KodikClient {
         let html = std::str::from_utf8(&html_bytes)
             .map_err(|_| NetError::Decode(SmolStr::new_static("kodik page not utf-8")))?;
 
-        let fields = extract_page_fields(html)?;
-        let ftor_url = format!("{}/ftor", self.player_base.trim_end_matches('/'));
+        let fields = extract_page_fields(html, &normalized)?;
+        let origin = extract_origin(&normalized)
+            .unwrap_or_else(|| self.player_base.trim_end_matches('/'));
+        let ftor_url = format!("{origin}/ftor");
+        let stream_referer = format!("{origin}/");
         let form = fields.to_form_body();
 
         let ftor_bytes = self
@@ -125,6 +128,7 @@ impl KodikClient {
                     .header("X-Requested-With", "XMLHttpRequest")
                     .header(reqwest::header::USER_AGENT, KODIK_BROWSER_UA)
                     .header(reqwest::header::REFERER, &normalized)
+                    .header(reqwest::header::ORIGIN, origin)
                     .body(form)
                     .send()
                     .await?;
@@ -144,7 +148,7 @@ impl KodikClient {
             })
             .await?;
 
-        pick_ftor_stream(&ftor_bytes, preferred_quality, &referer)
+        pick_ftor_stream(&ftor_bytes, preferred_quality, &stream_referer)
     }
 
     async fn get_bytes(
@@ -372,27 +376,47 @@ impl KodikPageFields {
     }
 }
 
-/// Extracts signed `/ftor` parameters from a Kodik episode HTML page.
-pub fn extract_page_fields(html: &str) -> Result<KodikPageFields, NetError> {
-    let d = extract_js_var(html, "domain").unwrap_or("");
-    let d_sign = extract_js_var(html, "d_sign").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_static("kodik page missing d_sign"))
-    })?;
+/// Extracts `scheme://host[:port]` origin from a URL.
+#[must_use]
+pub fn extract_origin(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")?;
+    let after_scheme = &url[scheme_end + 3..];
+    let host_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if host_len == 0 {
+        return None;
+    }
+    Some(&url[..scheme_end + 3 + host_len])
+}
+
+/// Extracts signed `/ftor` parameters from a Kodik episode HTML page and its URL.
+pub fn extract_page_fields(html: &str, page_url: &str) -> Result<KodikPageFields, NetError> {
+    let d = extract_js_var(html, "domain")
+        .or_else(|| extract_js_var(html, "d"))
+        .unwrap_or("");
+    let d_sign = extract_non_empty_var(html, "d_sign")
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing d_sign")))?;
     let pd = extract_js_var(html, "pd").unwrap_or("");
-    let pd_sign = extract_js_var(html, "pd_sign").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_static("kodik page missing pd_sign"))
-    })?;
+    let pd_sign = extract_non_empty_var(html, "pd_sign")
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing pd_sign")))?;
     let r#ref = extract_js_var(html, "ref").unwrap_or("");
-    let ref_sign = extract_js_var(html, "ref_sign").unwrap_or("");
-    let media_type = extract_url_param_or_var(html, "type").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.type"))
-    })?;
-    let hash = extract_url_param_or_var(html, "hash").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.hash"))
-    })?;
-    let id = extract_url_param_or_var(html, "id").ok_or_else(|| {
-        NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.id"))
-    })?;
+    let ref_sign = extract_non_empty_var(html, "ref_sign")
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing ref_sign")))?;
+
+    let url_fallback = parse_url_video_info(page_url);
+    let media_type = extract_vinfo_field(html, "type")
+        .or_else(|| url_fallback.map(|(t, _, _)| t))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.type")))?;
+    let id = extract_vinfo_field(html, "id")
+        .or_else(|| url_fallback.map(|(_, i, _)| i))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.id")))?;
+    let hash = extract_vinfo_field(html, "hash")
+        .or_else(|| url_fallback.map(|(_, _, h)| h))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NetError::Decode(SmolStr::new_static("kodik page missing videoInfo.hash")))?;
 
     Ok(KodikPageFields {
         d: d.into(),
@@ -407,37 +431,95 @@ pub fn extract_page_fields(html: &str) -> Result<KodikPageFields, NetError> {
     })
 }
 
+fn extract_non_empty_var<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    extract_js_var(html, name).filter(|s| !s.is_empty())
+}
+
 fn extract_js_var<'a>(html: &'a str, name: &str) -> Option<&'a str> {
-    for quote in ['"', '\''] {
-        let pat_eq = format!("var {name} = {quote}");
-        if let Some(start) = html.find(&pat_eq) {
-            let rest = &html[start + pat_eq.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(&rest[..end]);
+    // Match `var <ws> <name> <ws> = <ws> ['"]([^'"]*)['"]`
+    let mut offset = 0;
+    while let Some(pos) = html[offset..].find("var") {
+        let abs = offset + pos;
+        let before_ok = abs == 0
+            || !html.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && html.as_bytes()[abs - 1] != b'_';
+        let after_var = &html[abs + 3..];
+        let trimmed = after_var.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if before_ok && trimmed.len() < after_var.len() {
+            if let Some(val) = match_lhs_quote(trimmed, name, true) {
+                return Some(val);
             }
         }
-        let pat_prop = format!("{name}: {quote}");
-        if let Some(start) = html.find(&pat_prop) {
-            let rest = &html[start + pat_prop.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(&rest[..end]);
+        offset = abs + 3;
+    }
+
+    // Fallback: `<name> : ['"]...['"]` or `<name> = ['"]...['"]`
+    extract_assigned_str(html, name)
+}
+
+fn extract_vinfo_field<'a>(html: &'a str, field: &str) -> Option<&'a str> {
+    let vinfo = format!("vInfo.{field}");
+    if let Some(v) = extract_assigned_str(html, &vinfo).filter(|s| !s.is_empty()) {
+        return Some(v);
+    }
+    let video_info = format!("videoInfo.{field}");
+    if let Some(v) = extract_assigned_str(html, &video_info).filter(|s| !s.is_empty()) {
+        return Some(v);
+    }
+    extract_non_empty_var(html, field)
+}
+
+fn extract_assigned_str<'a>(html: &'a str, lhs: &str) -> Option<&'a str> {
+    let mut offset = 0;
+    while let Some(pos) = html[offset..].find(lhs) {
+        let abs = offset + pos;
+        let before_ok = abs == 0
+            || !html.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && html.as_bytes()[abs - 1] != b'_'
+                && html.as_bytes()[abs - 1] != b'.';
+        if before_ok {
+            if let Some(val) = match_lhs_quote(&html[abs..], lhs, false) {
+                return Some(val);
             }
         }
+        offset = abs + lhs.len();
     }
     None
 }
 
-fn extract_url_param_or_var<'a>(html: &'a str, name: &str) -> Option<&'a str> {
-    if let Some(v) = extract_js_var(html, name) {
-        return Some(v);
-    }
-    for quote in ['"', '\''] {
-        let pat = format!("videoInfo.{name} = {quote}");
-        if let Some(start) = html.find(&pat) {
-            let rest = &html[start + pat.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(&rest[..end]);
-            }
+fn match_lhs_quote<'a>(s: &'a str, lhs: &str, eq_only: bool) -> Option<&'a str> {
+    let rest = s.strip_prefix(lhs)?;
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let rest = if let Some(r) = rest.strip_prefix('=') {
+        r
+    } else if !eq_only {
+        rest.strip_prefix(':')?
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let inner = &rest[quote.len_utf8()..];
+    let end = inner.find(quote)?;
+    Some(&inner[..end])
+}
+
+fn parse_url_video_info(page_url: &str) -> Option<(&str, &str, &str)> {
+    let path_start = page_url
+        .find("://")
+        .and_then(|i| page_url[i + 3..].find('/').map(|j| i + 3 + j))
+        .unwrap_or(0);
+    let path = page_url[path_start..].split(['?', '#']).next()?;
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for win in segments.windows(3) {
+        let [kind, id, hash] = [win[0], win[1], win[2]];
+        let is_kind = kind.eq_ignore_ascii_case("video")
+            || kind.eq_ignore_ascii_case("seria")
+            || kind.eq_ignore_ascii_case("serial");
+        let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        let is_hash = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+        if is_kind && is_id && is_hash {
+            return Some((kind, id, hash));
         }
     }
     None
@@ -620,10 +702,60 @@ mod tests {
         assert_eq!(list[0].episodes.len(), 2);
         assert_eq!(list[0].episode_links[0].0, 1);
 
-        let fields = extract_page_fields(KODIK_PAGE_HTML).expect("extract fields");
+        let fields = extract_page_fields(KODIK_PAGE_HTML, "https://kodikplayer.com/seria/1001/deadbeef/720p").expect("extract fields");
         assert_eq!(fields.d_sign.as_ref(), "sig_d");
         assert_eq!(fields.media_type.as_ref(), "seria");
         assert_eq!(fields.id.as_ref(), "1001");
+    }
+
+    #[test]
+    fn extracts_vinfo_with_varying_whitespace_and_url_fallback() {
+        let vinfo_html = r#"
+        <script>
+          var   d='kodik.info';
+          var d_sign = 'sig_d2';
+          var pd="kodik.info";
+          var pd_sign   =   "sig_pd2";
+          var ref = '';
+          var ref_sign='sig_ref2';
+          vInfo.type='serial';
+          vInfo.id = "5555";
+          vInfo.hash   =  'abc123def';
+        </script>
+        "#;
+        let fields = extract_page_fields(vinfo_html, "https://kodik.info/serial/1/0/720p")
+            .expect("vInfo fields");
+        assert_eq!(fields.d.as_ref(), "kodik.info");
+        assert_eq!(fields.d_sign.as_ref(), "sig_d2");
+        assert_eq!(fields.pd_sign.as_ref(), "sig_pd2");
+        assert_eq!(fields.ref_sign.as_ref(), "sig_ref2");
+        assert_eq!(fields.media_type.as_ref(), "serial");
+        assert_eq!(fields.id.as_ref(), "5555");
+        assert_eq!(fields.hash.as_ref(), "abc123def");
+
+        // Fallback to URL path when vInfo/videoInfo are absent.
+        let minimal_html = r#"
+        <script>
+          var d_sign = "s1";
+          var pd_sign = "s2";
+          var ref_sign = "s3";
+        </script>
+        "#;
+        let fallback = extract_page_fields(
+            minimal_html,
+            "https://kodik.info/seria/12345/deadbeef01/720p",
+        )
+        .expect("url fallback");
+        assert_eq!(fallback.media_type.as_ref(), "seria");
+        assert_eq!(fallback.id.as_ref(), "12345");
+        assert_eq!(fallback.hash.as_ref(), "deadbeef01");
+
+        assert_eq!(
+            extract_origin("https://kodik.info/seria/12345/deadbeef01/720p"),
+            Some("https://kodik.info")
+        );
+        assert_eq!(extract_origin("https://kodikplayer.com"), Some("https://kodikplayer.com"));
+        assert_eq!(extract_origin("invalid"), None);
     }
 
     #[test]

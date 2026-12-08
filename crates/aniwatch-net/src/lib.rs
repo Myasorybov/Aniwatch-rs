@@ -29,8 +29,8 @@ pub use dataset::{
 };
 pub use error::NetError;
 pub use kodik::{
-    decode_ftor_link, decode_kodik_search, extract_page_fields, pick_ftor_stream, KodikClient,
-    KodikPageFields, KodikTranslationData, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
+    decode_ftor_link, decode_kodik_search, extract_origin, extract_page_fields, pick_ftor_stream,
+    KodikClient, KodikPageFields, KodikTranslationData, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
 };
 pub use scheduler::{PriorityScheduler, RequestLane};
 pub use singleflight::Singleflight;
