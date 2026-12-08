@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 
 use crate::error::StoreError;
 
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 const JITTER_SPREAD: f64 = 0.20;
 
 /// Result of an SWR cache lookup.
@@ -157,6 +157,10 @@ impl SqliteStore {
                 ",
             )?;
         }
+        if version < 3 {
+            // Pre-SoA AoS postcard blobs in swr_cache are incompatible with SoA tables.
+            tx.execute("DELETE FROM swr_cache", [])?;
+        }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -197,7 +201,20 @@ impl SqliteStore {
             return Ok(CacheLookup::Miss);
         };
 
-        let value: T = postcard::from_bytes(&blob)?;
+        let value: T = match postcard::from_bytes(&blob) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    key,
+                    error = %err,
+                    "evicting incompatible or corrupt swr_cache entry"
+                );
+                let conn = self.conn.lock();
+                let mut stmt = conn.prepare_cached("DELETE FROM swr_cache WHERE key = ?1")?;
+                stmt.execute(params![key])?;
+                return Ok(CacheLookup::Miss);
+            }
+        };
         let fetched_at_ms = u64::try_from(fetched_at_raw).unwrap_or(0);
         let ttl_secs = u64::try_from(ttl_raw).unwrap_or(0);
 
@@ -286,7 +303,24 @@ impl SqliteStore {
             stmt.query_row(params![i64::from(media_id.get())], |r| r.get(0))
                 .optional()?
         };
-        blob.map(|b| Ok(postcard::from_bytes(&b)?)).transpose()
+        let Some(b) = blob else {
+            return Ok(None);
+        };
+        match postcard::from_bytes(&b) {
+            Ok(card) => Ok(Some(card)),
+            Err(err) => {
+                tracing::warn!(
+                    media_id = media_id.get(),
+                    error = %err,
+                    "evicting incompatible or corrupt media_cards entry"
+                );
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM media_cards WHERE media_id = ?1")?;
+                stmt.execute(params![i64::from(media_id.get())])?;
+                Ok(None)
+            }
+        }
     }
 
     /// Inserts or updates a cached `MediaDetail`.
@@ -317,7 +351,24 @@ impl SqliteStore {
             stmt.query_row(params![i64::from(media_id.get())], |r| r.get(0))
                 .optional()?
         };
-        blob.map(|b| Ok(postcard::from_bytes(&b)?)).transpose()
+        let Some(b) = blob else {
+            return Ok(None);
+        };
+        match postcard::from_bytes(&b) {
+            Ok(detail) => Ok(Some(detail)),
+            Err(err) => {
+                tracing::warn!(
+                    media_id = media_id.get(),
+                    error = %err,
+                    "evicting incompatible or corrupt media_details entry"
+                );
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM media_details WHERE media_id = ?1")?;
+                stmt.execute(params![i64::from(media_id.get())])?;
+                Ok(None)
+            }
+        }
     }
 
     /// Lists all offline-first collection entries ordered by `updated_at_ms` descending.
@@ -438,7 +489,22 @@ impl SqliteStore {
 
     /// Loads `AppSettings` or returns `AppSettings::default()`.
     pub fn get_app_settings(&self) -> Result<AppSettings, StoreError> {
-        Ok(self.get_setting("app_settings")?.unwrap_or_default())
+        match self.get_setting("app_settings") {
+            Ok(Some(settings)) => Ok(settings),
+            Ok(None) => Ok(AppSettings::default()),
+            Err(StoreError::Serialization(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "evicting incompatible or corrupt app_settings entry"
+                );
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM settings_kv WHERE key = 'app_settings'")?;
+                stmt.execute([])?;
+                Ok(AppSettings::default())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Persists `AppSettings`.
@@ -655,10 +721,25 @@ impl SqliteStore {
             let score = score_raw.map(Score100::try_from).transpose()?;
             let updated_at_ms = u64::try_from(updated_raw).unwrap_or(0);
 
-            let card: Option<MediaCard> = card_blob
-                .as_deref()
-                .map(postcard::from_bytes)
-                .transpose()?;
+            let card: Option<MediaCard> = match card_blob.as_deref() {
+                Some(b) => match postcard::from_bytes(b) {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        tracing::warn!(
+                            media_id = media_id.get(),
+                            error = %err,
+                            "evicting corrupt media_cards entry during collection load"
+                        );
+                        let conn = self.conn.lock();
+                        let mut stmt = conn.prepare_cached(
+                            "DELETE FROM media_cards WHERE media_id = ?1",
+                        )?;
+                        stmt.execute(params![i64::from(media_id.get())])?;
+                        None
+                    }
+                },
+                None => None,
+            };
             let (episodes, title, thumb_url) = match card {
                 Some(c) => (c.episodes, c.title, c.thumb_url),
                 None => (None, SmolStr::new(format!("#{}", media_id.get())), None),
@@ -905,5 +986,67 @@ fn decode_watch_status(raw: i64) -> Result<WatchStatus, StoreError> {
         4 => Ok(WatchStatus::Planning),
         5 => Ok(WatchStatus::Repeating),
         _ => Err(StoreError::InvalidKey("unknown WatchStatus in SQLite")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_postcard_entries_self_heal_and_evict() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let bad_bytes: &[u8] = &[0xFF, 0xFF, 0xFF, 0x7F];
+        let id = MediaId::try_from(42u32).unwrap();
+
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO swr_cache (key, payload_blob, fetched_at_ms, ttl_secs, etag)
+                 VALUES ('bad:swr', ?1, 1000, 900, NULL)",
+                params![bad_bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_cards (media_id, mal_id, payload_blob, updated_at_ms)
+                 VALUES (42, NULL, ?1, 1000)",
+                params![bad_bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_details (media_id, payload_blob, updated_at_ms)
+                 VALUES (42, ?1, 1000)",
+                params![bad_bytes],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings_kv (key, value_blob, updated_at_ms)
+                 VALUES ('app_settings', ?1, 1000)",
+                params![bad_bytes],
+            )
+            .unwrap();
+        }
+
+        // swr_get returns Miss and deletes the corrupt row.
+        assert_eq!(
+            store.swr_get::<Vec<u32>>("bad:swr", 1500).unwrap(),
+            CacheLookup::Miss
+        );
+        {
+            let conn = store.conn.lock();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM swr_cache WHERE key = 'bad:swr'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        // get_media_card, get_media_detail, get_app_settings self-heal cleanly.
+        assert_eq!(store.get_media_card(id).unwrap(), None);
+        assert_eq!(store.get_media_detail(id).unwrap(), None);
+        assert_eq!(store.get_app_settings().unwrap(), AppSettings::default());
     }
 }

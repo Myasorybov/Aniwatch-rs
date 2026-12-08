@@ -28,8 +28,8 @@ use crate::error::CoreError;
 use crate::events::{CoreCommand, CoreEvent, ImageTarget};
 use crate::images::ImagePipeline;
 
-const HOME_SWR_KEY: &str = "anilist:home:shelves:v1";
-const AIRING_SWR_KEY: &str = "anilist:airing:v1";
+const HOME_SWR_KEY: &str = "anilist:home:shelves:v2";
+const AIRING_SWR_KEY: &str = "anilist:airing:v2";
 const DEFAULT_HOME_TTL_SECS: u64 = 900;
 const DEFAULT_DETAIL_TTL_SECS: u64 = 3600;
 const DEFAULT_AIRING_TTL_SECS: u64 = 600;
@@ -509,7 +509,7 @@ impl CoreHandle {
                 detail.russian_title = db.lookup_russian_title_by_anilist(id)?;
             }
             db.upsert_media_detail(&detail, now_ms)?;
-            let key = format!("anilist:detail:{}", id.get());
+            let key = format!("anilist:detail:v2:{}", id.get());
             db.swr_set(&key, &detail, now_ms, ttl, None)?;
             Ok::<_, aniwatch_store::StoreError>(detail)
         })
