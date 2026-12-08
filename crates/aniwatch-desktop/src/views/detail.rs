@@ -2,24 +2,31 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_core::CoreCommand;
-use aniwatch_types::{CollectionEntry, ImageVariant, LoadPriority, MediaDetail, MediaId, WatchStatus};
+use aniwatch_types::soa::EpisodeTable;
+use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
+use aniwatch_types::{
+    CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority, MediaDetail, MediaId, WatchStatus,
+};
 use gpui::{
     Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
-    Window, div, img, px,
+    UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
+use crate::player::MpvLaunchRequest;
 use crate::runtime::{CoreBridge, ImageDecodeRequest};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DetailBack;
 
-/// Media detail view with cover `RenderImage`, metadata, and My List editor.
+/// Media detail view with cover `RenderImage`, My List editor, and Watch Panel (Aniliberty/Kodik + MPV).
 pub struct DetailView {
     bridge: CoreBridge,
     theme: Theme,
+    prefer_russian: bool,
     loading_id: Option<MediaId>,
     detail: Option<MediaDetail>,
     poster: Option<Arc<RenderImage>>,
@@ -28,15 +35,26 @@ pub struct DetailView {
     edit_status: WatchStatus,
     edit_progress: u16,
     in_collection: bool,
+
+    // Watch panel state
+    sources_loading: bool,
+    translations: Vec<TranslationOption>,
+    episodes: EpisodeTable,
+    selected_source: VideoSourceKind,
+    selected_translation: Option<SmolStr>,
+    selected_quality: VideoQuality,
+    selected_episode: u16,
+    episodes_scroll: UniformListScrollHandle,
 }
 
 impl EventEmitter<DetailBack> for DetailView {}
 
 impl DetailView {
-    pub fn new(bridge: CoreBridge, theme: Theme, _cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: CoreBridge, theme: Theme, prefer_russian: bool, _cx: &mut Context<Self>) -> Self {
         Self {
             bridge,
             theme,
+            prefer_russian,
             loading_id: None,
             detail: None,
             poster: None,
@@ -45,6 +63,14 @@ impl DetailView {
             edit_status: WatchStatus::Planning,
             edit_progress: 0,
             in_collection: false,
+            sources_loading: false,
+            translations: Vec::new(),
+            episodes: EpisodeTable::new(),
+            selected_source: VideoSourceKind::Aniliberty,
+            selected_translation: None,
+            selected_quality: VideoQuality::Q1080,
+            selected_episode: 1,
+            episodes_scroll: UniformListScrollHandle::default(),
         }
     }
 
@@ -53,16 +79,30 @@ impl DetailView {
         cx.notify();
     }
 
+    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        if self.prefer_russian != prefer_russian {
+            self.prefer_russian = prefer_russian;
+            cx.notify();
+        }
+    }
+
     pub fn open_media(&mut self, media_id: MediaId, cx: &mut Context<Self>) {
         self.cancel_pending();
         self.loading_id = Some(media_id);
         self.detail = None;
         self.poster = None;
+        self.translations.clear();
+        self.episodes = EpisodeTable::new();
+        self.selected_translation = None;
+        self.sources_loading = true;
+        self.selected_episode = 1;
+
         if let Ok(entries) = self.bridge.core().list_collection() {
             if let Some(existing) = entries.into_iter().find(|e| e.media_id == media_id) {
                 self.edit_status = existing.status;
                 self.edit_progress = existing.progress;
                 self.in_collection = true;
+                self.selected_episode = existing.progress.saturating_add(1).max(1);
             } else {
                 self.edit_status = WatchStatus::Planning;
                 self.edit_progress = 0;
@@ -81,6 +121,13 @@ impl DetailView {
                 self.edit_status = status;
             }
         }
+
+        self.sources_loading = true;
+        self.bridge.dispatch(CoreCommand::LoadVideoSources {
+            media_id: detail.card.id,
+            mal_id: detail.card.mal_id,
+            title: detail.card.title.clone(),
+        });
 
         let Some((variant, url)) = detail
             .card
@@ -131,6 +178,139 @@ impl DetailView {
             }
         }));
         cx.notify();
+    }
+
+    pub fn apply_video_sources(
+        &mut self,
+        media_id: MediaId,
+        translations: &[TranslationOption],
+        episodes: EpisodeTable,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail.as_ref().is_none_or(|d| d.card.id != media_id) {
+            return;
+        }
+        self.sources_loading = false;
+        self.translations = translations.to_vec();
+        self.episodes = episodes;
+
+        if !self
+            .translations
+            .iter()
+            .any(|t| t.kind == self.selected_source)
+        {
+            if let Some(first) = self.translations.first() {
+                self.selected_source = first.kind;
+            }
+        }
+
+        let current_valid = self.selected_translation.as_ref().is_some_and(|id| {
+            self.translations
+                .iter()
+                .any(|t| t.kind == self.selected_source && &t.id == id)
+        });
+        if !current_valid {
+            self.selected_translation = self
+                .translations
+                .iter()
+                .find(|t| t.kind == self.selected_source)
+                .map(|t| t.id.clone());
+        }
+
+        if !self.episodes.is_empty() && self.episodes.find_by_number(self.selected_episode).is_none()
+        {
+            self.selected_episode = self.episodes.numbers[0];
+        }
+        cx.notify();
+    }
+
+    pub fn apply_resolved_stream(
+        &mut self,
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        stream: &ResolvedStream,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        if detail.card.id != media_id {
+            return;
+        }
+
+        let resume_sec = self
+            .episodes
+            .find_by_number(episode.get())
+            .and_then(|idx| self.episodes.get(idx))
+            .filter(|ep| !ep.watched && ep.position_sec > 0)
+            .map_or(0, |ep| ep.position_sec);
+
+        let title = display_detail_title(detail, self.prefer_russian);
+        self.bridge.play_in_mpv(MpvLaunchRequest {
+            media_id,
+            episode: episode.get(),
+            title: SmolStr::new(title),
+            url: stream.url.clone(),
+            resume_sec,
+            referer: stream.referer.clone(),
+        });
+    }
+
+    fn select_source(&mut self, source: VideoSourceKind, cx: &mut Context<Self>) {
+        if self.selected_source == source {
+            return;
+        }
+        self.selected_source = source;
+        self.selected_translation = self
+            .translations
+            .iter()
+            .find(|t| t.kind == source)
+            .map(|t| t.id.clone());
+
+        if let (Some(detail), Some(tr_id)) = (&self.detail, &self.selected_translation) {
+            self.sources_loading = true;
+            self.bridge.dispatch(CoreCommand::SelectTranslation {
+                media_id: detail.card.id,
+                source,
+                translation_id: tr_id.clone(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn select_translation(&mut self, tr_id: SmolStr, cx: &mut Context<Self>) {
+        if self.selected_translation.as_ref() == Some(&tr_id) {
+            return;
+        }
+        self.selected_translation = Some(tr_id.clone());
+        if let Some(detail) = &self.detail {
+            self.sources_loading = true;
+            self.bridge.dispatch(CoreCommand::SelectTranslation {
+                media_id: detail.card.id,
+                source: self.selected_source,
+                translation_id: tr_id,
+            });
+        }
+        cx.notify();
+    }
+
+    fn play_episode(&self, ep_num: u16) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let Some(tr_id) = &self.selected_translation else {
+            return;
+        };
+        let Ok(ep) = EpisodeNumber::try_from(ep_num) else {
+            return;
+        };
+        self.bridge.dispatch(CoreCommand::ResolveStream {
+            media_id: detail.card.id,
+            source: self.selected_source,
+            translation_id: tr_id.clone(),
+            episode: ep,
+            quality: self.selected_quality,
+        });
     }
 
     fn save_collection(&mut self, cx: &mut Context<Self>) {
@@ -217,8 +397,8 @@ impl Render for DetailView {
 
         let cover = if let Some(poster) = &self.poster {
             div()
-                .w(px(220.0))
-                .h(px(310.0))
+                .w(px(180.0))
+                .h(px(255.0))
                 .rounded(px(8.0))
                 .overflow_hidden()
                 .border_1()
@@ -231,8 +411,8 @@ impl Render for DetailView {
                 )
         } else {
             div()
-                .w(px(220.0))
-                .h(px(310.0))
+                .w(px(180.0))
+                .h(px(255.0))
                 .rounded(px(8.0))
                 .bg(theme.placeholder)
                 .border_1()
@@ -246,7 +426,6 @@ impl Render for DetailView {
             WatchStatus::Paused,
             WatchStatus::Dropped,
         ];
-
         let status_buttons = statuses.into_iter().enumerate().map(|(idx, status)| {
             let selected = self.edit_status == status;
             div()
@@ -279,6 +458,201 @@ impl Render for DetailView {
             .card
             .episodes
             .map_or_else(|| "?".to_owned(), |e| e.to_string());
+        let title_str = SharedString::from(display_detail_title(detail, self.prefer_russian).to_owned());
+
+        // Watch panel controls
+        let source_tabs = [
+            (VideoSourceKind::Aniliberty, "Aniliberty"),
+            (VideoSourceKind::Kodik, "Kodik"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (kind, label))| {
+            let active = self.selected_source == kind;
+            div()
+                .id(("src-tab", idx))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.accent_muted
+                } else {
+                    theme.bg_surface
+                })
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.text_primary)
+                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                    this.select_source(kind, cx);
+                }))
+                .child(label)
+        });
+
+        let tr_chips: Vec<_> = self
+            .translations
+            .iter()
+            .filter(|t| t.kind == self.selected_source)
+            .enumerate()
+            .map(|(idx, tr)| {
+                let active = self.selected_translation.as_ref() == Some(&tr.id);
+                let tr_id = tr.id.clone();
+                let label = SharedString::from(format!("{} ({})", tr.title, tr.episodes_count));
+                div()
+                    .id(("tr-chip", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent_muted
+                    } else {
+                        theme.bg_app
+                    })
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.select_translation(tr_id.clone(), cx);
+                    }))
+                    .child(label)
+            })
+            .collect();
+
+        let quality_chips = [
+            (VideoQuality::Q1080, "1080p"),
+            (VideoQuality::Q720, "720p"),
+            (VideoQuality::Q480, "480p"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (q, label))| {
+            let active = self.selected_quality == q;
+            div()
+                .id(("q-chip", idx))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.accent_muted
+                } else {
+                    theme.bg_app
+                })
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.text_primary)
+                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                    this.selected_quality = q;
+                    cx.notify();
+                }))
+                .child(label)
+        });
+
+        let resume_sec = self
+            .episodes
+            .find_by_number(self.selected_episode)
+            .and_then(|idx| self.episodes.get(idx))
+            .filter(|ep| !ep.watched && ep.position_sec > 0)
+            .map_or(0, |ep| ep.position_sec);
+
+        let watch_btn_label = if resume_sec > 0 {
+            SharedString::from(format!(
+                "Продолжить Ep {} ({})",
+                self.selected_episode,
+                format_mmss(resume_sec)
+            ))
+        } else {
+            SharedString::from(format!("Смотреть Ep {}", self.selected_episode))
+        };
+
+        let selected_ep = self.selected_episode;
+        let episodes_body = if self.sources_loading && self.episodes.is_empty() {
+            div()
+                .p(px(12.0))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("Loading video sources...")
+        } else if self.episodes.is_empty() {
+            div()
+                .p(px(12.0))
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child("No episodes found for selected source.")
+        } else {
+            let ep_count = self.episodes.len();
+            let scroll = self.episodes_scroll.clone();
+            div().flex_1().h(px(220.0)).child(
+                uniform_list(
+                    "detail-episodes",
+                    ep_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
+                        range
+                            .filter_map(|idx| {
+                                let ep = this.episodes.get(idx)?;
+                                let num = ep.number;
+                                let active = num == selected_ep;
+                                let title_txt = if ep.title.is_empty() {
+                                    SharedString::from(format!("Episode {num}"))
+                                } else {
+                                    SharedString::from(format!("{num}. {}", ep.title))
+                                };
+                                let progress_txt = if ep.watched {
+                                    SharedString::new_static("✓ watched")
+                                } else if ep.position_sec > 0 {
+                                    SharedString::from(format!(
+                                        "{} / {}",
+                                        format_mmss(ep.position_sec),
+                                        format_mmss(ep.duration_sec)
+                                    ))
+                                } else {
+                                    SharedString::new_static("")
+                                };
+
+                                Some(
+                                    div().pb(px(4.0)).child(
+                                        div()
+                                            .id(("ep-row", usize::from(num)))
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                theme.accent_muted
+                                            } else {
+                                                theme.bg_surface
+                                            })
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.selected_episode = num;
+                                                this.play_episode(num);
+                                                cx.notify();
+                                            }))
+                                            .child(title_txt)
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_secondary)
+                                                    .child(progress_txt),
+                                            ),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(scroll)
+                .size_full(),
+            )
+        };
 
         div()
             .flex_1()
@@ -286,24 +660,24 @@ impl Render for DetailView {
             .p(px(20.0))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .child(div().flex().child(back_btn))
             .child(
                 div()
                     .flex()
-                    .gap(px(20.0))
+                    .gap(px(16.0))
                     .child(cover)
                     .child(
                         div()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_xl()
                                     .text_color(theme.text_primary)
-                                    .child(SharedString::from(detail.card.title.as_str().to_owned())),
+                                    .child(title_str),
                             )
                             .child(
                                 div()
@@ -313,13 +687,13 @@ impl Render for DetailView {
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(theme.text_secondary)
                                     .child(SharedString::from(detail.description.as_ref().to_owned())),
                             )
                             .child(
                                 div()
-                                    .pt(px(8.0))
+                                    .pt(px(4.0))
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
@@ -412,7 +786,61 @@ impl Render for DetailView {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(div().flex().gap(px(6.0)).children(source_tabs))
+                            .child(div().flex().gap(px(6.0)).children(quality_chips))
+                            .child(
+                                div()
+                                    .id("detail-watch-btn")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .text_xs()
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, _cx| {
+                                        this.play_episode(selected_ep);
+                                    }))
+                                    .child(watch_btn_label),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(tr_chips))
+                    .child(episodes_body),
+            )
     }
+}
+
+fn display_detail_title(detail: &MediaDetail, prefer_russian: bool) -> &str {
+    if prefer_russian {
+        if let Some(ru) = &detail.russian_title {
+            if !ru.is_empty() {
+                return ru.as_str();
+            }
+        }
+    }
+    detail.card.title.as_str()
+}
+
+fn format_mmss(secs: u32) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins:02}:{rem:02}")
 }
 
 const fn watch_status_label(status: WatchStatus) -> SharedString {

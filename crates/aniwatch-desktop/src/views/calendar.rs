@@ -57,6 +57,13 @@ impl CalendarView {
         cx.notify();
     }
 
+    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        if self.prefer_russian != prefer_russian {
+            self.prefer_russian = prefer_russian;
+            cx.notify();
+        }
+    }
+
     pub fn set_airing(&mut self, mut table: AiringTable, prefer_russian: bool, cx: &mut Context<Self>) {
         table.sort_by_airing_at();
         self.prefer_russian = prefer_russian;

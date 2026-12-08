@@ -62,6 +62,16 @@ impl CatalogView {
         cx.notify();
     }
 
+    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        for (idx, card) in self.cards.iter().enumerate() {
+            if let Some(row) = self.table.get(idx) {
+                let title = row.display_title(prefer_russian);
+                card.update(cx, |c, cx| c.set_title(title, cx));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn apply_results(
         &mut self,
         results: &SearchResults,

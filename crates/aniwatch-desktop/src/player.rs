@@ -18,8 +18,18 @@ static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 pub enum PlayerState {
     Idle,
     Launching,
-    Playing { position_sec: u32, duration_sec: u32 },
-    Paused { position_sec: u32, duration_sec: u32 },
+    Playing {
+        title: SmolStr,
+        episode: u16,
+        position_sec: u32,
+        duration_sec: u32,
+    },
+    Paused {
+        title: SmolStr,
+        episode: u16,
+        position_sec: u32,
+        duration_sec: u32,
+    },
     Error(SmolStr),
 }
 
@@ -168,9 +178,19 @@ async fn run_mpv_session(
                 let duration_sec = dur.map_or(0, |v| v.max(0.0) as u32);
 
                 let next_state = if paused {
-                    PlayerState::Paused { position_sec, duration_sec }
+                    PlayerState::Paused {
+                        title: req.title.clone(),
+                        episode: req.episode,
+                        position_sec,
+                        duration_sec,
+                    }
                 } else {
-                    PlayerState::Playing { position_sec, duration_sec }
+                    PlayerState::Playing {
+                        title: req.title.clone(),
+                        episode: req.episode,
+                        position_sec,
+                        duration_sec,
+                    }
                 };
                 let _ = state_tx.send(next_state);
 

@@ -1,8 +1,8 @@
 # PLAN — План разработки Aniwatch-rs
 
 ## Resume Header
-- **Current Phase:** Phase 3 — GPUI Desktop Core Screens (Phases 0–3 core foundation complete)
-- **Next Step:** Implement `animori-data` SQLite indexer, Shikimori sync, and Phase 4 Video Sources & Playback (Aniliberty, Kodik, AnimeThemes, MPV)
+- **Current Phase:** Phase 4 — Video Sources & Playback complete (Phases 0–4 + SoA complete)
+- **Next Step:** Phase 5 (Performance Hardening: `criterion` benchmarks, `dhat` allocation gates, slow-network & frame-budget profiling) and Phase 6 (Android Thin UI)
 
 ---
 
@@ -30,7 +30,7 @@
 
 ## Phase 1: Local-First Storage, SWR Engine & Batched API
 - [x] Implement SQLite SWR cache (`fresh` / `stale` / `miss`) with per-key ±20% TTL jitter (`cache-life` rules)
-- [ ] Implement `animori-data` downloader (SHA-256 + gzip stream) and SQLite indexer (replace full-JSON startup parse with indexed `MAL <-> AniList` & Russian title lookups `<1ms`)
+- [x] Implement `animori-data` downloader (SHA-256 + gzip stream) and SQLite indexer (replace full-JSON startup parse with indexed `MAL <-> AniList` & Russian title lookups `<1ms`)
 - [x] Implement HTTP/2 AniList GraphQL client with compact queries (strip unused `tags`/`relations` from shelf cards) and multi-shelf query batching (`alias0: Page...`)
 - [x] Implement singleflight request coalescing + 429/backoff state persisted in SQLite
 - [x] Wire `<50ms` cold start: emit cached shelves/collection immediately on boot, revalidate stale entries in background
@@ -52,15 +52,17 @@
 - [x] Implement Media Details screen: cover, synopsis, episodes, score, format, status, Add/Edit/Remove My List controls
 - [x] Implement User Lists / Collection screen: offline-first tabs (`All`/`Watching`/`Completed`/`Planned`/`Paused`/`Dropped`), `+1` episode, SQLite persistence
 - [x] Implement Settings screen: Dark/Light theme toggle, disk cache stats + Clear Cache, low-bandwidth mode toggle, proxy config, live `NetHealth` badge
-- [ ] Add AniList/Shikimori OAuth account sync & Russian title dataset integration in Details/Search
+- [x] Russian title dataset (`animori-data`) integration across Home, Catalog, Calendar, Lists, and Details (with `prefer_russian_titles` toggle)
+- [ ] Add AniList/Shikimori OAuth account sync
 
 ---
 
 ## Phase 4: Video Sources & Playback
-- [ ] Implement Aniliberty API client & release matcher in `aniwatch-net` / `aniwatch-core`
-- [ ] Implement Kodik & AnimeThemes clients with safe URL/HTML parsing and mirror fallback
-- [ ] Implement Desktop playback integration (embedded/external MPV IPC with position tracking & auto-next)
-- [ ] Implement watch progress & episode tracking in SQLite + AniList/Shikimori mutation queue
+- [x] Implement Aniliberty API client & release matcher in `aniwatch-net` / `aniwatch-core`
+- [x] Implement Kodik client with safe HTTPS/SSRF-guarded stream URL resolution and translation selection
+- [ ] Implement AnimeThemes client (OP/ED video themes)
+- [x] Implement Desktop playback integration (`MpvController` UNIX socket JSON IPC with 2s position polling & status bar)
+- [x] Implement watch progress & episode tracking in SQLite (`watch_positions`, auto-mark watched at >=85% and advance `CollectionEntry.progress`)
 
 ---
 

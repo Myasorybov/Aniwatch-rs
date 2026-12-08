@@ -1,22 +1,33 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use aniwatch_core::CoreCommand;
 use aniwatch_types::soa::CollectionTable;
-use aniwatch_types::{MediaId, WatchStatus};
+use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaId, WatchStatus};
 use gpui::{
-    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px, uniform_list,
+    Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
+    UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
+use tokio_util::sync::CancellationToken;
 
-use crate::runtime::CoreBridge;
+use crate::image_cache::DecodedImageKey;
+use crate::runtime::{CoreBridge, ImageDecodeRequest};
 use crate::theme::Theme;
 use crate::views::card::CardSelected;
 
-/// Offline-first My Lists view backed by SoA `CollectionTable`.
+const LIST_THUMB_W: u16 = 72;
+const LIST_THUMB_H: u16 = 100;
+
+/// Offline-first My Lists view backed by SoA `CollectionTable` with cached poster thumbnails.
 pub struct ListsView {
     bridge: CoreBridge,
     theme: Theme,
     table: CollectionTable,
     prefer_russian: bool,
     active_tab: Option<WatchStatus>,
+    thumbs: HashMap<MediaId, Arc<RenderImage>>,
+    inflight: HashMap<MediaId, (CancellationToken, Task<()>)>,
     scroll_handle: UniformListScrollHandle,
 }
 
@@ -31,6 +42,8 @@ impl ListsView {
             table,
             prefer_russian,
             active_tab: Some(WatchStatus::Watching),
+            thumbs: HashMap::new(),
+            inflight: HashMap::new(),
             scroll_handle: UniformListScrollHandle::default(),
         }
     }
@@ -38,6 +51,13 @@ impl ListsView {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        if self.prefer_russian != prefer_russian {
+            self.prefer_russian = prefer_russian;
+            cx.notify();
+        }
     }
 
     pub fn set_table(
@@ -48,11 +68,78 @@ impl ListsView {
     ) {
         self.table = table;
         self.prefer_russian = prefer_russian;
+        self.cancel_all_thumbs();
         cx.notify();
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
         self.table.filter_by_status(self.active_tab)
+    }
+
+    fn ensure_thumb(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.table.get(idx) else {
+            return;
+        };
+        let media_id = row.media_id;
+        if self.thumbs.contains_key(&media_id) || self.inflight.contains_key(&media_id) {
+            return;
+        }
+        let Some(url) = row.thumb_url.cloned() else {
+            return;
+        };
+
+        let key = DecodedImageKey {
+            key: ImageKey {
+                id: ImageId::new(media_id.as_nonzero()),
+                variant: ImageVariant::Thumb,
+            },
+            target_width: LIST_THUMB_W,
+            target_height: LIST_THUMB_H,
+        };
+        let cache = self.bridge.image_cache().clone();
+        if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
+            self.thumbs.insert(media_id, hit);
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let bridge = self.bridge.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let decoded = bridge
+                .fetch_and_decode_image(ImageDecodeRequest {
+                    media_id,
+                    variant: ImageVariant::Thumb,
+                    url,
+                    priority: LoadPriority::Visible,
+                    target_width: LIST_THUMB_W,
+                    target_height: LIST_THUMB_H,
+                    cancel: cancel_clone,
+                })
+                .await;
+
+            if let Some((decoded_key, render_img)) = decoded {
+                let _ = cache.update(cx, |c, cx| {
+                    c.insert(decoded_key, Arc::clone(&render_img), None, cx);
+                });
+                let _ = this.update(cx, |view, cx| {
+                    view.inflight.remove(&media_id);
+                    view.thumbs.insert(media_id, render_img);
+                    cx.notify();
+                });
+            } else {
+                let _ = this.update(cx, |view, _cx| {
+                    view.inflight.remove(&media_id);
+                });
+            }
+        });
+        self.inflight.insert(media_id, (cancel, task));
+    }
+
+    fn cancel_all_thumbs(&mut self) {
+        for (_, (cancel, _)) in self.inflight.drain() {
+            cancel.cancel();
+        }
     }
 
     fn increment_episode(&mut self, media_id: MediaId, cx: &mut Context<Self>) {
@@ -97,6 +184,12 @@ impl ListsView {
             self.table.thumb_urls.remove(idx);
             cx.notify();
         }
+    }
+}
+
+impl Drop for ListsView {
+    fn drop(&mut self) {
+        self.cancel_all_thumbs();
     }
 }
 
@@ -164,6 +257,7 @@ impl Render for ListsView {
                         range
                             .filter_map(|row_idx| {
                                 let entry_idx = *filtered.get(row_idx)?;
+                                this.ensure_thumb(entry_idx, cx);
                                 let row = this.table.get(entry_idx)?;
                                 let media_id = row.media_id;
                                 let next_status = next_watch_status(row.status);
@@ -178,94 +272,120 @@ impl Render for ListsView {
                                     Some(total) => format!("ep {}/{}", row.progress, total),
                                     None => format!("ep {}", row.progress),
                                 };
+                                let thumb = this.thumbs.get(&media_id).cloned();
+
+                                let thumb_el = if let Some(poster) = thumb {
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(50.0))
+                                        .rounded(px(4.0))
+                                        .overflow_hidden()
+                                        .child(
+                                            img(ImageSource::Render(poster))
+                                                .w_full()
+                                                .h_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                } else {
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(50.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.placeholder)
+                                };
 
                                 Some(
-                                    div()
-                                        .pb(px(8.0))
-                                        .child(
-                                            div()
-                                                .px(px(12.0))
-                                                .py(px(10.0))
-                                                .rounded(px(8.0))
-                                                .bg(theme.bg_surface)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(12.0))
-                                                .child(
-                                                    div()
-                                                        .id(("list-open", id_usize))
-                                                        .cursor_pointer()
-                                                        .text_sm()
-                                                        .text_color(theme.text_primary)
-                                                        .truncate()
-                                                        .on_click(cx.listener(move |_this, _ev, _win, cx| {
-                                                            cx.emit(CardSelected(media_id));
-                                                        }))
-                                                        .child(title_label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(
-                                                            div()
-                                                                .id(("list-status", id_usize))
-                                                                .px(px(8.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(theme.badge_bg)
-                                                                .text_xs()
-                                                                .text_color(theme.text_secondary)
-                                                                .cursor_pointer()
-                                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                                    this.set_status(media_id, next_status, cx);
-                                                                }))
-                                                                .child(status_label(row.status)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.text_secondary)
-                                                                .child(ep_label),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id(("list-inc", id_usize))
-                                                                .px(px(8.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(theme.accent_muted)
-                                                                .text_xs()
-                                                                .text_color(theme.text_primary)
-                                                                .cursor_pointer()
-                                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                                    this.increment_episode(media_id, cx);
-                                                                }))
-                                                                .child("+1"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id(("list-del", id_usize))
-                                                                .px(px(8.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(theme.bg_app)
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                                .text_xs()
-                                                                .text_color(theme.status_offline)
-                                                                .cursor_pointer()
-                                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                                    this.delete_entry(media_id, cx);
-                                                                }))
-                                                                .child("Remove"),
-                                                        ),
-                                                ),
-                                        ),
+                                    div().pb(px(8.0)).child(
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.bg_surface)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .id(("list-open", id_usize))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |_this, _ev, _win, cx| {
+                                                        cx.emit(CardSelected(media_id));
+                                                    }))
+                                                    .child(thumb_el)
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(theme.text_primary)
+                                                            .truncate()
+                                                            .child(title_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("list-status", id_usize))
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.badge_bg)
+                                                            .text_xs()
+                                                            .text_color(theme.text_secondary)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                                this.set_status(media_id, next_status, cx);
+                                                            }))
+                                                            .child(status_label(row.status)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.text_secondary)
+                                                            .child(ep_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("list-inc", id_usize))
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.accent_muted)
+                                                            .text_xs()
+                                                            .text_color(theme.text_primary)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                                this.increment_episode(media_id, cx);
+                                                            }))
+                                                            .child("+1"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("list-del", id_usize))
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.bg_app)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_xs()
+                                                            .text_color(theme.status_offline)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                                this.delete_entry(media_id, cx);
+                                                            }))
+                                                            .child("Remove"),
+                                                    ),
+                                            ),
+                                    ),
                                 )
                             })
                             .collect()

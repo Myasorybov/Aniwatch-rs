@@ -69,6 +69,11 @@ impl MediaCardView {
         cx.notify();
     }
 
+    pub fn set_title(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.title = SharedString::from(title.to_owned());
+        cx.notify();
+    }
+
     pub fn set_poster(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         self.poster = image;
         self.decode_task = None;

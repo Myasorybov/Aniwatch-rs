@@ -78,14 +78,12 @@ impl CoreBridge {
             .subscribe()
     }
 
-    #[allow(dead_code)]
     pub fn play_in_mpv(&self, req: MpvLaunchRequest) {
         if let Ok(mut guard) = self.player.lock() {
             guard.launch(&self.runtime, req, self.core.clone());
         }
     }
 
-    #[allow(dead_code)]
     pub fn stop_player(&self) {
         if let Ok(mut guard) = self.player.lock() {
             guard.stop();

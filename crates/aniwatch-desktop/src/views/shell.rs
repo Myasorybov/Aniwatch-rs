@@ -105,7 +105,7 @@ impl ShellView {
         let catalog_view = cx.new(|cx| CatalogView::new(bridge.clone(), theme, cx));
         let lists_view = cx.new(|cx| ListsView::new(bridge.clone(), theme, prefer_russian, cx));
         let calendar_view = cx.new(|cx| CalendarView::new(bridge.clone(), theme, prefer_russian, cx));
-        let detail_view = cx.new(|cx| DetailView::new(bridge.clone(), theme, cx));
+        let detail_view = cx.new(|cx| DetailView::new(bridge.clone(), theme, prefer_russian, cx));
         let settings_view = cx.new(|cx| SettingsView::new(bridge.clone(), theme_mode, theme, cx));
 
         let mut subscriptions = Vec::new();
@@ -229,9 +229,41 @@ impl ShellView {
                     .update(cx, |v, cx| v.set_blob_stats(stats, cx));
             }
             CoreEvent::SettingsUpdated(settings) => {
-                self.prefer_russian = settings.prefer_russian_titles;
+                let prefer_ru = settings.prefer_russian_titles;
+                self.prefer_russian = prefer_ru;
+                self.home_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
+                self.catalog_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
+                self.lists_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
+                self.calendar_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
+                self.detail_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
                 self.settings_view
                     .update(cx, |v, cx| v.set_settings(*settings, cx));
+            }
+            CoreEvent::VideoSourcesLoaded {
+                media_id,
+                translations,
+                episodes,
+            } => {
+                self.detail_view.update(cx, |v, cx| {
+                    v.apply_video_sources(media_id, &translations, *episodes, cx);
+                });
+            }
+            CoreEvent::StreamResolved {
+                media_id,
+                episode,
+                stream,
+            } => {
+                self.detail_view.update(cx, |v, cx| {
+                    v.apply_resolved_stream(media_id, episode, &stream, cx);
+                });
+            }
+            CoreEvent::DatasetSynced { .. } => {
+                self.bridge.dispatch(CoreCommand::LoadHome);
             }
             CoreEvent::NetHealthChanged(health) => {
                 if self.net_health != health {
@@ -245,10 +277,7 @@ impl ShellView {
                 self.last_error = Some(SharedString::from(msg.as_str().to_owned()));
                 cx.notify();
             }
-            CoreEvent::ImageReady { .. }
-            | CoreEvent::VideoSourcesLoaded { .. }
-            | CoreEvent::StreamResolved { .. }
-            | CoreEvent::DatasetSynced { .. } => {}
+            CoreEvent::ImageReady { .. } => {}
         }
     }
 
@@ -461,6 +490,105 @@ impl ShellView {
             )
     }
 
+    fn render_now_playing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let theme = self.theme;
+        let (status_badge, detail_text) = match &self.player_state {
+            PlayerState::Idle => return None,
+            PlayerState::Launching => (
+                SharedString::new_static("Launching MPV"),
+                SharedString::new_static("Сейчас играет: запуск плеера..."),
+            ),
+            PlayerState::Playing {
+                title,
+                episode,
+                position_sec,
+                duration_sec,
+            } => (
+                SharedString::new_static("Playing"),
+                SharedString::from(format!(
+                    "Сейчас играет: {title} • Ep {episode}  ({:02}:{:02} / {:02}:{:02})",
+                    position_sec / 60,
+                    position_sec % 60,
+                    duration_sec / 60,
+                    duration_sec % 60,
+                )),
+            ),
+            PlayerState::Paused {
+                title,
+                episode,
+                position_sec,
+                duration_sec,
+            } => (
+                SharedString::new_static("Paused"),
+                SharedString::from(format!(
+                    "Сейчас играет: {title} • Ep {episode}  ({:02}:{:02} / {:02}:{:02})",
+                    position_sec / 60,
+                    position_sec % 60,
+                    duration_sec / 60,
+                    duration_sec % 60,
+                )),
+            ),
+            PlayerState::Error(err) => (
+                SharedString::new_static("Player Error"),
+                SharedString::from(format!("MPV: {err}")),
+            ),
+        };
+
+        Some(
+            div()
+                .h(px(40.0))
+                .w_full()
+                .px(px(16.0))
+                .bg(theme.bg_surface)
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme.accent_muted)
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(status_badge),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .truncate()
+                                .child(detail_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("now-playing-stop")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_app)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.status_offline)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _win, _cx| {
+                            this.bridge.stop_player();
+                        }))
+                        .child("Stop"),
+                ),
+        )
+    }
+
     fn render_content(&self) -> impl IntoElement {
         match self.active_section {
             NavSection::Home => self.home_view.clone().into_any_element(),
@@ -513,7 +641,8 @@ impl Render for ShellView {
                     .flex()
                     .flex_col()
                     .child(self.render_topbar(cx))
-                    .child(self.render_content()),
+                    .child(self.render_content())
+                    .when_some(self.render_now_playing(cx), |el, bar| el.child(bar)),
             )
     }
 }

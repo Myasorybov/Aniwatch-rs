@@ -83,6 +83,13 @@ impl SettingsView {
         }
     }
 
+    fn toggle_russian_titles(&mut self, cx: &mut Context<Self>) {
+        self.settings.prefer_russian_titles = !self.settings.prefer_russian_titles;
+        self.bridge
+            .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
+        cx.notify();
+    }
+
     fn toggle_low_bandwidth(&mut self, cx: &mut Context<Self>) {
         let is_low = self.settings.max_concurrent_images <= 2;
         if is_low {
@@ -304,6 +311,46 @@ impl Render for SettingsView {
                                 this.toggle_low_bandwidth(cx);
                             }))
                             .child(if low_bw { "Disable" } else { "Enable" }),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .child(if self.settings.prefer_russian_titles {
+                                "Russian Titles: ON (animori-data)"
+                            } else {
+                                "Russian Titles: OFF (Romaji / English)"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("settings-ru-titles")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.accent_muted)
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.toggle_russian_titles(cx);
+                            }))
+                            .child(if self.settings.prefer_russian_titles {
+                                "Disable"
+                            } else {
+                                "Enable"
+                            }),
                     ),
             )
             .child(

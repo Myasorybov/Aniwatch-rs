@@ -59,6 +59,18 @@ impl HomeView {
         cx.notify();
     }
 
+    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        for shelf in &self.shelves {
+            for (idx, card) in shelf.cards.iter().enumerate() {
+                if let Some(row) = shelf.table.get(idx) {
+                    let title = row.display_title(prefer_russian);
+                    card.update(cx, |c, cx| c.set_title(title, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn apply_snapshot(
         &mut self,
         snapshot: &HomeSnapshot,
