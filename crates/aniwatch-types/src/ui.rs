@@ -90,6 +90,7 @@ pub struct ProxyDiagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub prefer_russian_titles: bool,
+    pub enable_ncnn_upscale: bool,
     pub cover_cache_budget_mib: u16,
     pub max_concurrent_images: u8,
     pub preferred_quality: u16,
@@ -101,6 +102,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             prefer_russian_titles: true,
+            enable_ncnn_upscale: true,
             cover_cache_budget_mib: 256,
             max_concurrent_images: 4,
             preferred_quality: 1080,

@@ -24,3 +24,7 @@ Cargo.lock
 android/local.properties
 android/.gradle/
 android/**/build/
+
+# Converted NCNN upscale models (installed locally)
+assets/models/*.bin
+assets/models/*.param

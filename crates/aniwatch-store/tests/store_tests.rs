@@ -122,6 +122,7 @@ fn settings_and_rate_limit_persistence() {
 
     let custom = AppSettings {
         prefer_russian_titles: false,
+        enable_ncnn_upscale: true,
         cover_cache_budget_mib: 512,
         max_concurrent_images: 6,
         preferred_quality: 720,

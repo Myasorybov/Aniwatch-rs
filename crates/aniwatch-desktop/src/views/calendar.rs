@@ -111,6 +111,7 @@ impl CalendarView {
             },
             target_width: CALENDAR_THUMB_W,
             target_height: CALENDAR_THUMB_H,
+            upscaled: false,
         };
         let cache = self.bridge.image_cache().clone();
         if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
@@ -130,6 +131,7 @@ impl CalendarView {
                     priority: LoadPriority::Visible,
                     target_width: CALENDAR_THUMB_W,
                     target_height: CALENDAR_THUMB_H,
+                    upscale: false,
                     cancel: cancel_clone,
                 })
                 .await;

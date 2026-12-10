@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache, decode_and_resize_to_render_image};
 use crate::player::{MpvController, MpvLaunchRequest, PlayerState};
+use crate::upscaler::{NcnnUpscaler, UpscalerStatus};
 
 /// Parameters for fetching and off-thread decoding an image.
 pub struct ImageDecodeRequest {
@@ -19,6 +20,7 @@ pub struct ImageDecodeRequest {
     pub priority: LoadPriority,
     pub target_width: u16,
     pub target_height: u16,
+    pub upscale: bool,
     pub cancel: CancellationToken,
 }
 
@@ -29,6 +31,7 @@ pub struct CoreBridge {
     core: CoreHandle,
     image_cache: Entity<L1ImageCache>,
     player: Arc<Mutex<MpvController>>,
+    upscaler: Arc<NcnnUpscaler>,
 }
 
 impl CoreBridge {
@@ -52,7 +55,13 @@ impl CoreBridge {
             core,
             image_cache,
             player: Arc::new(Mutex::new(MpvController::new())),
+            upscaler: Arc::new(NcnnUpscaler::new()),
         })
+    }
+
+    #[must_use]
+    pub fn upscaler_status(&self) -> UpscalerStatus {
+        self.upscaler.status()
     }
 
     #[must_use]
@@ -119,9 +128,11 @@ impl CoreBridge {
             },
             target_width: req.target_width,
             target_height: req.target_height,
+            upscaled: req.upscale,
         };
 
         let core = self.core.clone();
+        let upscaler = Arc::clone(&self.upscaler);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
             let res = core
@@ -129,10 +140,12 @@ impl CoreBridge {
                 .await;
             let decoded = match res {
                 Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    let up = req.upscale.then_some(upscaler.as_ref());
                     decode_and_resize_to_render_image(
                         &bytes,
                         u32::from(req.target_width),
                         u32::from(req.target_height),
+                        up,
                     )
                 })
                 .await

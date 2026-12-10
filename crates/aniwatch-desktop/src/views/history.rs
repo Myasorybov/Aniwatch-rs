@@ -86,6 +86,7 @@ impl HistoryView {
             },
             target_width: HISTORY_THUMB_W,
             target_height: HISTORY_THUMB_H,
+            upscaled: false,
         };
         let cache = self.bridge.image_cache().clone();
         if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
@@ -105,6 +106,7 @@ impl HistoryView {
                     priority: LoadPriority::Visible,
                     target_width: HISTORY_THUMB_W,
                     target_height: HISTORY_THUMB_H,
+                    upscale: false,
                     cancel: cancel_clone,
                 })
                 .await;

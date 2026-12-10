@@ -137,6 +137,10 @@ impl MediaCardView {
             return;
         };
 
+        let upscale = bridge
+            .core()
+            .get_settings()
+            .is_ok_and(|s| s.enable_ncnn_upscale);
         let key = DecodedImageKey {
             key: ImageKey {
                 id: ImageId::new(self.id.as_nonzero()),
@@ -144,6 +148,7 @@ impl MediaCardView {
             },
             target_width: CARD_DECODE_WIDTH,
             target_height: CARD_DECODE_HEIGHT,
+            upscaled: upscale,
         };
 
         let cache = bridge.image_cache().clone();
@@ -167,6 +172,7 @@ impl MediaCardView {
                     priority,
                     target_width: CARD_DECODE_WIDTH,
                     target_height: CARD_DECODE_HEIGHT,
+                    upscale,
                     cancel,
                 })
                 .await;

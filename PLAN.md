@@ -42,6 +42,7 @@
 - [x] Implement `ViewportRange` tracking from GPUI `uniform_list` to `aniwatch-core`
 - [x] Implement priority image scheduler: `Visible` > `Preload` (adjacent rows) > `Background`, with `CancellationToken` / dropped `Task` cancellation on scroll-away
 - [x] Implement smallest-variant-first loading (`medium` thumbnail before `large` cover/banner) with bounded concurrent download + decode slots (4 network, bounded CPU decode)
+- [x] Implement SIMD image pipeline (`zune-jpeg` direct BGRA decode + `fast_image_resize` SIMD scaling) + optional tiled NCNN Vulkan/CPU 2× upscaler (`2x_adore_renarchi_fp16`, toggleable in Settings)
 - [x] Implement per-card `Entity<MediaCardView>` targeted updates (eliminate global reactive stamp invalidation)
 
 ---

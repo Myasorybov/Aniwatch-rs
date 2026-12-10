@@ -4,6 +4,7 @@ mod image_cache;
 mod player;
 mod runtime;
 mod theme;
+mod upscaler;
 mod views;
 
 use gpui::{App, AppContext, Application, WindowOptions};

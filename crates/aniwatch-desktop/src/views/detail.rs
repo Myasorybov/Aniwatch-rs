@@ -151,6 +151,10 @@ impl DetailView {
         let bridge = self.bridge.clone();
         let cache = bridge.image_cache().clone();
 
+        let upscale = bridge
+            .core()
+            .get_settings()
+            .is_ok_and(|s| s.enable_ncnn_upscale);
         self.decode_task = Some(cx.spawn(async move |this, cx| {
             let decoded = bridge
                 .fetch_and_decode_image(ImageDecodeRequest {
@@ -160,6 +164,7 @@ impl DetailView {
                     priority: LoadPriority::Visible,
                     target_width: 392,
                     target_height: 568,
+                    upscale,
                     cancel,
                 })
                 .await;

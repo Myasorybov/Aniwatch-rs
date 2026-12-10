@@ -55,6 +55,10 @@
 
 - **Decode and resize off-thread to exact display pixels:**
   - Decode (WebP/JPEG/PNG) and downscale to target card dimensions (`width * scale_factor`, `height * scale_factor`) on a background thread **before** constructing `RenderImage` (which expects BGRA `SmallVec<[image::Frame; 1]>` via `RenderImage::new(...)`).
+  - **SIMD Image Pipeline (`zune-jpeg` → `fast_image_resize` → optional tiled `ncnn` 2x):**
+    - Decode JPEG posters/banners via `zune-jpeg` (SIMD IDCT directly into BGRA/RGB), falling back to `image` for PNG/WebP.
+    - Scale to the exact display pixel target (`width * scale_factor`) using `fast_image_resize` (AVX2/SSE4.1/NEON SIMD Lanczos3/CatmullRom) rather than scalar resizing.
+    - When `AppSettings::enable_ncnn_upscale` is enabled and an NCNN 2x model is installed, run optional tiled 2x upscaling (Vulkan/CPU) on `background_executor` before final `fast_image_resize` downscale to slot size, keeping tile sizes bounded and converting output to BGRA8 for `RenderImage`.
   - Never decode full-resolution (e.g. 1000x1500+) posters for 180x260 cards on the UI thread or upload oversized textures to the GPU atlas.
 - **Bounded LRU `RenderImage` cache (never `RetainAllImageCache`):**
   - GPUI's built-in `retain_all(...)` / `RetainAllImageCache` retains every loaded image in an unbounded `HashMap`. **Do not use it** for anime catalogs.

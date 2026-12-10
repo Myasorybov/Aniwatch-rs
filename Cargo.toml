@@ -44,6 +44,8 @@ parking_lot = "0.12"
 thiserror = "2"
 bytes = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+zune-jpeg = "0.5"
+fast_image_resize = "6"
 sha2 = "0.10"
 tempfile = "3"
 flate2 = "1"

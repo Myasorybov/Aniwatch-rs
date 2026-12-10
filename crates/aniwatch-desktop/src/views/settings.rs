@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::runtime::CoreBridge;
 use crate::theme::Theme;
+use crate::upscaler::UpscalerStatus;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThemeSelected(pub ThemeSkin);
@@ -142,6 +143,14 @@ impl SettingsView {
             self.settings.max_concurrent_images = 2;
             self.settings.cover_cache_budget_mib = 64;
         }
+        self.bridge
+            .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
+        cx.notify();
+    }
+
+    fn toggle_ncnn_upscale(&mut self, cx: &mut Context<Self>) {
+        self.settings.enable_ncnn_upscale = !self.settings.enable_ncnn_upscale;
+        self.bridge.clear_l1_cache(cx);
         self.bridge
             .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
         cx.notify();
@@ -392,6 +401,53 @@ impl Render for SettingsView {
                                         this.toggle_low_bandwidth(cx);
                                     }))
                                     .child(if low_bw { "ВКЛ" } else { "ВЫКЛ" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.dim)
+                                            .child("Апскейлинг обложек 2× (NCNN)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.faint)
+                                            .child(match self.bridge.upscaler_status() {
+                                                UpscalerStatus::Vulkan => "Vulkan GPU",
+                                                UpscalerStatus::Cpu => "CPU",
+                                                UpscalerStatus::Unavailable => "Модель не найдена",
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-ncnn-upscale")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(999.0))
+                                    .bg(theme.accent_soft)
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.toggle_ncnn_upscale(cx);
+                                    }))
+                                    .child(if self.settings.enable_ncnn_upscale {
+                                        "ВКЛ"
+                                    } else {
+                                        "ВЫКЛ"
+                                    }),
                             ),
                     )
                     .child(

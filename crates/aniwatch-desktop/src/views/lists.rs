@@ -191,6 +191,11 @@ impl ListsView {
             return;
         };
 
+        let upscale = self
+            .bridge
+            .core()
+            .get_settings()
+            .is_ok_and(|s| s.enable_ncnn_upscale);
         let key = DecodedImageKey {
             key: ImageKey {
                 id: ImageId::new(media_id.as_nonzero()),
@@ -198,6 +203,7 @@ impl ListsView {
             },
             target_width: LIST_THUMB_W,
             target_height: LIST_THUMB_H,
+            upscaled: upscale,
         };
         let cache = self.bridge.image_cache().clone();
         if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
@@ -217,6 +223,7 @@ impl ListsView {
                     priority: LoadPriority::Visible,
                     target_width: LIST_THUMB_W,
                     target_height: LIST_THUMB_H,
+                    upscale,
                     cancel: cancel_clone,
                 })
                 .await;
