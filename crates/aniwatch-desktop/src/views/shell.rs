@@ -1,5 +1,4 @@
 use aniwatch_core::{CoreCommand, CoreEvent};
-use aniwatch_types::video::WatchHistoryEntry;
 use aniwatch_types::{CatalogSource, NetHealth, ThemeSkin};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -17,9 +16,11 @@ use crate::views::calendar::CalendarView;
 use crate::views::card::CardSelected;
 use crate::views::catalog::CatalogView;
 use crate::views::detail::{DetailBack, DetailView};
+use crate::views::history::HistoryView;
 use crate::views::home::HomeView;
 use crate::views::lists::ListsView;
 use crate::views::settings::{SettingsView, ThemeSelected};
+use crate::views::stats::StatsView;
 
 actions!(
     aniwatch,
@@ -93,12 +94,13 @@ pub struct ShellView {
     player_state: PlayerState,
     prefer_russian: bool,
     last_error: Option<SharedString>,
-    watch_history: Vec<WatchHistoryEntry>,
     focus_handle: FocusHandle,
     bridge: CoreBridge,
     home_view: Entity<HomeView>,
     catalog_view: Entity<CatalogView>,
     lists_view: Entity<ListsView>,
+    stats_view: Entity<StatsView>,
+    history_view: Entity<HistoryView>,
     calendar_view: Entity<CalendarView>,
     detail_view: Entity<DetailView>,
     settings_view: Entity<SettingsView>,
@@ -116,11 +118,14 @@ impl ShellView {
         let theme = Theme::for_skin(theme_skin);
         let prefer_russian = app_settings.prefer_russian_titles;
 
+        let initial_collection = bridge.core().load_collection_table().unwrap_or_default();
         let calendar_view = cx.new(|cx| CalendarView::new(bridge.clone(), theme, prefer_russian, cx));
         let home_view =
             cx.new(|cx| HomeView::new(bridge.clone(), theme, prefer_russian, calendar_view.clone(), cx));
         let catalog_view = cx.new(|cx| CatalogView::new(bridge.clone(), theme, cx));
         let lists_view = cx.new(|cx| ListsView::new(bridge.clone(), theme, prefer_russian, cx));
+        let stats_view = cx.new(|_| StatsView::new(&initial_collection, theme));
+        let history_view = cx.new(|cx| HistoryView::new(bridge.clone(), theme, prefer_russian, cx));
         let detail_view = cx.new(|cx| DetailView::new(bridge.clone(), theme, prefer_russian, cx));
         let settings_view = cx.new(|cx| SettingsView::new(bridge.clone(), theme_skin, theme, cx));
 
@@ -134,7 +139,13 @@ impl ShellView {
         subscriptions.push(cx.subscribe(&lists_view, |this, _em, ev: &CardSelected, cx| {
             this.open_detail(ev.clone(), cx);
         }));
+        subscriptions.push(cx.subscribe(&history_view, |this, _em, ev: &CardSelected, cx| {
+            this.open_detail(ev.clone(), cx);
+        }));
         subscriptions.push(cx.subscribe(&calendar_view, |this, _em, ev: &CardSelected, cx| {
+            this.open_detail(ev.clone(), cx);
+        }));
+        subscriptions.push(cx.subscribe(&detail_view, |this, _em, ev: &CardSelected, cx| {
             this.open_detail(ev.clone(), cx);
         }));
         subscriptions.push(cx.subscribe(&detail_view, |this, _em, _: &DetailBack, cx| {
@@ -194,12 +205,13 @@ impl ShellView {
             player_state: PlayerState::Idle,
             prefer_russian,
             last_error: None,
-            watch_history: Vec::new(),
             focus_handle: cx.focus_handle(),
             bridge,
             home_view,
             catalog_view,
             lists_view,
+            stats_view,
+            history_view,
             calendar_view,
             detail_view,
             settings_view,
@@ -246,6 +258,10 @@ impl ShellView {
             }
             CoreEvent::CollectionUpdated(table) => {
                 let prefer_russian = self.prefer_russian;
+                let count = table.len();
+                self.stats_view.update(cx, |v, cx| v.update_table(&table, cx));
+                self.settings_view
+                    .update(cx, |v, cx| v.set_collection_count(count, cx));
                 self.lists_view
                     .update(cx, |v, cx| v.set_table(*table, prefer_russian, cx));
             }
@@ -269,6 +285,8 @@ impl ShellView {
                 self.catalog_view
                     .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
                 self.lists_view
+                    .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
+                self.history_view
                     .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
                 self.calendar_view
                     .update(cx, |v, cx| v.set_prefer_russian(prefer_ru, cx));
@@ -300,14 +318,15 @@ impl ShellView {
             }
             CoreEvent::WatchHistoryLoaded(items) => {
                 let list = items.to_vec();
-                self.watch_history = list.clone();
                 self.home_view
-                    .update(cx, |v, cx| v.set_history(list, cx));
-                if self.active_section == NavSection::History {
-                    cx.notify();
-                }
+                    .update(cx, |v, cx| v.set_history(list.clone(), cx));
+                self.history_view
+                    .update(cx, |v, cx| v.set_entries(list, cx));
             }
-            CoreEvent::ProxyDiagnostics(_diag) => {}
+            CoreEvent::ProxyDiagnostics(diag) => {
+                self.settings_view
+                    .update(cx, |v, cx| v.set_diagnostics(*diag, cx));
+            }
             CoreEvent::NetHealthChanged(health) => {
                 if self.net_health != health {
                     self.net_health = health;
@@ -362,6 +381,8 @@ impl ShellView {
         self.home_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.catalog_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.lists_view.update(cx, |v, cx| v.set_theme(theme, cx));
+        self.stats_view.update(cx, |v, cx| v.set_theme(theme, cx));
+        self.history_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.calendar_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.detail_view.update(cx, |v, cx| v.set_theme(theme, cx));
         self.settings_view
@@ -737,105 +758,12 @@ impl ShellView {
         )
     }
 
-    fn render_stats_stub(&self) -> impl IntoElement {
-        let theme = self.theme;
-        div()
-            .size_full()
-            .p(px(24.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_base()
-                    .text_color(theme.text)
-                    .child("Статистика просмотров"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.dim)
-                    .child("Сводка по часам, оценкам и жанрам будет добавлена на следующем этапе."),
-            )
-    }
-
-    fn render_history_stub(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        if self.watch_history.is_empty() {
-            return div()
-                .size_full()
-                .p(px(24.0))
-                .text_sm()
-                .text_color(theme.faint)
-                .child("История просмотров пока пуста.");
-        }
-
-        let prefer_ru = self.prefer_russian;
-        let rows = self.watch_history.iter().take(25).map(|item| {
-            let media_id = item.media_id;
-            let id_usize = usize::try_from(media_id.get()).unwrap_or(0);
-            let title = if prefer_ru {
-                item.russian_title
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(item.title.as_str())
-            } else {
-                item.title.as_str()
-            };
-            let raw_title = item.title.clone();
-            let thumb_url = item.thumb_url.clone();
-            div()
-                .id(("hist-item", id_usize))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(12.0))
-                .bg(theme.panel)
-                .border_1()
-                .border_color(theme.line_soft)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.open_detail(
-                        CardSelected {
-                            media_id,
-                            mal_id: None,
-                            title: raw_title.clone(),
-                            cover_url: thumb_url.clone(),
-                        },
-                        cx,
-                    );
-                }))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text)
-                        .child(SharedString::from(title.to_owned())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.dim)
-                        .child(format!("Серия {}", item.episode.get())),
-                )
-        });
-
-        div()
-            .size_full()
-            .p(px(18.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .children(rows)
-    }
-
-    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(&self) -> impl IntoElement {
         match self.active_section {
             NavSection::Home => self.home_view.clone().into_any_element(),
             NavSection::MyLists => self.lists_view.clone().into_any_element(),
-            NavSection::Stats => self.render_stats_stub().into_any_element(),
-            NavSection::History => self.render_history_stub(cx).into_any_element(),
+            NavSection::Stats => self.stats_view.clone().into_any_element(),
+            NavSection::History => self.history_view.clone().into_any_element(),
             NavSection::Catalog => self.catalog_view.clone().into_any_element(),
             NavSection::Settings => self.settings_view.clone().into_any_element(),
             NavSection::Detail => self.detail_view.clone().into_any_element(),
@@ -893,7 +821,7 @@ impl Render for ShellView {
                             .min_h_0()
                             .w_full()
                             .overflow_hidden()
-                            .child(self.render_content(cx)),
+                            .child(self.render_content()),
                     )
                     .when_some(self.render_now_playing(cx), |el, bar| el.child(bar)),
             )

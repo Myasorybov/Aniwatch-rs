@@ -1,7 +1,7 @@
 # PLAN — План разработки Aniwatch-rs
 
 ## Resume Header
-- **Current Phase:** Phase 4 — Video Sources & Playback complete (Phases 0–4 + SoA complete)
+- **Current Phase:** Phase 4 — Video Sources & Desktop UI complete (Phases 0–4 + SoA + Animori Desktop UI + Shikimori Fallback complete)
 - **Next Step:** Phase 5 (Performance Hardening: `criterion` benchmarks, `dhat` allocation gates, slow-network & frame-budget profiling) and Phase 6 (Android Thin UI)
 
 ---
@@ -47,12 +47,14 @@
 ---
 
 ## Phase 3: GPUI Desktop Core Screens
-- [x] Implement Home screen: virtualized `uniform_list` shelves (Trending, Seasonal, Popular) with `ViewportRange` reporting
+- [x] Implement Home screen: virtualized `uniform_list` shelves (Trending/Popular/Top/Airing/Calendar/Continue) with `ViewportRange` reporting
 - [x] Implement Catalog & Search screen: format filters, debounced search (`Task` cancellation), virtualized results grid
-- [x] Implement Media Details screen: cover, synopsis, episodes, score, format, status, Add/Edit/Remove My List controls
-- [x] Implement User Lists / Collection screen: offline-first tabs (`All`/`Watching`/`Completed`/`Planned`/`Paused`/`Dropped`), `+1` episode, SQLite persistence
-- [x] Implement Settings screen: Dark/Light theme toggle, disk cache stats + Clear Cache, low-bandwidth mode toggle, proxy config, live `NetHealth` badge
-- [x] Russian title dataset (`animori-data`) integration across Home, Catalog, Calendar, Lists, and Details (with `prefer_russian_titles` toggle)
+- [x] Implement Media Details screen: Hero banner, `AL`/`SH` ratings, synopsis, episodes, franchise (`related`), `characters`, Add/Edit/Remove My List controls
+- [x] Implement User Lists / Collection screen: offline-first tabs (`Смотрю`/`Пересматриваю`/`В планах`/`Просмотрено`/`Отложено`/`Брошено`), `+1` episode, sort & grid/list toggle, SQLite persistence
+- [x] Implement Statistics (`views/stats.rs`) & Watch History (`views/history.rs`) screens over SoA `CollectionTable` and `WatchHistoryEntry`
+- [x] Implement Settings screen: 3-column Animori layout, Dark/Light/AMOLED skins, catalog source (`Auto`/`Shikimori`/`AniList`), disk cache stats + Clear Cache, live proxy hot-reload + `ProxyDiagnostics`, live `NetHealth` + circuit-breaker reset
+- [x] Implement Shikimori API mirror rotation (`shikimori.{one,io,rip}`) + 5-min AniList circuit-breaker automatic regional failover
+- [x] Russian title dataset (`animori-data`) integration across Home, Catalog, Calendar, Lists, History, and Details (with `prefer_russian_titles` toggle)
 - [ ] Add AniList/Shikimori OAuth account sync
 
 ---

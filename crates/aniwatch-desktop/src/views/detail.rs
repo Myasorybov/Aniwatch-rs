@@ -5,9 +5,10 @@ use aniwatch_core::CoreCommand;
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
-    CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority, MediaDetail, MediaId, SafeImageUrl,
-    WatchStatus,
+    CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority, MediaDetail, MediaFormat, MediaId,
+    SafeImageUrl, WatchStatus,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
@@ -24,7 +25,7 @@ use crate::views::card::CardSelected;
 #[derive(Clone, Copy, Debug)]
 pub struct DetailBack;
 
-/// Media detail view with cover `RenderImage`, My List editor, and Watch Panel (Aniliberty/Kodik + MPV).
+/// Animori Title Hero + Watch Panel + Franchise/Characters strips.
 pub struct DetailView {
     bridge: CoreBridge,
     theme: Theme,
@@ -51,9 +52,15 @@ pub struct DetailView {
 }
 
 impl EventEmitter<DetailBack> for DetailView {}
+impl EventEmitter<CardSelected> for DetailView {}
 
 impl DetailView {
-    pub fn new(bridge: CoreBridge, theme: Theme, prefer_russian: bool, _cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        bridge: CoreBridge,
+        theme: Theme,
+        prefer_russian: bool,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             bridge,
             theme,
@@ -151,8 +158,8 @@ impl DetailView {
                     variant,
                     url,
                     priority: LoadPriority::Visible,
-                    target_width: 440,
-                    target_height: 620,
+                    target_width: 392,
+                    target_height: 568,
                     cancel,
                 })
                 .await;
@@ -394,16 +401,6 @@ impl DetailView {
         cx.notify();
     }
 
-    fn remove_collection(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = &self.detail else {
-            return;
-        };
-        self.in_collection = false;
-        self.bridge
-            .dispatch(CoreCommand::DeleteCollection(detail.card.id));
-        cx.notify();
-    }
-
     fn cancel_pending(&mut self) {
         if let Some(token) = self.cancel_token.take() {
             token.cancel();
@@ -422,22 +419,6 @@ impl Render for DetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
-        let back_btn = div()
-            .id("detail-back")
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(999.0))
-            .bg(theme.panel)
-            .border_1()
-            .border_color(theme.line_soft)
-            .text_xs()
-            .text_color(theme.text)
-            .cursor_pointer()
-            .on_click(cx.listener(|_this, _ev, _win, cx| {
-                cx.emit(DetailBack);
-            }))
-            .child("‹ Назад");
-
         let Some(detail) = &self.detail else {
             let msg = match self.loading_id {
                 Some(id) => format!("Загрузка деталей #{id}..."),
@@ -451,14 +432,13 @@ impl Render for DetailView {
                 .flex_col()
                 .gap(px(16.0))
                 .overflow_hidden()
-                .child(div().flex().child(back_btn))
                 .child(div().text_sm().text_color(theme.faint).child(msg));
         };
 
-        let cover = if let Some(poster) = &self.poster {
+        let poster_el = if let Some(poster) = &self.poster {
             div()
-                .w(px(180.0))
-                .h(px(255.0))
+                .w(px(196.0))
+                .h(px(284.0))
                 .rounded(px(14.0))
                 .overflow_hidden()
                 .border_1()
@@ -471,56 +451,280 @@ impl Render for DetailView {
                 )
         } else {
             div()
-                .w(px(180.0))
-                .h(px(255.0))
+                .w(px(196.0))
+                .h(px(284.0))
                 .rounded(px(14.0))
                 .bg(theme.panel_2)
                 .border_1()
                 .border_color(theme.line_soft)
         };
 
-        let statuses = [
-            WatchStatus::Watching,
-            WatchStatus::Planning,
-            WatchStatus::Completed,
-            WatchStatus::Paused,
-            WatchStatus::Dropped,
-        ];
-        let status_buttons = statuses.into_iter().enumerate().map(|(idx, status)| {
-            let selected = self.edit_status == status;
+        let al_badge = detail
+            .card
+            .score
+            .map(|s| SharedString::from(format!("AL {:.1}", f32::from(s.get()) / 10.0)));
+        let sh_badge = detail
+            .shiki_score
+            .map(|s| SharedString::from(format!("SH {:.1}", f32::from(s.get()) / 10.0)));
+
+        let left_col = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .child(poster_el)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(al_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(theme.panel_2)
+                                .border_1()
+                                .border_color(theme.line_soft)
+                                .text_xs()
+                                .text_color(theme.text)
+                                .child(badge),
+                        )
+                    })
+                    .when_some(sh_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(theme.accent_soft)
+                                .text_xs()
+                                .text_color(theme.text)
+                                .child(badge),
+                        )
+                    }),
+            );
+
+        let title_str =
+            SharedString::from(display_detail_title(detail, self.prefer_russian).to_owned());
+        let romaji_sub = SharedString::from(detail.card.title.as_str().to_owned());
+        let native_sub = detail
+            .native_title
+            .as_ref()
+            .map(|s| SharedString::from(s.as_str().to_owned()));
+
+        let mut meta_pills: Vec<SharedString> = Vec::new();
+        meta_pills.push(format_label_ru(detail.card.format));
+        if let Some(y) = detail.card.year {
+            meta_pills.push(SharedString::from(y.to_string()));
+        }
+        if let Some(eps) = detail.card.episodes {
+            meta_pills.push(SharedString::from(format!("Серий: {eps}")));
+        }
+        if let Some(mins) = detail.duration_mins {
+            meta_pills.push(SharedString::from(format!("{mins} мин")));
+        }
+
+        let meta_els = meta_pills.into_iter().map(|pill| {
             div()
-                .id(("detail-status", idx))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .bg(if selected {
-                    theme.accent_soft
-                } else {
-                    theme.panel
-                })
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(999.0))
+                .bg(theme.panel_2)
                 .border_1()
                 .border_color(theme.line_soft)
                 .text_xs()
-                .text_color(theme.text)
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.edit_status = status;
-                    cx.notify();
-                }))
-                .child(watch_status_label(status))
+                .text_color(theme.dim)
+                .child(pill)
         });
 
-        let score_text = detail
-            .card
-            .score
-            .map_or_else(|| "N/A".to_owned(), |s| format!("{:.1}", f32::from(s.get()) / 10.0));
-        let eps_text = detail
-            .card
-            .episodes
-            .map_or_else(|| "?".to_owned(), |e| e.to_string());
-        let title_str = SharedString::from(display_detail_title(detail, self.prefer_russian).to_owned());
+        let genre_els = detail.card.genres.iter().take(5).map(|g| {
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(999.0))
+                .bg(theme.accent_soft)
+                .text_xs()
+                .text_color(theme.text)
+                .child(SharedString::from(g.as_str().to_owned()))
+        });
 
-        // Watch panel controls: build source tabs dynamically only for sources with episodes_count > 0.
+        let studio_els = detail.studios.iter().take(2).map(|st| {
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(999.0))
+                .bg(theme.panel_2)
+                .text_xs()
+                .text_color(theme.faint)
+                .child(SharedString::from(st.as_str().to_owned()))
+        });
+
+        let selected_ep = self.selected_episode;
+        let next_st = next_watch_status(self.edit_status);
+
+        let middle_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_2xl()
+                    .text_color(theme.text)
+                    .child(title_str),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .text_color(theme.dim)
+                    .child(romaji_sub)
+                    .when_some(native_sub, |el, nat| el.child(nat)),
+            )
+            .child(div().flex().flex_wrap().gap(px(6.0)).children(meta_els))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(genre_els)
+                    .children(studio_els),
+            )
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("hero-watch-btn")
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(theme.accent)
+                            .text_xs()
+                            .text_color(theme.on_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _win, _cx| {
+                                this.play_episode(selected_ep);
+                            }))
+                            .child(format!("▶ Смотреть (Серия {selected_ep})")),
+                    )
+                    .child(
+                        div()
+                            .id("hero-status-cycle")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(theme.panel_2)
+                            .border_1()
+                            .border_color(theme.line_soft)
+                            .text_xs()
+                            .text_color(theme.text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                this.edit_status = next_st;
+                                this.save_collection(cx);
+                            }))
+                            .child(if self.in_collection {
+                                status_label_ru(self.edit_status)
+                            } else {
+                                SharedString::new_static("+ Добавить в список")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hero-ep-inc")
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(theme.panel_2)
+                            .border_1()
+                            .border_color(theme.line_soft)
+                            .text_xs()
+                            .text_color(theme.text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.edit_progress = this.edit_progress.saturating_add(1);
+                                this.save_collection(cx);
+                            }))
+                            .child(format!("+1 (эп. {})", self.edit_progress)),
+                    ),
+            );
+
+        let ids_footer = match detail.card.mal_id {
+            Some(mal) => format!("AniList #{} · MAL #{}", detail.card.id, mal),
+            None => format!("AniList #{}", detail.card.id),
+        };
+
+        let right_col = div()
+            .w(px(280.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_sm().text_color(theme.text).child("Описание"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.dim)
+                            .child(SharedString::from(detail.description.as_ref().to_owned())),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.faint)
+                    .child(ids_footer),
+            );
+
+        let hero_card = div()
+            .w_full()
+            .rounded(px(20.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.line)
+            .bg(theme.panel)
+            .relative()
+            .when_some(self.poster.clone(), |el, bg_img| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.14)
+                        .child(
+                            img(ImageSource::Render(bg_img))
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .p(px(18.0))
+                    .bg(theme.veil)
+                    .flex()
+                    .gap(px(18.0))
+                    .child(left_col)
+                    .child(middle_col)
+                    .child(right_col),
+            );
+
+        // Watch panel
         let mut available_sources: Vec<(VideoSourceKind, &'static str)> = Vec::with_capacity(2);
         if self
             .translations
@@ -546,15 +750,19 @@ impl Render for DetailView {
                     .id(("src-tab", idx))
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
                     .bg(if active {
                         theme.accent_soft
                     } else {
-                        theme.panel
+                        theme.panel_2
                     })
                     .border_1()
-                    .border_color(theme.line_soft)
+                    .border_color(if active {
+                        theme.accent
+                    } else {
+                        theme.line_soft
+                    })
                     .text_xs()
                     .text_color(theme.text)
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
@@ -576,7 +784,7 @@ impl Render for DetailView {
                     .id(("tr-chip", idx))
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded(px(4.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
                     .bg(if active {
                         theme.accent_soft
@@ -607,7 +815,7 @@ impl Render for DetailView {
                 .id(("q-chip", idx))
                 .px(px(8.0))
                 .py(px(4.0))
-                .rounded(px(4.0))
+                .rounded(px(999.0))
                 .cursor_pointer()
                 .bg(if active {
                     theme.accent_soft
@@ -626,24 +834,6 @@ impl Render for DetailView {
                 .child(label)
         });
 
-        let resume_sec = self
-            .episodes
-            .find_by_number(self.selected_episode)
-            .and_then(|idx| self.episodes.get(idx))
-            .filter(|ep| !ep.watched && ep.position_sec > 0)
-            .map_or(0, |ep| ep.position_sec);
-
-        let watch_btn_label = if resume_sec > 0 {
-            SharedString::from(format!(
-                "Продолжить Ep {} ({})",
-                self.selected_episode,
-                format_mmss(resume_sec)
-            ))
-        } else {
-            SharedString::from(format!("Смотреть Ep {}", self.selected_episode))
-        };
-
-        let selected_ep = self.selected_episode;
         let episodes_body = if self.sources_loading && self.translations.is_empty() {
             div()
                 .p(px(12.0))
@@ -682,12 +872,12 @@ impl Render for DetailView {
                                 let num = ep.number;
                                 let active = num == selected_ep;
                                 let title_txt = if ep.title.is_empty() {
-                                    SharedString::from(format!("Episode {num}"))
+                                    SharedString::from(format!("Серия {num}"))
                                 } else {
                                     SharedString::from(format!("{num}. {}", ep.title))
                                 };
                                 let progress_txt = if ep.watched {
-                                    SharedString::new_static("✓ watched")
+                                    SharedString::new_static("✓ просмотрено")
                                 } else if ep.position_sec > 0 {
                                     SharedString::from(format!(
                                         "{} / {}",
@@ -704,12 +894,12 @@ impl Render for DetailView {
                                             .id(("ep-row", usize::from(num)))
                                             .px(px(10.0))
                                             .py(px(6.0))
-                                            .rounded(px(6.0))
+                                            .rounded(px(8.0))
                                             .cursor_pointer()
                                             .bg(if active {
                                                 theme.accent_soft
                                             } else {
-                                                theme.panel
+                                                theme.panel_2
                                             })
                                             .border_1()
                                             .border_color(theme.line_soft)
@@ -740,149 +930,100 @@ impl Render for DetailView {
             )
         };
 
+        let related_items: Vec<_> = detail
+            .related
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(idx, rel)| {
+                let media_id = rel.id;
+                let mal_id = rel.mal_id;
+                let title = rel.title.clone();
+                let thumb = rel.thumb_url.clone();
+                div()
+                    .id(("rel-chip", idx))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.panel_2)
+                    .border_1()
+                    .border_color(theme.line_soft)
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_click(cx.listener(move |_this, _ev, _win, cx| {
+                        cx.emit(CardSelected {
+                            media_id,
+                            mal_id,
+                            title: title.clone(),
+                            cover_url: thumb.clone(),
+                        });
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text)
+                            .child(SharedString::from(rel.title.as_str().to_owned())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.faint)
+                            .child(SharedString::from(rel.relation.as_str().to_owned())),
+                    )
+            })
+            .collect();
+
+        let char_items: Vec<_> = detail
+            .characters
+            .iter()
+            .take(6)
+            .map(|ch| {
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(theme.panel_2)
+                    .border_1()
+                    .border_color(theme.line_soft)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text)
+                            .child(SharedString::from(ch.name.as_str().to_owned())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.faint)
+                            .child(SharedString::from(ch.role.as_str().to_owned())),
+                    )
+            })
+            .collect();
+
         div()
             .size_full()
             .min_h_0()
-            .p(px(20.0))
+            .p(px(18.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
             .overflow_hidden()
-            .child(div().flex().child(back_btn))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(16.0))
-                    .child(cover)
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .text_color(theme.text)
-                                    .child(title_str),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.dim)
-                                    .child(format!("Score: {score_text}  |  Episodes: {eps_text}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.dim)
-                                    .child(SharedString::from(detail.description.as_ref().to_owned())),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(4.0))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .children(status_buttons),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("detail-ep-dec")
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.panel)
-                                            .border_1()
-                                            .border_color(theme.line_soft)
-                                            .text_xs()
-                                            .text_color(theme.text)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.edit_progress = this.edit_progress.saturating_sub(1);
-                                                cx.notify();
-                                            }))
-                                            .child("-1"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text)
-                                            .child(format!("Episode: {}", self.edit_progress)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("detail-ep-inc")
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.panel)
-                                            .border_1()
-                                            .border_color(theme.line_soft)
-                                            .text_xs()
-                                            .text_color(theme.text)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.edit_progress = this.edit_progress.saturating_add(1);
-                                                cx.notify();
-                                            }))
-                                            .child("+1"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("detail-save")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent)
-                                            .text_xs()
-                                            .text_color(theme.on_accent)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.save_collection(cx);
-                                            }))
-                                            .child(if self.in_collection {
-                                                "Update List"
-                                            } else {
-                                                "Add to List"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("detail-remove")
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.panel)
-                                            .border_1()
-                                            .border_color(theme.line_soft)
-                                            .text_xs()
-                                            .text_color(theme.bad)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.remove_collection(cx);
-                                            }))
-                                            .child("Remove"),
-                                    ),
-                            ),
-                    ),
-            )
+            .child(hero_card)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(12.0))
-                    .rounded(px(12.0))
+                    .p(px(14.0))
+                    .rounded(px(16.0))
                     .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.line_soft)
+                    .border_color(theme.line)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -893,27 +1034,58 @@ impl Render for DetailView {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(div().flex().gap(px(6.0)).children(source_tabs))
-                            .child(div().flex().gap(px(6.0)).children(quality_chips))
                             .child(
                                 div()
-                                    .id("detail-watch-btn")
-                                    .px(px(14.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.accent)
-                                    .text_xs()
-                                    .text_color(theme.on_accent)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _ev, _win, _cx| {
-                                        this.play_episode(selected_ep);
-                                    }))
-                                    .child(watch_btn_label),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().text_sm().text_color(theme.text).child("Просмотр"))
+                                    .children(source_tabs),
+                            )
+                            .child(div().flex().gap(px(6.0)).children(quality_chips)),
                     )
                     .child(div().flex().flex_wrap().gap(px(6.0)).children(tr_chips))
                     .child(episodes_body),
             )
+            .when(!related_items.is_empty() || !char_items.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .when(!related_items.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .p(px(12.0))
+                                    .rounded(px(14.0))
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(div().text_xs().text_color(theme.dim).child("Франшиза"))
+                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(related_items)),
+                            )
+                        })
+                        .when(!char_items.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .p(px(12.0))
+                                    .rounded(px(14.0))
+                                    .bg(theme.panel)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(div().text_xs().text_color(theme.dim).child("Персонажи"))
+                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(char_items)),
+                            )
+                        }),
+                )
+            })
     }
 }
 
@@ -934,13 +1106,36 @@ fn format_mmss(secs: u32) -> String {
     format!("{mins:02}:{rem:02}")
 }
 
-const fn watch_status_label(status: WatchStatus) -> SharedString {
+const fn format_label_ru(format: MediaFormat) -> SharedString {
+    match format {
+        MediaFormat::Tv => SharedString::new_static("ТВ"),
+        MediaFormat::TvShort => SharedString::new_static("Короткометр."),
+        MediaFormat::Movie => SharedString::new_static("Фильм"),
+        MediaFormat::Special => SharedString::new_static("Спешл"),
+        MediaFormat::Ova => SharedString::new_static("OVA"),
+        MediaFormat::Ona => SharedString::new_static("ONA"),
+        MediaFormat::Music => SharedString::new_static("Клип"),
+        MediaFormat::Unknown => SharedString::new_static("Аниме"),
+    }
+}
+
+const fn status_label_ru(status: WatchStatus) -> SharedString {
     match status {
-        WatchStatus::Watching => SharedString::new_static("Watching"),
-        WatchStatus::Planning => SharedString::new_static("Planned"),
-        WatchStatus::Completed => SharedString::new_static("Completed"),
-        WatchStatus::Paused => SharedString::new_static("Paused"),
-        WatchStatus::Dropped => SharedString::new_static("Dropped"),
-        WatchStatus::Repeating => SharedString::new_static("Repeating"),
+        WatchStatus::Watching => SharedString::new_static("Смотрю"),
+        WatchStatus::Planning => SharedString::new_static("В планах"),
+        WatchStatus::Completed => SharedString::new_static("Просмотрено"),
+        WatchStatus::Paused => SharedString::new_static("Отложено"),
+        WatchStatus::Dropped => SharedString::new_static("Брошено"),
+        WatchStatus::Repeating => SharedString::new_static("Пересматриваю"),
+    }
+}
+
+const fn next_watch_status(status: WatchStatus) -> WatchStatus {
+    match status {
+        WatchStatus::Planning => WatchStatus::Watching,
+        WatchStatus::Watching => WatchStatus::Completed,
+        WatchStatus::Completed => WatchStatus::Paused,
+        WatchStatus::Paused => WatchStatus::Dropped,
+        WatchStatus::Dropped | WatchStatus::Repeating => WatchStatus::Planning,
     }
 }
