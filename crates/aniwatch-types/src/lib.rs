@@ -10,17 +10,18 @@ pub use ids::{
     EpisodeNumber, ImageId, MalId, MediaId, SafeImageUrl, Score100, ValidationError,
 };
 pub use media::{
-    AiringEntry, CollectionEntry, ImageKey, ImageVariant, LoadPriority, MediaCard, MediaDetail,
-    MediaFormat, MediaSeason, SearchFilter, ShelfKind, WatchStatus,
+    AiringEntry, CharacterCard, CollectionEntry, ImageKey, ImageVariant, LoadPriority, MediaCard,
+    MediaDetail, MediaFormat, MediaSeason, RelatedMedia, SearchFilter, ShelfKind, WatchStatus,
 };
 pub use soa::{
     AiringRef, AiringTable, CollectionRef, CollectionTable, EpisodeRef, EpisodeTable,
     MediaCardRef, MediaCardTable,
 };
 pub use ui::{
-    AppSettings, HomeSnapshot, NetHealth, SearchResults, ShelfSnapshot, UiCommand, UiEvent,
-    ViewportRange,
+    AppSettings, CatalogSource, HomeSnapshot, NetHealth, ProxyDiagnostics, SearchResults,
+    ServiceProbe, ShelfSnapshot, ThemeSkin, UiCommand, UiEvent, ViewportRange,
 };
 pub use video::{
-    ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchPosition,
+    ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
+    WatchPosition,
 };

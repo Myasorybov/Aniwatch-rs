@@ -54,6 +54,18 @@ pub struct WatchPosition {
     pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchHistoryEntry {
+    pub media_id: MediaId,
+    pub episode: EpisodeNumber,
+    pub position_sec: u32,
+    pub duration_sec: u32,
+    pub updated_at_ms: u64,
+    pub title: SmolStr,
+    pub russian_title: Option<SmolStr>,
+    pub thumb_url: Option<SafeImageUrl>,
+}
+
 const _: () = assert!(std::mem::size_of::<VideoSourceKind>() == 1);
 const _: () = assert!(std::mem::size_of::<VideoQuality>() == 1);
 const _: () = assert!(std::mem::size_of::<WatchPosition>() <= 24);

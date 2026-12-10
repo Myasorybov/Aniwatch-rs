@@ -7,6 +7,7 @@ pub mod dataset;
 pub mod error;
 pub mod kodik;
 pub mod scheduler;
+pub mod shikimori;
 pub mod singleflight;
 
 pub use aniliberty::{
@@ -19,8 +20,8 @@ pub use anilist::{
     ANILIST_GRAPHQL_ENDPOINT,
 };
 pub use client::{
-    select_card_image, select_smallest_variant, validate_stream_url, NetClient, NetConfig,
-    ProxyMode, ProxySettings,
+    probe_url, select_card_image, select_smallest_variant, validate_stream_url, NetClient,
+    NetConfig, ProxyMode, ProxySettings,
 };
 pub use dataset::{
     decode_map_json, decode_titles_json, gunzip_limited, verify_sha256, DatasetClient,
@@ -33,4 +34,8 @@ pub use kodik::{
     KodikClient, KodikPageFields, KodikTranslationData, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
 };
 pub use scheduler::{PriorityScheduler, RequestLane};
+pub use shikimori::{
+    decode_shiki_calendar, decode_shiki_cards, decode_shiki_detail, strip_shikimori_bbcode,
+    ShikimoriClient, SHIKIMORI_MIRRORS,
+};
 pub use singleflight::Singleflight;

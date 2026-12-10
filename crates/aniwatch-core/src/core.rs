@@ -1,26 +1,32 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aniwatch_net::{
-    resolve_aniliberty_stream, AniListClient, AnilibertyClient, AnilibertyRelease, DatasetClient,
-    DatasetFetchResult, KodikClient, KodikTranslationData, NetClient, NetConfig, NetError,
-    ProxySettings, Singleflight, ANILIBERTY_API_BASE, ANILIBERTY_TRANSLATION_ID,
-    ANILIST_GRAPHQL_ENDPOINT, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
+    probe_url, resolve_aniliberty_stream, AniListClient, AnilibertyClient, AnilibertyRelease,
+    DatasetClient, DatasetFetchResult, KodikClient, KodikTranslationData, NetClient, NetConfig,
+    NetError, ProxyMode, ProxySettings, ShikimoriClient, Singleflight, ANILIBERTY_API_BASE,
+    ANILIBERTY_TRANSLATION_ID, ANILIST_GRAPHQL_ENDPOINT, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
 };
-use aniwatch_store::{BlobStats, BlobStore, CacheLookup, SqliteStore, DEFAULT_BLOB_BUDGET_BYTES};
+use aniwatch_store::{
+    BlobStats, BlobStore, CacheLookup, SqliteStore, StoredProxyConfig, StoredProxyMode,
+    DEFAULT_BLOB_BUDGET_BYTES,
+};
 use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
 use aniwatch_types::video::{
     ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchPosition,
 };
 use aniwatch_types::{
-    AppSettings, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageVariant, LoadPriority, MalId,
-    MediaDetail, MediaId, MediaSeason, NetHealth, SafeImageUrl, SearchFilter, SearchResults,
-    ShelfSnapshot, UiCommand, ViewportRange, WatchStatus,
+    AppSettings, CatalogSource, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageVariant,
+    LoadPriority, MalId, MediaDetail, MediaId, MediaSeason, NetHealth, ProxyDiagnostics,
+    SafeImageUrl, SearchFilter, SearchResults, ShelfSnapshot, UiCommand, ViewportRange,
+    WatchStatus,
 };
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +43,7 @@ const DEFAULT_AIRING_TTL_SECS: u64 = 600;
 const DATASET_SYNC_INTERVAL_MS: u64 = 6 * 3600 * 1000;
 const VIDEO_SOURCES_TTL_MS: u64 = 10 * 60 * 1000;
 const STREAM_TTL_MS: u64 = 5 * 60 * 1000;
+const ANILIST_CIRCUIT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 const MAX_CACHED_STREAMS: usize = 128;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -64,6 +71,7 @@ pub struct CoreConfig {
     pub blob_dir: PathBuf,
     /// Optional override for the AniList GraphQL endpoint (defaults to `ANILIST_GRAPHQL_ENDPOINT`).
     pub anilist_endpoint: Option<Box<str>>,
+    pub shikimori_base: Option<Box<str>>,
     pub aniliberty_base: Option<Box<str>>,
     pub kodik_search_base: Option<Box<str>>,
     pub kodik_player_base: Option<Box<str>>,
@@ -80,6 +88,7 @@ impl CoreConfig {
             db_path: Some(db_path),
             blob_dir,
             anilist_endpoint: None,
+            shikimori_base: None,
             aniliberty_base: None,
             kodik_search_base: None,
             kodik_player_base: None,
@@ -96,6 +105,7 @@ impl CoreConfig {
             db_path: None,
             blob_dir,
             anilist_endpoint: None,
+            shikimori_base: None,
             aniliberty_base: None,
             kodik_search_base: None,
             kodik_player_base: None,
@@ -107,19 +117,32 @@ impl CoreConfig {
     }
 }
 
-/// Core application engine owning local storage, HTTP/2 networking, SWR cache, and image pipeline.
-pub struct AppCore {
-    db: Arc<SqliteStore>,
-    blobs: Arc<BlobStore>,
+struct NetClients {
     anilist: Arc<AniListClient>,
+    shikimori: Arc<ShikimoriClient>,
     dataset: Arc<DatasetClient>,
     aniliberty: Arc<AnilibertyClient>,
     kodik: Arc<KodikClient>,
     images: Arc<ImagePipeline>,
+    net: Arc<NetClient>,
+}
+
+/// Core application engine owning local storage, HTTP/2 networking, SWR cache, and image pipeline.
+pub struct AppCore {
+    db: Arc<SqliteStore>,
+    blobs: Arc<BlobStore>,
+    clients: RwLock<Arc<NetClients>>,
     events_tx: broadcast::Sender<CoreEvent>,
     blob_dir: PathBuf,
+    anilist_endpoint: Option<Box<str>>,
+    shikimori_base: Option<Box<str>>,
+    aniliberty_base: Option<Box<str>>,
+    kodik_search_base: Option<Box<str>>,
+    kodik_player_base: Option<Box<str>>,
+    https_only: bool,
     home_ttl_secs: u64,
     detail_ttl_secs: u64,
+    anilist_blocked_until_ms: AtomicU64,
     search_cancel: Mutex<Option<CancellationToken>>,
     video_sources: Mutex<HashMap<MediaId, VideoSourcesState>>,
     video_sources_flight: Singleflight<MediaId, ()>,
@@ -127,6 +150,92 @@ pub struct AppCore {
     speculative_sem: Arc<Semaphore>,
     hover_cancel: Mutex<Option<CancellationToken>>,
     idle_cancel: Mutex<Option<CancellationToken>>,
+}
+
+fn build_net_clients(
+    settings: &AppSettings,
+    proxy: ProxySettings,
+    shiki_mirror: Option<&str>,
+    blobs: &Arc<BlobStore>,
+    config: &CoreConfig,
+) -> Result<Arc<NetClients>, CoreError> {
+    let mut net_cfg = NetConfig::from_settings(settings, proxy);
+    net_cfg.https_only = config.https_only;
+    let net = Arc::new(NetClient::new(&net_cfg)?);
+
+    let endpoint = config
+        .anilist_endpoint
+        .as_deref()
+        .unwrap_or(ANILIST_GRAPHQL_ENDPOINT);
+    let anilist = Arc::new(AniListClient::with_endpoint(Arc::clone(&net), endpoint));
+    let shikimori = match config.shikimori_base.as_deref() {
+        Some(base) => Arc::new(ShikimoriClient::with_base_url(Arc::clone(&net), base)),
+        None => Arc::new(ShikimoriClient::new(Arc::clone(&net), shiki_mirror)),
+    };
+    let dataset = Arc::new(DatasetClient::new(Arc::clone(&net)));
+    let aniliberty = Arc::new(AnilibertyClient::with_base_url(
+        Arc::clone(&net),
+        config
+            .aniliberty_base
+            .as_deref()
+            .unwrap_or(ANILIBERTY_API_BASE),
+    ));
+    let kodik = Arc::new(KodikClient::with_bases(
+        Arc::clone(&net),
+        config
+            .kodik_search_base
+            .as_deref()
+            .unwrap_or(KODIK_SEARCH_BASE),
+        config
+            .kodik_player_base
+            .as_deref()
+            .unwrap_or(KODIK_PLAYER_BASE),
+    ));
+    let images = Arc::new(ImagePipeline::new(Arc::clone(blobs), Arc::clone(&net)));
+
+    Ok(Arc::new(NetClients {
+        anilist,
+        shikimori,
+        dataset,
+        aniliberty,
+        kodik,
+        images,
+        net,
+    }))
+}
+
+fn proxy_from_stored(stored: &StoredProxyConfig) -> ProxySettings {
+    let mode = match stored.mode {
+        StoredProxyMode::None => ProxyMode::None,
+        StoredProxyMode::System => ProxyMode::System,
+        StoredProxyMode::Http if !stored.url.is_empty() => {
+            ProxyMode::Http(stored.url.as_str().into())
+        }
+        StoredProxyMode::Socks5 if !stored.url.is_empty() => {
+            ProxyMode::Socks5(stored.url.as_str().into())
+        }
+        _ => ProxyMode::None,
+    };
+    ProxySettings {
+        mode,
+        username: stored.username.as_ref().map(|u| u.as_str().into()),
+        password: stored.password.as_ref().map(|p| p.as_str().into()),
+    }
+}
+
+fn proxy_to_stored(proxy: &ProxySettings) -> StoredProxyConfig {
+    let (mode, url) = match &proxy.mode {
+        ProxyMode::None => (StoredProxyMode::None, SmolStr::default()),
+        ProxyMode::System => (StoredProxyMode::System, SmolStr::default()),
+        ProxyMode::Http(u) => (StoredProxyMode::Http, SmolStr::from(u.as_ref())),
+        ProxyMode::Socks5(u) => (StoredProxyMode::Socks5, SmolStr::from(u.as_ref())),
+    };
+    StoredProxyConfig {
+        mode,
+        url,
+        username: proxy.username.as_deref().map(SmolStr::from),
+        password: proxy.password.as_deref().map(SmolStr::from),
+    }
 }
 
 impl AppCore {
@@ -144,6 +253,14 @@ impl AppCore {
         };
 
         let settings = db.get_app_settings()?;
+        let stored_proxy = db.get_proxy_config()?;
+        let effective_proxy = if matches!(config.proxy.mode, ProxyMode::None) {
+            proxy_from_stored(&stored_proxy)
+        } else {
+            config.proxy.clone()
+        };
+        let shiki_mirror = db.get_shiki_mirror()?;
+
         let budget_bytes = u64::from(settings.cover_cache_budget_mib.max(16)) * 1024 * 1024;
         let blobs = Arc::new(BlobStore::new(
             &config.blob_dir,
@@ -151,49 +268,30 @@ impl AppCore {
             Arc::clone(&db),
         )?);
 
-        let mut net_cfg = NetConfig::from_settings(&settings, config.proxy.clone());
-        net_cfg.https_only = config.https_only;
-        let net = Arc::new(NetClient::new(&net_cfg)?);
-
-        let endpoint = config
-            .anilist_endpoint
-            .as_deref()
-            .unwrap_or(ANILIST_GRAPHQL_ENDPOINT);
-        let anilist = Arc::new(AniListClient::with_endpoint(Arc::clone(&net), endpoint));
-        let dataset = Arc::new(DatasetClient::new(Arc::clone(&net)));
-        let aniliberty = Arc::new(AnilibertyClient::with_base_url(
-            Arc::clone(&net),
-            config
-                .aniliberty_base
-                .as_deref()
-                .unwrap_or(ANILIBERTY_API_BASE),
-        ));
-        let kodik = Arc::new(KodikClient::with_bases(
-            Arc::clone(&net),
-            config
-                .kodik_search_base
-                .as_deref()
-                .unwrap_or(KODIK_SEARCH_BASE),
-            config
-                .kodik_player_base
-                .as_deref()
-                .unwrap_or(KODIK_PLAYER_BASE),
-        ));
-        let images = Arc::new(ImagePipeline::new(Arc::clone(&blobs), Arc::clone(&net)));
+        let clients = build_net_clients(
+            &settings,
+            effective_proxy,
+            shiki_mirror.as_deref(),
+            &blobs,
+            config,
+        )?;
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
 
         Ok(Self {
             db,
             blobs,
-            anilist,
-            dataset,
-            aniliberty,
-            kodik,
-            images,
+            clients: RwLock::new(clients),
             events_tx,
             blob_dir: config.blob_dir.clone(),
+            anilist_endpoint: config.anilist_endpoint.clone(),
+            shikimori_base: config.shikimori_base.clone(),
+            aniliberty_base: config.aniliberty_base.clone(),
+            kodik_search_base: config.kodik_search_base.clone(),
+            kodik_player_base: config.kodik_player_base.clone(),
+            https_only: config.https_only,
             home_ttl_secs: config.home_ttl_secs,
             detail_ttl_secs: config.detail_ttl_secs,
+            anilist_blocked_until_ms: AtomicU64::new(0),
             search_cancel: Mutex::new(None),
             video_sources: Mutex::new(HashMap::new()),
             video_sources_flight: Singleflight::new(),
@@ -202,6 +300,11 @@ impl AppCore {
             hover_cancel: Mutex::new(None),
             idle_cancel: Mutex::new(None),
         })
+    }
+
+    #[inline]
+    fn clients(&self) -> Arc<NetClients> {
+        Arc::clone(&self.clients.read())
     }
 
     #[must_use]
@@ -215,8 +318,8 @@ impl AppCore {
     }
 
     #[must_use]
-    pub fn images(&self) -> &Arc<ImagePipeline> {
-        &self.images
+    pub fn images(&self) -> Arc<ImagePipeline> {
+        Arc::clone(&self.clients().images)
     }
 
     #[must_use]
@@ -224,9 +327,41 @@ impl AppCore {
         self.events_tx.subscribe()
     }
 
+    fn effective_catalog_source(&self) -> (CatalogSource, bool) {
+        let configured = self
+            .db
+            .get_app_settings()
+            .map(|s| s.catalog_source)
+            .unwrap_or_default();
+        let blocked_until = self.anilist_blocked_until_ms.load(Ordering::Relaxed);
+        let blocked = now_unix_ms() < blocked_until;
+        let active = match configured {
+            CatalogSource::AniList => CatalogSource::AniList,
+            CatalogSource::Shikimori => CatalogSource::Shikimori,
+            CatalogSource::Auto => {
+                if blocked {
+                    CatalogSource::Shikimori
+                } else {
+                    CatalogSource::AniList
+                }
+            }
+        };
+        (active, blocked)
+    }
+
+    fn trip_anilist_breaker(&self) {
+        let until = now_unix_ms().saturating_add(ANILIST_CIRCUIT_COOLDOWN_MS);
+        self.anilist_blocked_until_ms.store(until, Ordering::Relaxed);
+        self.emit(CoreEvent::NetHealthChanged(self.net_health()));
+    }
+
     #[must_use]
     pub fn net_health(&self) -> NetHealth {
-        self.anilist.health()
+        let mut h = self.clients().anilist.health();
+        let (active_source, blocked) = self.effective_catalog_source();
+        h.anilist_blocked = blocked;
+        h.active_source = active_source;
+        h
     }
 
     fn emit(&self, event: CoreEvent) {
@@ -329,9 +464,17 @@ impl CoreHandle {
             CoreCommand::UpdateSettings(settings) => {
                 self.update_settings(*settings)?;
             }
-            CoreCommand::UpdateProxy(_) => {
-                // Proxy updates take effect on next client initialization.
-                self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+            CoreCommand::UpdateProxy(proxy) => {
+                self.update_proxy(*proxy)?;
+            }
+            CoreCommand::TestProxy => {
+                self.test_proxy().await;
+            }
+            CoreCommand::ResetAniListCircuitBreaker => {
+                self.reset_anilist_circuit_breaker();
+            }
+            CoreCommand::LoadWatchHistory => {
+                self.load_watch_history().await?;
             }
             CoreCommand::LoadAiringSchedule => {
                 let _ = self.load_airing_schedule().await?;
@@ -476,14 +619,41 @@ impl CoreHandle {
     }
 
     async fn refresh_home_network(&self) -> Result<HomeSnapshot, CoreError> {
+        let clients = self.0.clients();
         let (season, year) = current_season_and_year();
         let cancel = CancellationToken::new();
-        let mut shelves = self
+        let configured = self
             .0
-            .anilist
-            .fetch_home_shelves(season, year, 20, &cancel)
-            .await?
-            .into_vec();
+            .db
+            .get_app_settings()
+            .map(|s| s.catalog_source)
+            .unwrap_or_default();
+        let (active_source, _) = self.0.effective_catalog_source();
+
+        let mut shelves = match active_source {
+            CatalogSource::Shikimori => {
+                let s = clients.shikimori.fetch_home_shelves(20, &cancel).await?;
+                self.remember_shiki_mirror(&clients.shikimori);
+                s.into_vec()
+            }
+            CatalogSource::AniList | CatalogSource::Auto => {
+                match clients
+                    .anilist
+                    .fetch_home_shelves(season, year, 20, &cancel)
+                    .await
+                {
+                    Ok(s) => s.into_vec(),
+                    Err(err) if configured == CatalogSource::Auto && err.is_blocking_or_transport() => {
+                        tracing::warn!(%err, "AniList home failed, tripping circuit breaker to Shikimori");
+                        self.0.trip_anilist_breaker();
+                        let s = clients.shikimori.fetch_home_shelves(20, &cancel).await?;
+                        self.remember_shiki_mirror(&clients.shikimori);
+                        s.into_vec()
+                    }
+                    Err(err) => return Err(CoreError::Net(err)),
+                }
+            }
+        };
 
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
@@ -526,7 +696,35 @@ impl CoreHandle {
             }
         }
 
-        let mut results = self.0.anilist.search(&filter, 24, &cancel).await?;
+        let clients = self.0.clients();
+        let configured = self
+            .0
+            .db
+            .get_app_settings()
+            .map(|s| s.catalog_source)
+            .unwrap_or_default();
+        let (active_source, _) = self.0.effective_catalog_source();
+
+        let mut results = match active_source {
+            CatalogSource::Shikimori => {
+                let r = clients.shikimori.search(&filter, 24, &cancel).await?;
+                self.remember_shiki_mirror(&clients.shikimori);
+                r
+            }
+            CatalogSource::AniList | CatalogSource::Auto => {
+                match clients.anilist.search(&filter, 24, &cancel).await {
+                    Ok(r) => r,
+                    Err(err) if configured == CatalogSource::Auto && err.is_blocking_or_transport() => {
+                        tracing::warn!(%err, "AniList search failed, tripping circuit breaker to Shikimori");
+                        self.0.trip_anilist_breaker();
+                        let r = clients.shikimori.search(&filter, 24, &cancel).await?;
+                        self.remember_shiki_mirror(&clients.shikimori);
+                        r
+                    }
+                    Err(err) => return Err(CoreError::Net(err)),
+                }
+            }
+        };
         let db = Arc::clone(&self.0.db);
         let (mut results, collection) = tokio::task::spawn_blocking(move || {
             db.enrich_cards_with_russian_titles(&mut results.cards)?;
@@ -582,7 +780,37 @@ impl CoreHandle {
         emit_events: bool,
         cancel: &CancellationToken,
     ) -> Result<MediaDetail, CoreError> {
-        let mut detail = self.0.anilist.fetch_media_detail(id, cancel).await?;
+        let clients = self.0.clients();
+        let configured = self
+            .0
+            .db
+            .get_app_settings()
+            .map(|s| s.catalog_source)
+            .unwrap_or_default();
+        let (active_source, _) = self.0.effective_catalog_source();
+
+        let mut detail = match active_source {
+            CatalogSource::Shikimori => {
+                let mal = self.0.db.lookup_mal_id(id)?.unwrap_or_else(|| MalId::new(id.as_nonzero()));
+                let d = clients.shikimori.fetch_media_detail(mal, cancel).await?;
+                self.remember_shiki_mirror(&clients.shikimori);
+                d
+            }
+            CatalogSource::AniList | CatalogSource::Auto => {
+                match clients.anilist.fetch_media_detail(id, cancel).await {
+                    Ok(d) => d,
+                    Err(err) if configured == CatalogSource::Auto && err.is_blocking_or_transport() => {
+                        tracing::warn!(%err, "AniList detail failed, tripping circuit breaker to Shikimori");
+                        self.0.trip_anilist_breaker();
+                        let mal = self.0.db.lookup_mal_id(id)?.unwrap_or_else(|| MalId::new(id.as_nonzero()));
+                        let d = clients.shikimori.fetch_media_detail(mal, cancel).await?;
+                        self.remember_shiki_mirror(&clients.shikimori);
+                        d
+                    }
+                    Err(err) => return Err(CoreError::Net(err)),
+                }
+            }
+        };
         let now_ms = now_unix_ms();
         let db = Arc::clone(&self.0.db);
         let ttl = self.0.detail_ttl_secs;
@@ -630,9 +858,9 @@ impl CoreHandle {
             return Ok(None);
         }
 
+        let clients = self.0.clients();
         let cancel = CancellationToken::new();
-        let fetch_res = self
-            .0
+        let fetch_res = clients
             .dataset
             .fetch_if_updated(cached_etag.as_deref(), &cancel)
             .await?;
@@ -739,10 +967,10 @@ impl CoreHandle {
             .0
             .video_sources_flight
             .execute(media_id, async {
+                let clients = self.0.clients();
                 let search_title = ru_title.as_deref().unwrap_or(&title_owned);
-                let alib_fut = self.0.aniliberty.search_releases(search_title, cancel);
-                let kodik_fut = self
-                    .0
+                let alib_fut = clients.aniliberty.search_releases(search_title, cancel);
+                let kodik_fut = clients
                     .kodik
                     .search_by_mal_or_title(resolved_mal, &title_owned, cancel);
 
@@ -951,7 +1179,8 @@ impl CoreHandle {
                 ))));
             }
             Lookup::KodikUrl(Some(page_url)) => {
-                self.0
+                let clients = self.0.clients();
+                clients
                     .kodik
                     .resolve_stream(&page_url, quality, cancel)
                     .await?
@@ -1069,9 +1298,8 @@ impl CoreHandle {
 
         if let Some(ref cover_url) = target.cover_url {
             if !cancel.is_cancelled() {
-                let _ = self
-                    .0
-                    .images
+                let images = self.0.images();
+                let _ = images
                     .request_image(
                         id,
                         ImageVariant::Cover,
@@ -1151,14 +1379,42 @@ impl CoreHandle {
             return Ok(entries);
         }
 
+        let clients = self.0.clients();
         let now_sec = i64::try_from(now_ms / 1000).unwrap_or(0);
         let week_sec = 7 * 24 * 3600;
         let cancel = CancellationToken::new();
-        let mut entries = self
+        let configured = self
             .0
-            .anilist
-            .fetch_airing_schedule(now_sec, now_sec + week_sec, 1, 50, &cancel)
-            .await?;
+            .db
+            .get_app_settings()
+            .map(|s| s.catalog_source)
+            .unwrap_or_default();
+        let (active_source, _) = self.0.effective_catalog_source();
+
+        let mut entries = match active_source {
+            CatalogSource::Shikimori => {
+                let e = clients.shikimori.fetch_airing_schedule(&cancel).await?;
+                self.remember_shiki_mirror(&clients.shikimori);
+                e
+            }
+            CatalogSource::AniList | CatalogSource::Auto => {
+                match clients
+                    .anilist
+                    .fetch_airing_schedule(now_sec, now_sec + week_sec, 1, 50, &cancel)
+                    .await
+                {
+                    Ok(e) => e,
+                    Err(err) if configured == CatalogSource::Auto && err.is_blocking_or_transport() => {
+                        tracing::warn!(%err, "AniList airing failed, tripping circuit breaker to Shikimori");
+                        self.0.trip_anilist_breaker();
+                        let e = clients.shikimori.fetch_airing_schedule(&cancel).await?;
+                        self.remember_shiki_mirror(&clients.shikimori);
+                        e
+                    }
+                    Err(err) => return Err(CoreError::Net(err)),
+                }
+            }
+        };
 
         let db = Arc::clone(&self.0.db);
         let entries = tokio::task::spawn_blocking(move || {
@@ -1184,7 +1440,7 @@ impl CoreHandle {
         cancel: CancellationToken,
     ) -> Result<Bytes, CoreError> {
         self.0
-            .images
+            .images()
             .request_image(media_id, variant, &url, priority, &cancel)
             .await
     }
@@ -1197,7 +1453,7 @@ impl CoreHandle {
         preload: &[ImageTarget],
     ) {
         self.0
-            .images
+            .images()
             .update_viewport(range, visible, preload, &self.0.events_tx);
     }
 
@@ -1279,7 +1535,106 @@ impl CoreHandle {
         self.0.db.set_app_settings(&settings, now_unix_ms())?;
         self.0
             .emit(CoreEvent::SettingsUpdated(Box::new(settings)));
+        self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
         Ok(())
+    }
+
+    /// Persists proxy settings, hot-reloads all network clients without restart,
+    /// and resets the AniList circuit breaker.
+    pub fn update_proxy(&self, proxy: ProxySettings) -> Result<(), CoreError> {
+        let now_ms = now_unix_ms();
+        let stored = proxy_to_stored(&proxy);
+        self.0.db.set_proxy_config(&stored, now_ms)?;
+
+        let settings = self.0.db.get_app_settings()?;
+        let shiki_mirror = self.0.db.get_shiki_mirror()?;
+        let temp_cfg = CoreConfig {
+            db_path: None,
+            blob_dir: self.0.blob_dir.clone(),
+            anilist_endpoint: self.0.anilist_endpoint.clone(),
+            shikimori_base: self.0.shikimori_base.clone(),
+            aniliberty_base: self.0.aniliberty_base.clone(),
+            kodik_search_base: self.0.kodik_search_base.clone(),
+            kodik_player_base: self.0.kodik_player_base.clone(),
+            proxy: proxy.clone(),
+            home_ttl_secs: self.0.home_ttl_secs,
+            detail_ttl_secs: self.0.detail_ttl_secs,
+            https_only: self.0.https_only,
+        };
+        let new_clients = build_net_clients(
+            &settings,
+            proxy,
+            shiki_mirror.as_deref(),
+            &self.0.blobs,
+            &temp_cfg,
+        )?;
+        *self.0.clients.write() = new_clients;
+        self.0.anilist_blocked_until_ms.store(0, Ordering::Relaxed);
+        self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+        Ok(())
+    }
+
+    pub fn get_proxy_config(&self) -> Result<StoredProxyConfig, CoreError> {
+        Ok(self.0.db.get_proxy_config()?)
+    }
+
+    pub fn reset_anilist_circuit_breaker(&self) {
+        self.0.anilist_blocked_until_ms.store(0, Ordering::Relaxed);
+        self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+    }
+
+    pub async fn test_proxy(&self) {
+        let clients = self.0.clients();
+        let cancel = CancellationToken::new();
+        let anilist_url = self
+            .0
+            .anilist_endpoint
+            .as_deref()
+            .unwrap_or(ANILIST_GRAPHQL_ENDPOINT);
+        let shiki_url = format!("https://{}/api/animes/1", clients.shikimori.active_mirror());
+        let alib_url = format!(
+            "{}/anime/releases/latest?limit=1",
+            self.0
+                .aniliberty_base
+                .as_deref()
+                .unwrap_or(ANILIBERTY_API_BASE)
+        );
+        let kodik_url = self
+            .0
+            .kodik_search_base
+            .as_deref()
+            .unwrap_or(KODIK_SEARCH_BASE);
+
+        let (p_ani, p_shiki, p_alib, p_kodik) = tokio::join!(
+            probe_url(&clients.net, "AniList", anilist_url, &cancel),
+            probe_url(&clients.net, "Shikimori", &shiki_url, &cancel),
+            probe_url(&clients.net, "AniLiberty", &alib_url, &cancel),
+            probe_url(&clients.net, "Kodik", kodik_url, &cancel),
+        );
+
+        let mut probes = SmallVec::new();
+        probes.push(p_ani);
+        probes.push(p_shiki);
+        probes.push(p_alib);
+        probes.push(p_kodik);
+        self.0
+            .emit(CoreEvent::ProxyDiagnostics(Box::new(ProxyDiagnostics {
+                probes,
+            })));
+    }
+
+    pub async fn load_watch_history(&self) -> Result<(), CoreError> {
+        let db = Arc::clone(&self.0.db);
+        let history =
+            tokio::task::spawn_blocking(move || db.list_recent_watch_history(50)).await??;
+        self.0
+            .emit(CoreEvent::WatchHistoryLoaded(history.into_boxed_slice()));
+        Ok(())
+    }
+
+    fn remember_shiki_mirror(&self, shiki: &ShikimoriClient) {
+        let mirror = shiki.active_mirror();
+        let _ = self.0.db.set_shiki_mirror(Some(mirror), now_unix_ms());
     }
 
     #[must_use]
@@ -1822,5 +2177,56 @@ mod tests {
         assert!(recv_event_timeout(&mut rx, Duration::from_millis(50))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn anilist_circuit_breaker_fails_over_to_shikimori() {
+        let dir = tempdir().unwrap();
+        let shiki_hits = Arc::new(AtomicUsize::new(0));
+        let shiki_body = r#"[{"id":52991,"name":"Sousou no Frieren","russian":"Фрирен","image":{"preview":"/system/animes/preview/52991.jpg"},"kind":"tv","score":"9.3","episodes":28,"aired_on":"2023-09-29"}]"#;
+        let shiki_base = spawn_http_json_mock(shiki_body, Arc::clone(&shiki_hits)).await;
+
+        // Bind and immediately drop a listener to get a guaranteed refused port for AniList.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+        cfg.anilist_endpoint = Some(format!("http://{dead_addr}/graphql").into_boxed_str());
+        cfg.shikimori_base = Some(shiki_base.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+
+        let snap = handle.load_home(true).await.unwrap();
+        assert_eq!(snap.shelves.len(), 3);
+        assert_eq!(snap.shelves[0].title, "Сейчас выходит");
+        assert_eq!(
+            snap.shelves[0].cards.get(0).unwrap().russian_title,
+            Some("Фрирен")
+        );
+        assert_eq!(shiki_hits.load(Ordering::SeqCst), 3);
+
+        let health = handle.net_health();
+        assert!(health.anilist_blocked);
+        assert_eq!(health.active_source, CatalogSource::Shikimori);
+    }
+
+    #[tokio::test]
+    async fn update_proxy_persists_hot_reloads_and_resets_breaker() {
+        let dir = tempdir().unwrap();
+        let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+        handle.0.trip_anilist_breaker();
+        assert!(handle.net_health().anilist_blocked);
+
+        handle
+            .update_proxy(ProxySettings::socks5("socks5h://127.0.0.1:1080"))
+            .unwrap();
+
+        let stored = handle.get_proxy_config().unwrap();
+        assert_eq!(stored.mode, StoredProxyMode::Socks5);
+        assert_eq!(stored.url, "socks5h://127.0.0.1:1080");
+        assert!(!handle.net_health().anilist_blocked);
+        assert_eq!(handle.net_health().active_source, CatalogSource::AniList);
     }
 }

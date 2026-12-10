@@ -176,8 +176,8 @@ impl Render for CalendarView {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(theme.text_muted)
-                .child("No upcoming airing schedule cached yet.");
+                .text_color(theme.faint)
+                .child("Нет данных о расписании выхода.");
         }
 
         let now_sec = current_unix_sec();
@@ -195,8 +195,8 @@ impl Render for CalendarView {
             .child(
                 div()
                     .text_lg()
-                    .text_color(theme.text_primary)
-                    .child("Airing Calendar"),
+                    .text_color(theme.text)
+                    .child("Календарь выхода"),
             )
             .child(
                 div()
@@ -270,8 +270,8 @@ impl Render for CalendarView {
                                         div()
                                             .w(px(44.0))
                                             .h(px(62.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.placeholder)
+                                            .rounded(px(6.0))
+                                            .bg(theme.panel_2)
                                     };
 
                                     Some(
@@ -296,10 +296,10 @@ impl Render for CalendarView {
                                                 div()
                                                     .px(px(10.0))
                                                     .py(px(8.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(theme.bg_surface)
+                                                    .rounded(px(12.0))
+                                                    .bg(theme.panel)
                                                     .border_1()
-                                                    .border_color(theme.border)
+                                                    .border_color(theme.line_soft)
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -319,7 +319,7 @@ impl Render for CalendarView {
                                                                         div()
                                                                             .text_sm()
                                                                             .text_color(
-                                                                                theme.text_primary,
+                                                                                theme.text,
                                                                             )
                                                                             .truncate()
                                                                             .child(title_label),
@@ -329,13 +329,13 @@ impl Render for CalendarView {
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(4.0))
-                                                                            .bg(theme.badge_bg)
+                                                                            .bg(theme.panel_2)
                                                                             .text_xs()
                                                                             .text_color(
-                                                                                theme.text_secondary,
+                                                                                theme.dim,
                                                                             )
                                                                             .child(format!(
-                                                                                "Ep {}",
+                                                                                "Серия {}",
                                                                                 entry.episode.get()
                                                                             )),
                                                                     ),
@@ -344,7 +344,7 @@ impl Render for CalendarView {
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(theme.text_secondary)
+                                                            .text_color(theme.dim)
                                                             .child(rel),
                                                     ),
                                             )

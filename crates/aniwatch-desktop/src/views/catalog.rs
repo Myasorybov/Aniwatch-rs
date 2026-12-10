@@ -18,7 +18,7 @@ use crate::views::card::{CardSelected, MediaCardView};
 const GRID_COLUMNS: usize = 4;
 const SEARCH_SURFACE_ID: u16 = 10;
 
-/// Virtualized catalog search view with debounced `Task<()>` cancellation and format chips.
+/// Virtualized Russian Animori Search screen with debounced `Task<()>` cancellation.
 pub struct CatalogView {
     bridge: CoreBridge,
     theme: Theme,
@@ -251,35 +251,35 @@ impl Render for CatalogView {
         let search_focused = self.focus_handle.is_focused(window);
 
         let formats: [(Option<MediaFormat>, &'static str); 6] = [
-            (None, "All"),
-            (Some(MediaFormat::Tv), "TV"),
-            (Some(MediaFormat::Movie), "Movie"),
+            (None, "Все"),
+            (Some(MediaFormat::Tv), "ТВ"),
+            (Some(MediaFormat::Movie), "Фильм"),
             (Some(MediaFormat::Ova), "OVA"),
             (Some(MediaFormat::Ona), "ONA"),
-            (Some(MediaFormat::Special), "Special"),
+            (Some(MediaFormat::Special), "Спешл"),
         ];
 
         let chips = formats.into_iter().enumerate().map(|(idx, (fmt_opt, label))| {
             let active = selected_fmt == fmt_opt;
             div()
                 .id(("catalog-fmt", idx))
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
                 .cursor_pointer()
                 .bg(if active {
-                    theme.accent_muted
+                    theme.accent_soft
                 } else {
-                    theme.bg_surface
+                    theme.panel
                 })
                 .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(if active {
-                    theme.text_primary
+                .border_color(if active {
+                    theme.accent
                 } else {
-                    theme.text_secondary
+                    theme.line_soft
                 })
+                .text_xs()
+                .text_color(if active { theme.text } else { theme.dim })
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.selected_format = fmt_opt;
                     this.trigger_search_now();
@@ -289,13 +289,13 @@ impl Render for CatalogView {
         });
 
         let search_text = if self.query_display.is_empty() {
-            SharedString::new_static("Click here and type to search AniList...")
+            SharedString::new_static("⌕ Поиск аниме...")
         } else {
             self.query_display.clone()
         };
 
         let controls = div()
-            .p(px(16.0))
+            .p(px(18.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -303,7 +303,7 @@ impl Render for CatalogView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .id("catalog-search-input")
@@ -315,42 +315,42 @@ impl Render for CatalogView {
                                 this.handle_key_down(ev, cx);
                             }))
                             .flex_1()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(theme.bg_surface)
+                            .px(px(16.0))
+                            .py(px(9.0))
+                            .rounded(px(999.0))
+                            .bg(theme.panel)
                             .border_1()
                             .border_color(if search_focused {
                                 theme.accent
                             } else {
-                                theme.border
+                                theme.line_soft
                             })
                             .cursor_text()
                             .text_sm()
                             .text_color(if self.query_display.is_empty() {
-                                theme.text_muted
+                                theme.faint
                             } else {
-                                theme.text_primary
+                                theme.text
                             })
                             .child(search_text),
                     )
                     .child(
                         div()
                             .id("catalog-search-btn")
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(6.0))
+                            .px(px(16.0))
+                            .py(px(9.0))
+                            .rounded(px(999.0))
                             .bg(theme.accent)
                             .text_xs()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.on_accent)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, _cx| {
                                 this.trigger_search_now();
                             }))
-                            .child("Search"),
+                            .child("Найти"),
                     ),
             )
-            .child(div().flex().items_center().gap(px(6.0)).children(chips));
+            .child(div().flex().items_center().gap(px(8.0)).children(chips));
 
         let body = if self.cards.is_empty() {
             div()
@@ -359,8 +359,8 @@ impl Render for CatalogView {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(theme.text_muted)
-                .child("Type a query or choose a format filter to search.")
+                .text_color(theme.faint)
+                .child("Введите название или выберите формат для поиска.")
         } else {
             let row_count = self.cards.len().div_ceil(GRID_COLUMNS);
             let scroll_handle = self.scroll_handle.clone();
@@ -369,7 +369,7 @@ impl Render for CatalogView {
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .px(px(16.0))
+                .px(px(18.0))
                 .pb(px(16.0))
                 .child(
                     uniform_list(
@@ -383,9 +383,9 @@ impl Render for CatalogView {
                                     let end = (start + GRID_COLUMNS).min(this.cards.len());
                                     div()
                                         .w_full()
-                                        .h(px(324.0))
+                                        .h(px(316.0))
                                         .flex()
-                                        .gap(px(12.0))
+                                        .gap(px(14.0))
                                         .pb(px(12.0))
                                         .children(this.cards[start..end].iter().cloned())
                                 })

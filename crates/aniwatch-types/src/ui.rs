@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::ids::{MediaId, ValidationError};
@@ -45,12 +46,45 @@ impl ViewportRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CatalogSource {
+    #[default]
+    Auto = 0,
+    AniList = 1,
+    Shikimori = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ThemeSkin {
+    #[default]
+    Dark = 0,
+    Light = 1,
+    Amoled = 2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NetHealth {
     pub online: bool,
     pub anilist_rate_limited: bool,
+    pub anilist_blocked: bool,
+    pub active_source: CatalogSource,
     pub retry_after_secs: u16,
     pub in_flight: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceProbe {
+    pub name: SmolStr,
+    pub ok: bool,
+    pub latency_ms: u16,
+    pub detail: SmolStr,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyDiagnostics {
+    pub probes: SmallVec<[ServiceProbe; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +93,8 @@ pub struct AppSettings {
     pub cover_cache_budget_mib: u16,
     pub max_concurrent_images: u8,
     pub preferred_quality: u16,
+    pub catalog_source: CatalogSource,
+    pub theme_skin: ThemeSkin,
 }
 
 impl Default for AppSettings {
@@ -68,9 +104,16 @@ impl Default for AppSettings {
             cover_cache_budget_mib: 256,
             max_concurrent_images: 4,
             preferred_quality: 1080,
+            catalog_source: CatalogSource::Auto,
+            theme_skin: ThemeSkin::Dark,
         }
     }
 }
+
+const _: () = assert!(std::mem::size_of::<CatalogSource>() == 1);
+const _: () = assert!(std::mem::size_of::<ThemeSkin>() == 1);
+const _: () = assert!(std::mem::size_of::<NetHealth>() <= 12);
+const _: () = assert!(std::mem::size_of::<AppSettings>() <= 16);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShelfSnapshot {

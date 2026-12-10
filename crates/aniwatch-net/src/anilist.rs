@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
-    EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, MediaSeason, NetHealth,
-    SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
+    CatalogSource, CharacterCard, EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat,
+    MediaId, MediaSeason, NetHealth, RelatedMedia, SafeImageUrl, Score100, SearchFilter,
+    SearchResults, ShelfKind, ShelfSnapshot,
 };
 use bytes::BytesMut;
 use reqwest::header::HeaderMap;
@@ -128,6 +129,30 @@ query MediaDetail($id: Int!) {
     duration
     season
     isAdult
+    relations {
+      edges {
+        relationType(version: 2)
+        node {
+          id
+          idMal
+          type
+          title { romaji english native }
+          coverImage { medium }
+        }
+      }
+    }
+    characters(sort: ROLE, perPage: 12) {
+      edges {
+        role
+        node {
+          name { full native }
+          image { medium }
+        }
+        voiceActors(language: JAPANESE, sort: RELEVANCE) {
+          name { full }
+        }
+      }
+    }
   }
 }
 fragment CardFields on Media {
@@ -208,6 +233,8 @@ impl AniListClient {
         NetHealth {
             online: self.online.load(Ordering::Relaxed),
             anilist_rate_limited: retry_after_secs > 0,
+            anilist_blocked: false,
+            active_source: CatalogSource::AniList,
             retry_after_secs,
             in_flight: self.net.in_flight(),
         }
@@ -594,6 +621,83 @@ struct RawMedia<'a> {
     season: Option<Cow<'a, str>>,
     #[serde(default)]
     is_adult: bool,
+    #[serde(default, borrow)]
+    relations: Option<RawRelationsConn<'a>>,
+    #[serde(default, borrow)]
+    characters: Option<RawCharactersConn<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawRelationsConn<'a> {
+    #[serde(default, borrow)]
+    edges: Vec<RawRelationEdge<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRelationEdge<'a> {
+    #[serde(borrow)]
+    relation_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    node: Option<RawRelationNode<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRelationNode<'a> {
+    id: u32,
+    id_mal: Option<u32>,
+    #[serde(rename = "type", borrow)]
+    media_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    title: Option<RawTitle<'a>>,
+    #[serde(borrow)]
+    cover_image: Option<RawCoverImage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawCharactersConn<'a> {
+    #[serde(default, borrow)]
+    edges: Vec<RawCharacterEdge<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCharacterEdge<'a> {
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    node: Option<RawCharacterNode<'a>>,
+    #[serde(default, borrow)]
+    voice_actors: Vec<RawVoiceActor<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawCharacterNode<'a> {
+    #[serde(borrow)]
+    name: Option<RawPersonName<'a>>,
+    #[serde(borrow)]
+    image: Option<RawCharImage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawPersonName<'a> {
+    #[serde(borrow)]
+    full: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    native: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawCharImage<'a> {
+    #[serde(borrow)]
+    medium: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawVoiceActor<'a> {
+    #[serde(borrow)]
+    name: Option<RawPersonName<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -787,6 +891,86 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
         .collect::<Vec<_>>()
         .into_boxed_slice();
 
+    let season = parse_season(raw.season.as_deref());
+    let is_adult = raw.is_adult;
+
+    let related: Box<[RelatedMedia]> = raw
+        .relations
+        .map(|conn| {
+            conn.edges
+                .into_iter()
+                .filter_map(|edge| {
+                    let node = edge.node?;
+                    if node.media_type.as_deref() != Some("ANIME") {
+                        return None;
+                    }
+                    let id = MediaId::try_from(node.id).ok()?;
+                    let mal_id = node.id_mal.and_then(|v| MalId::try_from(v).ok());
+                    let title = node
+                        .title
+                        .as_ref()
+                        .and_then(|t| {
+                            t.english
+                                .as_deref()
+                                .or(t.romaji.as_deref())
+                                .or(t.native.as_deref())
+                        })
+                        .unwrap_or("Untitled");
+                    let thumb_url = node
+                        .cover_image
+                        .as_ref()
+                        .and_then(|c| c.medium.as_deref())
+                        .and_then(|u| SafeImageUrl::try_from(u).ok());
+                    Some(RelatedMedia {
+                        id,
+                        mal_id,
+                        title: SmolStr::from(title),
+                        relation: SmolStr::from(edge.relation_type.as_deref().unwrap_or("RELATED")),
+                        thumb_url,
+                    })
+                })
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .unwrap_or_else(|| Box::new([]));
+
+    let characters: Box<[CharacterCard]> = raw
+        .characters
+        .map(|conn| {
+            conn.edges
+                .into_iter()
+                .filter_map(|edge| {
+                    let node = edge.node?;
+                    let name = node
+                        .name
+                        .as_ref()
+                        .and_then(|n| n.full.as_deref().or(n.native.as_deref()))
+                        .unwrap_or("Unknown");
+                    let actor = edge
+                        .voice_actors
+                        .first()
+                        .and_then(|va| va.name.as_ref())
+                        .and_then(|n| n.full.as_deref())
+                        .map(SmolStr::from);
+                    let image_url = node
+                        .image
+                        .as_ref()
+                        .and_then(|img| img.medium.as_deref())
+                        .and_then(|u| SafeImageUrl::try_from(u).ok());
+                    Some(CharacterCard {
+                        name: SmolStr::from(name),
+                        role: SmolStr::from(edge.role.as_deref().unwrap_or("SUPPORTING")),
+                        actor,
+                        image_url,
+                    })
+                })
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .unwrap_or_else(|| Box::new([]));
+
     Ok(MediaDetail {
         card,
         native_title,
@@ -796,8 +980,11 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
         studios,
         tags,
         duration_mins: raw.duration,
-        season: parse_season(raw.season.as_deref()),
-        is_adult: raw.is_adult,
+        season,
+        is_adult,
+        shiki_score: None,
+        related,
+        characters,
     })
 }
 

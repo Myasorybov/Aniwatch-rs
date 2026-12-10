@@ -2,12 +2,12 @@ use std::path::Path;
 
 use aniwatch_types::{
     AiringTable, AppSettings, CollectionEntry, CollectionTable, EpisodeNumber, MalId, MediaCard,
-    MediaCardTable, MediaDetail, MediaId, Score100, WatchPosition, WatchStatus,
+    MediaCardTable, MediaDetail, MediaId, Score100, WatchHistoryEntry, WatchPosition, WatchStatus,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::error::StoreError;
@@ -21,6 +21,24 @@ pub enum CacheLookup<T> {
     Fresh(T),
     Stale(T),
     Miss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StoredProxyMode {
+    #[default]
+    None = 0,
+    System = 1,
+    Http = 2,
+    Socks5 = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StoredProxyConfig {
+    pub mode: StoredProxyMode,
+    pub url: SmolStr,
+    pub username: Option<SmolStr>,
+    pub password: Option<SmolStr>,
 }
 
 /// Thread-safe synchronous SQLite WAL store.
@@ -512,6 +530,62 @@ impl SqliteStore {
         self.set_setting("app_settings", settings, now_ms)
     }
 
+    /// Loads persisted `StoredProxyConfig` from `settings_kv`, falling back to `Default`.
+    pub fn get_proxy_config(&self) -> Result<StoredProxyConfig, StoreError> {
+        match self.get_setting("proxy_config") {
+            Ok(Some(cfg)) => Ok(cfg),
+            Ok(None) => Ok(StoredProxyConfig::default()),
+            Err(StoreError::Serialization(err)) => {
+                tracing::warn!(error = %err, "evicting corrupt proxy_config entry");
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM settings_kv WHERE key = 'proxy_config'")?;
+                stmt.execute([])?;
+                Ok(StoredProxyConfig::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists `StoredProxyConfig` in `settings_kv`.
+    pub fn set_proxy_config(
+        &self,
+        config: &StoredProxyConfig,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting("proxy_config", config, now_ms)
+    }
+
+    /// Loads preferred Shikimori mirror domain from `settings_kv`.
+    pub fn get_shiki_mirror(&self) -> Result<Option<SmolStr>, StoreError> {
+        match self.get_setting::<SmolStr>("shiki_mirror") {
+            Ok(val) => Ok(val.filter(|s| !s.is_empty())),
+            Err(StoreError::Serialization(err)) => {
+                tracing::warn!(error = %err, "evicting corrupt shiki_mirror entry");
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM settings_kv WHERE key = 'shiki_mirror'")?;
+                stmt.execute([])?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists or clears preferred Shikimori mirror domain in `settings_kv`.
+    pub fn set_shiki_mirror(&self, mirror: Option<&str>, now_ms: u64) -> Result<(), StoreError> {
+        match mirror.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(domain) => self.set_setting("shiki_mirror", &SmolStr::new(domain), now_ms),
+            None => {
+                let conn = self.conn.lock();
+                let mut stmt =
+                    conn.prepare_cached("DELETE FROM settings_kv WHERE key = 'shiki_mirror'")?;
+                stmt.execute([])?;
+                Ok(())
+            }
+        }
+    }
+
     /// Reads persisted rate-limit backoff `(pause_until_ms, fail_streak)` for a source.
     pub fn get_rate_limit(&self, source: &str) -> Result<Option<(u64, u32)>, StoreError> {
         let conn = self.conn.lock();
@@ -971,6 +1045,93 @@ impl SqliteStore {
                 position_sec: u32::try_from(pos_raw).unwrap_or(0),
                 duration_sec: u32::try_from(dur_raw).unwrap_or(0),
                 updated_at_ms: u64::try_from(updated_raw).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists recent watch history entries joined with `media_cards` and `dataset_titles`,
+    /// ordered by `updated_at_ms` descending.
+    pub fn list_recent_watch_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<WatchHistoryEntry>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        type RawHistoryRow = (i64, i64, i64, i64, i64, Option<Vec<u8>>, Option<String>);
+        let rows: Vec<RawHistoryRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT w.media_id, w.episode, w.position_sec, w.duration_sec, w.updated_at_ms,
+                        m.payload_blob, dt.ru_title
+                 FROM watch_positions w
+                 LEFT JOIN media_cards m ON m.media_id = w.media_id
+                 LEFT JOIN dataset_mal_map dm ON dm.anilist_id = w.media_id
+                 LEFT JOIN dataset_titles dt ON dt.mal_id = COALESCE(m.mal_id, dm.mal_id)
+                 ORDER BY w.updated_at_ms DESC
+                 LIMIT ?1",
+            )?;
+            let mut iter = stmt.query_map(
+                params![i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for item in &mut iter {
+                out.push(item?);
+            }
+            out
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (media_raw, ep_raw, pos_raw, dur_raw, updated_raw, card_blob, ru) in rows {
+            let media_id = MediaId::try_from(media_raw)?;
+            let episode = EpisodeNumber::try_from(ep_raw)?;
+            let card: Option<MediaCard> = match card_blob.as_deref() {
+                Some(b) => match postcard::from_bytes(b) {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        tracing::warn!(
+                            media_id = media_id.get(),
+                            error = %err,
+                            "evicting corrupt media_cards entry during watch history load"
+                        );
+                        let conn = self.conn.lock();
+                        let mut stmt = conn.prepare_cached(
+                            "DELETE FROM media_cards WHERE media_id = ?1",
+                        )?;
+                        stmt.execute(params![i64::from(media_id.get())])?;
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            let (title, thumb_url) = match card {
+                Some(c) => (c.title, c.thumb_url),
+                None => (SmolStr::new(format!("#{}", media_id.get())), None),
+            };
+            let russian_title = ru.filter(|s| !s.is_empty()).map(SmolStr::from);
+
+            out.push(WatchHistoryEntry {
+                media_id,
+                episode,
+                position_sec: u32::try_from(pos_raw).unwrap_or(0),
+                duration_sec: u32::try_from(dur_raw).unwrap_or(0),
+                updated_at_ms: u64::try_from(updated_raw).unwrap_or(0),
+                title,
+                russian_title,
+                thumb_url,
             });
         }
         Ok(out)

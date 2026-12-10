@@ -1,11 +1,13 @@
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
 use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
-use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
+use aniwatch_types::video::{
+    ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
+};
 use aniwatch_types::{
     AppSettings, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageKey, MalId, MediaDetail,
-    MediaId, NetHealth, SafeImageUrl, SearchFilter, SearchResults, UiCommand, ViewportRange,
-    WatchStatus,
+    MediaId, NetHealth, ProxyDiagnostics, SafeImageUrl, SearchFilter, SearchResults, UiCommand,
+    ViewportRange, WatchStatus,
 };
 use smol_str::SmolStr;
 
@@ -83,6 +85,9 @@ pub enum CoreCommand {
         duration_sec: u32,
     },
     SyncDataset,
+    TestProxy,
+    ResetAniListCircuitBreaker,
+    LoadWatchHistory,
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -138,6 +143,8 @@ pub enum CoreEvent {
         titles_count: u32,
         pairs_count: u32,
     },
+    ProxyDiagnostics(Box<ProxyDiagnostics>),
+    WatchHistoryLoaded(Box<[WatchHistoryEntry]>),
     Error(SmolStr),
 }
 

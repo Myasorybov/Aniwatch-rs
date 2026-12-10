@@ -89,6 +89,25 @@ pub struct MediaCard {
     pub watch_status: Option<WatchStatus>,
 }
 
+/// Related title reference on a `MediaDetail` page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedMedia {
+    pub id: MediaId,
+    pub mal_id: Option<MalId>,
+    pub title: SmolStr,
+    pub relation: SmolStr,
+    pub thumb_url: Option<SafeImageUrl>,
+}
+
+/// Character + voice actor card on a `MediaDetail` page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterCard {
+    pub name: SmolStr,
+    pub role: SmolStr,
+    pub actor: Option<SmolStr>,
+    pub image_url: Option<SafeImageUrl>,
+}
+
 /// Full media details loaded on demand when opening a title page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaDetail {
@@ -102,6 +121,9 @@ pub struct MediaDetail {
     pub duration_mins: Option<u16>,
     pub season: Option<MediaSeason>,
     pub is_adult: bool,
+    pub shiki_score: Option<Score100>,
+    pub related: Box<[RelatedMedia]>,
+    pub characters: Box<[CharacterCard]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

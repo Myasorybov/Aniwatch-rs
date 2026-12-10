@@ -91,6 +91,8 @@ fn postcard_roundtrip_home_and_commands() {
         net_health: NetHealth {
             online: true,
             anilist_rate_limited: false,
+            anilist_blocked: false,
+            active_source: aniwatch_types::CatalogSource::Auto,
             retry_after_secs: 0,
             in_flight: 1,
         },

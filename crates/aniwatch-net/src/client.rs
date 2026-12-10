@@ -1,9 +1,10 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use aniwatch_types::{AppSettings, ImageVariant, LoadPriority, MediaCard, SafeImageUrl};
+use aniwatch_types::{AppSettings, ImageVariant, LoadPriority, MediaCard, SafeImageUrl, ServiceProbe};
 use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::NetError;
@@ -98,7 +99,7 @@ impl Default for NetConfig {
     fn default() -> Self {
         Self {
             proxy: ProxySettings::default(),
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             pool_max_idle_per_host: 8,
             pool_idle_timeout: Duration::from_secs(60),
@@ -285,6 +286,66 @@ pub fn select_smallest_variant<'a>(
 #[must_use]
 pub fn select_card_image(card: &MediaCard) -> Option<(ImageVariant, &SafeImageUrl)> {
     select_smallest_variant(card.thumb_url.as_ref(), card.cover_url.as_ref(), None)
+}
+
+/// Probes a URL with a 5s timeout and returns a [`ServiceProbe`] diagnostic result.
+pub async fn probe_url(
+    net: &NetClient,
+    name: &'static str,
+    url: &str,
+    cancel: &CancellationToken,
+) -> ServiceProbe {
+    let started = Instant::now();
+    if cancel.is_cancelled() {
+        return ServiceProbe {
+            name: SmolStr::new_static(name),
+            ok: false,
+            latency_ms: 0,
+            detail: SmolStr::new_static("cancelled"),
+        };
+    }
+
+    let res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return ServiceProbe {
+                name: SmolStr::new_static(name),
+                ok: false,
+                latency_ms: u16::try_from(started.elapsed().as_millis()).unwrap_or(u16::MAX),
+                detail: SmolStr::new_static("cancelled"),
+            };
+        }
+        r = net.http().get(url).timeout(Duration::from_secs(5)).send() => r,
+    };
+
+    let latency_ms = u16::try_from(started.elapsed().as_millis()).unwrap_or(u16::MAX);
+    match res {
+        Ok(resp) => {
+            let status = resp.status();
+            let ok = status.is_success() || status.as_u16() == 400 || status.as_u16() == 405;
+            ServiceProbe {
+                name: SmolStr::new_static(name),
+                ok,
+                latency_ms,
+                detail: SmolStr::from(format!("HTTP {}", status.as_u16())),
+            }
+        }
+        Err(err) => {
+            let detail = if err.is_timeout() {
+                SmolStr::new_static("timeout")
+            } else if err.is_connect() {
+                SmolStr::new_static("connect error")
+            } else {
+                SmolStr::from(err.to_string())
+            };
+            ServiceProbe {
+                name: SmolStr::new_static(name),
+                ok: false,
+                latency_ms,
+                detail,
+            }
+        }
+    }
 }
 
 /// Validates an external video stream URL (`https://` only, no loopback/private IP SSRF targets).

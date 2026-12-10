@@ -3,6 +3,7 @@ use std::time::Duration;
 use aniwatch_core::events::PrefetchTarget;
 use aniwatch_core::{CoreCommand, ImageTarget};
 use aniwatch_types::soa::MediaCardTable;
+use aniwatch_types::video::WatchHistoryEntry;
 use aniwatch_types::{HomeSnapshot, LoadPriority, ShelfKind, ViewportRange};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -13,6 +14,7 @@ use gpui::{
 
 use crate::runtime::CoreBridge;
 use crate::theme::Theme;
+use crate::views::calendar::CalendarView;
 use crate::views::card::{CardSelected, MediaCardView};
 
 const GRID_COLUMNS: usize = 4;
@@ -24,14 +26,25 @@ struct ShelfData {
     cards: Vec<Entity<MediaCardView>>,
 }
 
-/// Virtualized Home view with Trending / Seasonal / Popular shelves and viewport reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeTab {
+    Shelf(usize),
+    Calendar,
+    Continue,
+}
+
+/// Virtualized Russian Animori Home screen with shelf pills, Calendar, and Continue Watching.
 pub struct HomeView {
     bridge: CoreBridge,
     theme: Theme,
+    prefer_russian: bool,
     shelves: Vec<ShelfData>,
-    active_shelf: usize,
+    active_tab: HomeTab,
     from_cache: bool,
+    history: Vec<WatchHistoryEntry>,
+    calendar_view: Entity<CalendarView>,
     scroll_handle: UniformListScrollHandle,
+    continue_scroll: UniformListScrollHandle,
     last_viewport: Option<ViewportRange>,
     idle_prefetch_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -40,14 +53,24 @@ pub struct HomeView {
 impl EventEmitter<CardSelected> for HomeView {}
 
 impl HomeView {
-    pub fn new(bridge: CoreBridge, theme: Theme, _cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        bridge: CoreBridge,
+        theme: Theme,
+        prefer_russian: bool,
+        calendar_view: Entity<CalendarView>,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             bridge,
             theme,
+            prefer_russian,
             shelves: Vec::new(),
-            active_shelf: 0,
+            active_tab: HomeTab::Shelf(0),
             from_cache: true,
+            history: Vec::new(),
+            calendar_view,
             scroll_handle: UniformListScrollHandle::default(),
+            continue_scroll: UniformListScrollHandle::default(),
             last_viewport: None,
             idle_prefetch_task: None,
             _subscriptions: Vec::new(),
@@ -65,6 +88,7 @@ impl HomeView {
     }
 
     pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
+        self.prefer_russian = prefer_russian;
         for shelf in &self.shelves {
             for (idx, card) in shelf.cards.iter().enumerate() {
                 if let Some(row) = shelf.table.get(idx) {
@@ -76,12 +100,20 @@ impl HomeView {
         cx.notify();
     }
 
+    pub fn set_history(&mut self, history: Vec<WatchHistoryEntry>, cx: &mut Context<Self>) {
+        self.history = history;
+        if self.active_tab == HomeTab::Continue {
+            cx.notify();
+        }
+    }
+
     pub fn apply_snapshot(
         &mut self,
         snapshot: &HomeSnapshot,
         prefer_russian: bool,
         cx: &mut Context<Self>,
     ) {
+        self.prefer_russian = prefer_russian;
         let theme = self.theme;
         let mut subscriptions = Vec::new();
         let mut shelves = Vec::with_capacity(snapshot.shelves.len());
@@ -105,15 +137,17 @@ impl HomeView {
             }
             shelves.push(ShelfData {
                 kind: shelf.kind,
-                title: SharedString::from(shelf.title.as_str().to_owned()),
+                title: SharedString::from(shelf_title_ru(shelf.kind, shelf.title.as_str())),
                 table: shelf.cards.clone(),
                 cards,
             });
         }
 
         self.shelves = shelves;
-        if self.active_shelf >= self.shelves.len() {
-            self.active_shelf = 0;
+        if let HomeTab::Shelf(idx) = self.active_tab {
+            if idx >= self.shelves.len() {
+                self.active_tab = HomeTab::Shelf(0);
+            }
         }
         self.from_cache = snapshot.from_cache;
         self.last_viewport = None;
@@ -134,7 +168,10 @@ impl HomeView {
     }
 
     fn dispatch_idle_prefetch(&self) {
-        let Some(shelf) = self.shelves.get(self.active_shelf) else {
+        let HomeTab::Shelf(active_idx) = self.active_tab else {
+            return;
+        };
+        let Some(shelf) = self.shelves.get(active_idx) else {
             return;
         };
         let count = shelf.table.len().min(3);
@@ -153,8 +190,13 @@ impl HomeView {
             .dispatch(CoreCommand::IdlePrefetch(targets.into_boxed_slice()));
     }
 
-    fn report_viewport(&mut self, visible_rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
-        let Some(shelf) = self.shelves.get(self.active_shelf) else {
+    fn report_viewport(
+        &mut self,
+        shelf_idx: usize,
+        visible_rows: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shelf) = self.shelves.get(shelf_idx) else {
             return;
         };
         let total = shelf.cards.len();
@@ -186,11 +228,10 @@ impl HomeView {
         }
         self.last_viewport = Some(range);
 
-        let active_shelf = self.active_shelf;
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |this, cx| {
-                let Some(shelf) = this.shelves.get(active_shelf) else {
+                let Some(shelf) = this.shelves.get(shelf_idx) else {
                     return;
                 };
                 let mut visible_targets: Vec<ImageTarget> =
@@ -237,32 +278,36 @@ impl HomeView {
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let active_idx = self.active_shelf;
+        let active_tab = self.active_tab;
 
-        let shelf_tabs = self.shelves.iter().enumerate().map(|(idx, shelf)| {
-            let is_active = idx == active_idx;
+        let shelf_pills = self.shelves.iter().enumerate().map(|(idx, shelf)| {
+            let is_active = active_tab == HomeTab::Shelf(idx);
             div()
                 .id(("home-shelf-tab", idx))
                 .px(px(12.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(px(999.0))
                 .cursor_pointer()
                 .bg(if is_active {
-                    theme.accent_muted
+                    theme.accent_soft
                 } else {
-                    theme.bg_surface
+                    theme.panel
                 })
                 .border_1()
-                .border_color(theme.border)
+                .border_color(if is_active {
+                    theme.accent
+                } else {
+                    theme.line_soft
+                })
                 .text_xs()
                 .text_color(if is_active {
-                    theme.text_primary
+                    theme.text
                 } else {
-                    theme.text_secondary
+                    theme.dim
                 })
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    if this.active_shelf != idx {
-                        this.active_shelf = idx;
+                    if this.active_tab != HomeTab::Shelf(idx) {
+                        this.active_tab = HomeTab::Shelf(idx);
                         this.last_viewport = None;
                         this.idle_prefetch_task = None;
                         cx.notify();
@@ -271,112 +316,279 @@ impl Render for HomeView {
                 .child(shelf.title.clone())
         });
 
+        let cal_active = active_tab == HomeTab::Calendar;
+        let cont_active = active_tab == HomeTab::Continue;
+
         let cache_label = if self.from_cache {
-            SharedString::new_static("Cached")
+            SharedString::new_static("Кэш")
         } else {
-            SharedString::new_static("Live")
+            SharedString::new_static("Свежее")
         };
 
         let header = div()
             .w_full()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(8.0))
+            .px(px(18.0))
+            .pt(px(14.0))
+            .pb(px(10.0))
             .flex()
             .items_center()
             .justify_between()
-            .child(div().flex().items_center().gap(px(8.0)).children(shelf_tabs))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
+                    .children(shelf_pills)
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(theme.badge_bg)
+                            .id("home-tab-calendar")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(999.0))
+                            .cursor_pointer()
+                            .bg(if cal_active {
+                                theme.accent_soft
+                            } else {
+                                theme.panel
+                            })
+                            .border_1()
+                            .border_color(if cal_active {
+                                theme.accent
+                            } else {
+                                theme.line_soft
+                            })
                             .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(cache_label),
+                            .text_color(if cal_active { theme.text } else { theme.dim })
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.active_tab = HomeTab::Calendar;
+                                this.idle_prefetch_task = None;
+                                this.bridge.dispatch(CoreCommand::LoadAiringSchedule);
+                                cx.notify();
+                            }))
+                            .child("Календарь выхода"),
                     )
                     .child(
                         div()
-                            .id("home-refresh")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(theme.bg_surface)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.text_primary)
+                            .id("home-tab-continue")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(999.0))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, _cx| {
-                                this.bridge.dispatch(CoreCommand::RefreshHome);
+                            .bg(if cont_active {
+                                theme.accent_soft
+                            } else {
+                                theme.panel
+                            })
+                            .border_1()
+                            .border_color(if cont_active {
+                                theme.accent
+                            } else {
+                                theme.line_soft
+                            })
+                            .text_xs()
+                            .text_color(if cont_active { theme.text } else { theme.dim })
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.active_tab = HomeTab::Continue;
+                                this.idle_prefetch_task = None;
+                                this.bridge.dispatch(CoreCommand::LoadWatchHistory);
+                                cx.notify();
                             }))
-                            .child("Refresh"),
+                            .child("Продолжить просмотр"),
                     ),
+            )
+            .child(
+                div()
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .bg(theme.panel_2)
+                    .border_1()
+                    .border_color(theme.line_soft)
+                    .text_xs()
+                    .text_color(theme.faint)
+                    .child(cache_label),
             );
 
-        let body = if let Some(shelf) = self.shelves.get(active_idx) {
-            if shelf.cards.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child("Shelf is empty.")
-            } else {
-                let row_count = shelf.cards.len().div_ceil(GRID_COLUMNS);
-                let scroll_handle = self.scroll_handle.clone();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .px(px(16.0))
-                    .pb(px(16.0))
-                    .child(
-                        uniform_list(
-                            ("home-grid", active_idx),
-                            row_count,
-                            cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
-                                this.report_viewport(range.clone(), cx);
-                                let Some(shelf) = this.shelves.get(this.active_shelf) else {
-                                    return Vec::new();
-                                };
-                                range
-                                    .map(|row_idx| {
-                                        let start = row_idx * GRID_COLUMNS;
-                                        let end = (start + GRID_COLUMNS).min(shelf.cards.len());
-                                        div()
-                                            .w_full()
-                                            .h(px(324.0))
-                                            .flex()
-                                            .gap(px(12.0))
-                                            .pb(px(12.0))
-                                            .children(shelf.cards[start..end].iter().cloned())
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .track_scroll(scroll_handle)
-                        .size_full(),
-                    )
-            }
-        } else {
-            div()
+        let body = match active_tab {
+            HomeTab::Calendar => div()
                 .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.text_muted)
-                .child("Loading home shelves...")
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(self.calendar_view.clone())
+                .into_any_element(),
+            HomeTab::Continue => {
+                if self.history.is_empty() {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.faint)
+                        .child("Нет незавершённых серий.")
+                        .into_any_element()
+                } else {
+                    let count = self.history.len();
+                    let scroll = self.continue_scroll.clone();
+                    let prefer_ru = self.prefer_russian;
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .px(px(18.0))
+                        .pb(px(16.0))
+                        .child(
+                            uniform_list(
+                                "home-continue-list",
+                                count,
+                                cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
+                                    range
+                                        .filter_map(|idx| {
+                                            let item = this.history.get(idx)?;
+                                            let media_id = item.media_id;
+                                            let id_usize =
+                                                usize::try_from(media_id.get()).unwrap_or(0);
+                                            let title = if prefer_ru {
+                                                item.russian_title
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or(item.title.as_str())
+                                            } else {
+                                                item.title.as_str()
+                                            };
+                                            let raw_title = item.title.clone();
+                                            let thumb_url = item.thumb_url.clone();
+                                            let pos_m = item.position_sec / 60;
+                                            let pos_s = item.position_sec % 60;
+                                            let dur_m = item.duration_sec / 60;
+                                            let dur_s = item.duration_sec % 60;
+
+                                            Some(
+                                                div().w_full().h(px(64.0)).pb(px(8.0)).child(
+                                                    div()
+                                                        .id(("cont-row", id_usize))
+                                                        .px(px(14.0))
+                                                        .py(px(10.0))
+                                                        .rounded(px(12.0))
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line_soft)
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .on_click(cx.listener(
+                                                            move |_this, _ev, _win, cx| {
+                                                                cx.emit(CardSelected {
+                                                                    media_id,
+                                                                    mal_id: None,
+                                                                    title: raw_title.clone(),
+                                                                    cover_url: thumb_url.clone(),
+                                                                });
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .text_color(theme.text)
+                                                                .truncate()
+                                                                .child(SharedString::from(
+                                                                    title.to_owned(),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.dim)
+                                                                .child(format!(
+                                                                    "Серия {} · {pos_m:02}:{pos_s:02} / {dur_m:02}:{dur_s:02}",
+                                                                    item.episode.get()
+                                                                )),
+                                                        ),
+                                                ),
+                                            )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .track_scroll(scroll)
+                            .size_full(),
+                        )
+                        .into_any_element()
+                }
+            }
+            HomeTab::Shelf(active_idx) => {
+                if let Some(shelf) = self.shelves.get(active_idx) {
+                    if shelf.cards.is_empty() {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(theme.faint)
+                            .child("Полка пуста.")
+                            .into_any_element()
+                    } else {
+                        let row_count = shelf.cards.len().div_ceil(GRID_COLUMNS);
+                        let scroll_handle = self.scroll_handle.clone();
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .px(px(18.0))
+                            .pb(px(16.0))
+                            .child(
+                                uniform_list(
+                                    ("home-grid", active_idx),
+                                    row_count,
+                                    cx.processor(
+                                        move |this, range: std::ops::Range<usize>, _win, cx| {
+                                            this.report_viewport(active_idx, range.clone(), cx);
+                                            let Some(shelf) = this.shelves.get(active_idx) else {
+                                                return Vec::new();
+                                            };
+                                            range
+                                                .map(|row_idx| {
+                                                    let start = row_idx * GRID_COLUMNS;
+                                                    let end =
+                                                        (start + GRID_COLUMNS).min(shelf.cards.len());
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(316.0))
+                                                        .flex()
+                                                        .gap(px(14.0))
+                                                        .pb(px(12.0))
+                                                        .children(
+                                                            shelf.cards[start..end].iter().cloned(),
+                                                        )
+                                                })
+                                                .collect()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(scroll_handle)
+                                .size_full(),
+                            )
+                            .into_any_element()
+                    }
+                } else {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.faint)
+                        .child("Загрузка каталога...")
+                        .into_any_element()
+                }
+            }
         };
 
         div()
@@ -387,5 +599,14 @@ impl Render for HomeView {
             .overflow_hidden()
             .child(header)
             .when(true, |el| el.child(body))
+    }
+}
+
+fn shelf_title_ru(kind: ShelfKind, raw: &str) -> String {
+    match kind {
+        ShelfKind::Airing => "Сейчас выходит".to_owned(),
+        ShelfKind::Trending => "В тренде".to_owned(),
+        ShelfKind::Top => "Топ по оценке".to_owned(),
+        ShelfKind::Genre | ShelfKind::Recommended => raw.to_owned(),
     }
 }

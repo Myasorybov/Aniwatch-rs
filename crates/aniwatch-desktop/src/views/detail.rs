@@ -426,22 +426,22 @@ impl Render for DetailView {
             .id("detail-back")
             .px(px(10.0))
             .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(theme.bg_surface)
+            .rounded(px(999.0))
+            .bg(theme.panel)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.line_soft)
             .text_xs()
-            .text_color(theme.text_primary)
+            .text_color(theme.text)
             .cursor_pointer()
             .on_click(cx.listener(|_this, _ev, _win, cx| {
                 cx.emit(DetailBack);
             }))
-            .child("<- Back");
+            .child("‹ Назад");
 
         let Some(detail) = &self.detail else {
             let msg = match self.loading_id {
-                Some(id) => format!("Loading details for Media #{id}..."),
-                None => "Select an anime card to view details.".to_owned(),
+                Some(id) => format!("Загрузка деталей #{id}..."),
+                None => "Выберите аниме для просмотра деталей.".to_owned(),
             };
             return div()
                 .size_full()
@@ -452,17 +452,17 @@ impl Render for DetailView {
                 .gap(px(16.0))
                 .overflow_hidden()
                 .child(div().flex().child(back_btn))
-                .child(div().text_sm().text_color(theme.text_muted).child(msg));
+                .child(div().text_sm().text_color(theme.faint).child(msg));
         };
 
         let cover = if let Some(poster) = &self.poster {
             div()
                 .w(px(180.0))
                 .h(px(255.0))
-                .rounded(px(8.0))
+                .rounded(px(14.0))
                 .overflow_hidden()
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.line_soft)
                 .child(
                     img(ImageSource::Render(Arc::clone(poster)))
                         .w_full()
@@ -473,10 +473,10 @@ impl Render for DetailView {
             div()
                 .w(px(180.0))
                 .h(px(255.0))
-                .rounded(px(8.0))
-                .bg(theme.placeholder)
+                .rounded(px(14.0))
+                .bg(theme.panel_2)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.line_soft)
         };
 
         let statuses = [
@@ -495,14 +495,14 @@ impl Render for DetailView {
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .bg(if selected {
-                    theme.accent_muted
+                    theme.accent_soft
                 } else {
-                    theme.bg_surface
+                    theme.panel
                 })
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.line_soft)
                 .text_xs()
-                .text_color(theme.text_primary)
+                .text_color(theme.text)
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.edit_status = status;
                     cx.notify();
@@ -549,14 +549,14 @@ impl Render for DetailView {
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .bg(if active {
-                        theme.accent_muted
+                        theme.accent_soft
                     } else {
-                        theme.bg_surface
+                        theme.panel
                     })
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .text_xs()
-                    .text_color(theme.text_primary)
+                    .text_color(theme.text)
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         this.select_source(kind, cx);
                     }))
@@ -579,14 +579,14 @@ impl Render for DetailView {
                     .rounded(px(4.0))
                     .cursor_pointer()
                     .bg(if active {
-                        theme.accent_muted
+                        theme.accent_soft
                     } else {
-                        theme.bg_app
+                        theme.bg
                     })
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .text_xs()
-                    .text_color(theme.text_primary)
+                    .text_color(theme.text)
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         this.select_translation(tr_id.clone(), cx);
                     }))
@@ -610,14 +610,14 @@ impl Render for DetailView {
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .bg(if active {
-                    theme.accent_muted
+                    theme.accent_soft
                 } else {
-                    theme.bg_app
+                    theme.bg
                 })
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.line_soft)
                 .text_xs()
-                .text_color(theme.text_primary)
+                .text_color(theme.text)
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.selected_quality = q;
                     this.prefetch_selected_stream();
@@ -648,25 +648,25 @@ impl Render for DetailView {
             div()
                 .p(px(12.0))
                 .text_xs()
-                .text_color(theme.text_muted)
+                .text_color(theme.faint)
                 .child("Поиск озвучек...")
         } else if !self.sources_loading && self.translations.is_empty() {
             div()
                 .p(px(12.0))
                 .text_xs()
-                .text_color(theme.text_muted)
+                .text_color(theme.faint)
                 .child("Озвучки не найдены")
         } else if self.sources_loading && self.episodes.is_empty() {
             div()
                 .p(px(12.0))
                 .text_xs()
-                .text_color(theme.text_muted)
+                .text_color(theme.faint)
                 .child("Поиск серий...")
         } else if self.episodes.is_empty() {
             div()
                 .p(px(12.0))
                 .text_xs()
-                .text_color(theme.text_muted)
+                .text_color(theme.faint)
                 .child("Серии не найдены")
         } else {
             let ep_count = self.episodes.len();
@@ -707,17 +707,17 @@ impl Render for DetailView {
                                             .rounded(px(6.0))
                                             .cursor_pointer()
                                             .bg(if active {
-                                                theme.accent_muted
+                                                theme.accent_soft
                                             } else {
-                                                theme.bg_surface
+                                                theme.panel
                                             })
                                             .border_1()
-                                            .border_color(theme.border)
+                                            .border_color(theme.line_soft)
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .text_xs()
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.text)
                                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                                 this.selected_episode = num;
                                                 this.play_episode(num);
@@ -726,7 +726,7 @@ impl Render for DetailView {
                                             .child(title_txt)
                                             .child(
                                                 div()
-                                                    .text_color(theme.text_secondary)
+                                                    .text_color(theme.dim)
                                                     .child(progress_txt),
                                             ),
                                     ),
@@ -763,19 +763,19 @@ impl Render for DetailView {
                             .child(
                                 div()
                                     .text_xl()
-                                    .text_color(theme.text_primary)
+                                    .text_color(theme.text)
                                     .child(title_str),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.text_secondary)
+                                    .text_color(theme.dim)
                                     .child(format!("Score: {score_text}  |  Episodes: {eps_text}")),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.text_secondary)
+                                    .text_color(theme.dim)
                                     .child(SharedString::from(detail.description.as_ref().to_owned())),
                             )
                             .child(
@@ -798,11 +798,11 @@ impl Render for DetailView {
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded(px(4.0))
-                                            .bg(theme.bg_surface)
+                                            .bg(theme.panel)
                                             .border_1()
-                                            .border_color(theme.border)
+                                            .border_color(theme.line_soft)
                                             .text_xs()
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.text)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.edit_progress = this.edit_progress.saturating_sub(1);
@@ -813,7 +813,7 @@ impl Render for DetailView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.text)
                                             .child(format!("Episode: {}", self.edit_progress)),
                                     )
                                     .child(
@@ -822,11 +822,11 @@ impl Render for DetailView {
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded(px(4.0))
-                                            .bg(theme.bg_surface)
+                                            .bg(theme.panel)
                                             .border_1()
-                                            .border_color(theme.border)
+                                            .border_color(theme.line_soft)
                                             .text_xs()
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.text)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.edit_progress = this.edit_progress.saturating_add(1);
@@ -842,7 +842,7 @@ impl Render for DetailView {
                                             .rounded(px(6.0))
                                             .bg(theme.accent)
                                             .text_xs()
-                                            .text_color(theme.text_primary)
+                                            .text_color(theme.on_accent)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.save_collection(cx);
@@ -859,11 +859,11 @@ impl Render for DetailView {
                                             .px(px(10.0))
                                             .py(px(6.0))
                                             .rounded(px(6.0))
-                                            .bg(theme.bg_surface)
+                                            .bg(theme.panel)
                                             .border_1()
-                                            .border_color(theme.border)
+                                            .border_color(theme.line_soft)
                                             .text_xs()
-                                            .text_color(theme.status_offline)
+                                            .text_color(theme.bad)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.remove_collection(cx);
@@ -879,10 +879,10 @@ impl Render for DetailView {
                     .min_h_0()
                     .w_full()
                     .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -903,7 +903,7 @@ impl Render for DetailView {
                                     .rounded(px(6.0))
                                     .bg(theme.accent)
                                     .text_xs()
-                                    .text_color(theme.text_primary)
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _ev, _win, _cx| {
                                         this.play_episode(selected_ep);

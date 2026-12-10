@@ -1,17 +1,17 @@
 use aniwatch_core::CoreCommand;
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
-use aniwatch_types::{AppSettings, NetHealth};
+use aniwatch_types::{AppSettings, NetHealth, ThemeSkin};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::runtime::CoreBridge;
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug)]
-pub struct ToggleThemeRequested;
+pub struct ThemeSelected(pub ThemeSkin);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProxyMode {
@@ -24,7 +24,7 @@ enum ProxyMode {
 /// Settings view: theme, disk/L1 cache management, low-bandwidth mode, proxy, and NetHealth.
 pub struct SettingsView {
     bridge: CoreBridge,
-    theme_mode: ThemeMode,
+    theme_skin: ThemeSkin,
     theme: Theme,
     settings: AppSettings,
     blob_stats: BlobStats,
@@ -35,10 +35,10 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
 }
 
-impl EventEmitter<ToggleThemeRequested> for SettingsView {}
+impl EventEmitter<ThemeSelected> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(bridge: CoreBridge, theme_mode: ThemeMode, theme: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: CoreBridge, theme_skin: ThemeSkin, theme: Theme, cx: &mut Context<Self>) -> Self {
         let settings = bridge.core().get_settings().unwrap_or_default();
         let blob_stats = bridge.core().blob_stats().unwrap_or(BlobStats {
             count: 0,
@@ -48,7 +48,7 @@ impl SettingsView {
         let net_health = bridge.core().net_health();
         Self {
             bridge,
-            theme_mode,
+            theme_skin,
             theme,
             settings,
             blob_stats,
@@ -60,8 +60,8 @@ impl SettingsView {
         }
     }
 
-    pub fn set_theme(&mut self, mode: ThemeMode, theme: Theme, cx: &mut Context<Self>) {
-        self.theme_mode = mode;
+    pub fn set_theme(&mut self, skin: ThemeSkin, theme: Theme, cx: &mut Context<Self>) {
+        self.theme_skin = skin;
         self.theme = theme;
         cx.notify();
     }
@@ -176,14 +176,14 @@ impl Render for SettingsView {
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .bg(if active {
-                    theme.accent_muted
+                    theme.accent_soft
                 } else {
-                    theme.bg_app
+                    theme.bg
                 })
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.line_soft)
                 .text_xs()
-                .text_color(theme.text_primary)
+                .text_color(theme.text)
                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                     this.proxy_mode = mode;
                     cx.notify();
@@ -202,60 +202,86 @@ impl Render for SettingsView {
             .child(
                 div()
                     .text_lg()
-                    .text_color(theme.text_primary)
-                    .child("Settings"),
+                    .text_color(theme.text)
+                    .child("Настройки"),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
-                            .child(match self.theme_mode {
-                                ThemeMode::Dark => "Appearance: Dark",
-                                ThemeMode::Light => "Appearance: Light",
+                            .text_color(theme.text)
+                            .child(match self.theme_skin {
+                                ThemeSkin::Dark => "Оформление: Тёмная",
+                                ThemeSkin::Light => "Оформление: Светлая",
+                                ThemeSkin::Amoled => "Оформление: AMOLED",
                             }),
                     )
                     .child(
                         div()
-                            .id("settings-theme-btn")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(theme.accent_muted)
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|_this, _ev, _win, cx| {
-                                cx.emit(ToggleThemeRequested);
-                            }))
-                            .child("Toggle Theme"),
+                            .flex()
+                            .gap(px(6.0))
+                            .children(
+                                [
+                                    (ThemeSkin::Dark, "◐ Тёмная"),
+                                    (ThemeSkin::Light, "☀ Светлая"),
+                                    (ThemeSkin::Amoled, "⬤ AMOLED"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (skin, label))| {
+                                    let active = self.theme_skin == skin;
+                                    div()
+                                        .id(("settings-skin", idx))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(999.0))
+                                        .bg(if active {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.bg
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme.accent
+                                        } else {
+                                            theme.line_soft
+                                        })
+                                        .text_xs()
+                                        .text_color(theme.text)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_this, _ev, _win, cx| {
+                                            cx.emit(ThemeSelected(skin));
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
                     ),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .child(format!(
-                                "Disk Image Cache: {:.2} MiB ({} files)",
+                                "Кэш обложек на диске: {:.2} MiB ({} файлов)",
                                 cache_mib, self.blob_stats.count
                             )),
                     )
@@ -264,38 +290,38 @@ impl Render for SettingsView {
                             .id("settings-clear-cache")
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(theme.bg_app)
+                            .rounded(px(999.0))
+                            .bg(theme.bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(theme.line_soft)
                             .text_xs()
-                            .text_color(theme.status_offline)
+                            .text_color(theme.bad)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.bridge.clear_l1_cache(cx);
                                 this.bridge.dispatch(CoreCommand::ClearCache);
                             }))
-                            .child("Clear Cache"),
+                            .child("Очистить кэш"),
                     ),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .child(if low_bw {
-                                "Low-Bandwidth Mode: ON (2 concurrent images, 64 MiB)"
+                                "Экономия трафика: ВКЛ (2 потока, 64 MiB)"
                             } else {
-                                "Low-Bandwidth Mode: OFF (4 concurrent images, 256 MiB)"
+                                "Экономия трафика: ВЫКЛ (4 потока, 256 MiB)"
                             }),
                     )
                     .child(
@@ -303,35 +329,35 @@ impl Render for SettingsView {
                             .id("settings-low-bw")
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(theme.accent_muted)
+                            .rounded(px(999.0))
+                            .bg(theme.accent_soft)
                             .text_xs()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.toggle_low_bandwidth(cx);
                             }))
-                            .child(if low_bw { "Disable" } else { "Enable" }),
+                            .child(if low_bw { "Выключить" } else { "Включить" }),
                     ),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .child(if self.settings.prefer_russian_titles {
-                                "Russian Titles: ON (animori-data)"
+                                "Русские названия: ВКЛ (animori-data)"
                             } else {
-                                "Russian Titles: OFF (Romaji / English)"
+                                "Русские названия: ВЫКЛ (Romaji / English)"
                             }),
                     )
                     .child(
@@ -339,36 +365,36 @@ impl Render for SettingsView {
                             .id("settings-ru-titles")
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(theme.accent_muted)
+                            .rounded(px(999.0))
+                            .bg(theme.accent_soft)
                             .text_xs()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.toggle_russian_titles(cx);
                             }))
                             .child(if self.settings.prefer_russian_titles {
-                                "Disable"
+                                "Выключить"
                             } else {
-                                "Enable"
+                                "Включить"
                             }),
                     ),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
-                            .child("Proxy Configuration"),
+                            .text_color(theme.text)
+                            .child("Настройка прокси"),
                     )
                     .child(div().flex().gap(px(8.0)).children(proxy_buttons))
                     .child(
@@ -389,17 +415,17 @@ impl Render for SettingsView {
                                     .flex_1()
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.bg_app)
+                                    .rounded(px(999.0))
+                                    .bg(theme.bg)
                                     .border_1()
                                     .border_color(if proxy_focused {
                                         theme.accent
                                     } else {
-                                        theme.border
+                                        theme.line_soft
                                     })
                                     .cursor_text()
                                     .text_xs()
-                                    .text_color(theme.text_primary)
+                                    .text_color(theme.text)
                                     .child(self.proxy_url_display.clone()),
                             )
                             .child(
@@ -407,30 +433,32 @@ impl Render for SettingsView {
                                     .id("proxy-apply")
                                     .px(px(12.0))
                                     .py(px(6.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(999.0))
                                     .bg(theme.accent)
                                     .text_xs()
-                                    .text_color(theme.text_primary)
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _win, _cx| {
                                         this.apply_proxy();
                                     }))
-                                    .child("Apply Proxy"),
+                                    .child("Применить"),
                             ),
                     ),
             )
             .child(
                 div()
                     .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_surface)
+                    .rounded(px(12.0))
+                    .bg(theme.panel)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(theme.line_soft)
                     .text_xs()
-                    .text_color(theme.text_secondary)
+                    .text_color(theme.dim)
                     .child(format!(
-                        "Network Health: online={} | rate_limited={} | retry_after={}s | in_flight={}",
+                        "Состояние сети: online={} | blocked={} | source={:?} | rate_limited={} ({}s) | in_flight={}",
                         self.net_health.online,
+                        self.net_health.anilist_blocked,
+                        self.net_health.active_source,
                         self.net_health.anilist_rate_limited,
                         self.net_health.retry_after_secs,
                         self.net_health.in_flight

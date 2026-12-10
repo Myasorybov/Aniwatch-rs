@@ -1,9 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aniwatch_core::ImageTarget;
 use aniwatch_core::events::PrefetchTarget;
-use aniwatch_core::CoreCommand;
+use aniwatch_core::{CoreCommand, ImageTarget};
 use aniwatch_types::soa::MediaCardRef;
 use aniwatch_types::{
     ImageId, ImageKey, ImageVariant, LoadPriority, MalId, MediaFormat, MediaId, SafeImageUrl,
@@ -21,8 +20,8 @@ use crate::image_cache::DecodedImageKey;
 use crate::runtime::{CoreBridge, ImageDecodeRequest};
 use crate::theme::Theme;
 
-const CARD_DECODE_WIDTH: u16 = 352;
-const CARD_DECODE_HEIGHT: u16 = 480;
+const CARD_DECODE_WIDTH: u16 = 344;
+const CARD_DECODE_HEIGHT: u16 = 496;
 const HOVER_PREFETCH_DEBOUNCE_MS: u64 = 120;
 
 #[derive(Clone, Debug)]
@@ -33,13 +32,13 @@ pub struct CardSelected {
     pub cover_url: Option<SafeImageUrl>,
 }
 
-/// Fine-grained card entity so poster decode / hover updates notify only this card.
+/// Fine-grained Animori full-bleed poster tile (`172x304`px).
 pub struct MediaCardView {
     pub id: MediaId,
     mal_id: Option<MalId>,
     raw_title: SmolStr,
     title: SharedString,
-    format_badge: SharedString,
+    subtitle: SharedString,
     score_badge: Option<SharedString>,
     episodes_badge: Option<SharedString>,
     image_target: ImageTarget,
@@ -62,18 +61,23 @@ impl MediaCardView {
         theme: Theme,
     ) -> Self {
         let display_title = card.display_title(prefer_russian);
+        let fmt_ru = format_label_ru(card.format);
+        let subtitle = match card.year {
+            Some(year) => SharedString::from(format!("{fmt_ru} · {year}")),
+            None => fmt_ru,
+        };
         Self {
             id: card.id,
             mal_id: card.mal_id,
             raw_title: SmolStr::new(card.title),
             title: SharedString::from(display_title.to_owned()),
-            format_badge: format_label(card.format),
+            subtitle,
             score_badge: card
                 .score
-                .map(|s| SharedString::from(format!("{:.1}", f32::from(s.get()) / 10.0))),
+                .map(|s| SharedString::from(format!("★ {:.1}", f32::from(s.get()) / 10.0))),
             episodes_badge: card
                 .episodes
-                .map(|ep| SharedString::from(format!("{ep} ep"))),
+                .map(|ep| SharedString::from(format!("{ep} эп."))),
             image_target: ImageTarget {
                 media_id: card.id,
                 thumb_url: card.thumb_url.cloned(),
@@ -212,35 +216,80 @@ impl Render for MediaCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
 
-        let cover = if let Some(poster) = &self.poster {
-            div().w_full().h(px(240.0)).overflow_hidden().child(
-                img(ImageSource::Render(Arc::clone(poster)))
-                    .w_full()
-                    .h_full()
-                    .object_fit(ObjectFit::Cover),
-            )
+        let poster_img = if let Some(poster) = &self.poster {
+            img(ImageSource::Render(Arc::clone(poster)))
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
         } else {
             div()
                 .w_full()
-                .h(px(240.0))
-                .bg(theme.placeholder)
+                .h_full()
+                .bg(theme.panel_2)
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(theme.text_muted)
+                .text_color(theme.faint)
                 .child("...")
+                .into_any_element()
         };
+
+        let poster_box = div()
+            .w_full()
+            .h(px(248.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(theme.line_soft)
+            .overflow_hidden()
+            .relative()
+            .child(poster_img)
+            .when_some(self.score_badge.clone(), |el, score| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(8.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(theme.veil)
+                        .text_xs()
+                        .text_color(theme.text)
+                        .child(score),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .bg(theme.veil)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text)
+                            .child(self.episodes_badge.clone().unwrap_or_else(|| SharedString::new_static(""))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.sakura)
+                            .child("▶"),
+                    ),
+            );
 
         div()
             .id(("media-card", usize::try_from(self.id.get()).unwrap_or(0)))
-            .w(px(176.0))
-            .h(px(312.0))
-            .bg(theme.bg_surface)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(8.0))
-            .overflow_hidden()
+            .w(px(172.0))
+            .h(px(304.0))
             .cursor_pointer()
             .flex()
             .flex_col()
@@ -267,61 +316,41 @@ impl Render for MediaCardView {
                     cover_url: this.image_target.cover_url.clone(),
                 });
             }))
-            .child(cover)
+            .child(poster_box)
             .child(
                 div()
-                    .p(px(8.0))
+                    .pt(px(6.0))
+                    .px(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text)
                             .truncate()
                             .child(self.title.clone()),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
                             .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.badge_bg)
-                                    .child(self.format_badge.clone()),
-                            )
-                            .when_some(self.score_badge.clone(), |el, score| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.accent_muted)
-                                        .text_color(theme.text_primary)
-                                        .child(score),
-                                )
-                            })
-                            .when_some(self.episodes_badge.clone(), |el, eps| el.child(eps)),
+                            .text_color(theme.dim)
+                            .truncate()
+                            .child(self.subtitle.clone()),
                     ),
             )
     }
 }
 
-const fn format_label(format: MediaFormat) -> SharedString {
+const fn format_label_ru(format: MediaFormat) -> SharedString {
     match format {
-        MediaFormat::Tv => SharedString::new_static("TV"),
-        MediaFormat::TvShort => SharedString::new_static("Short"),
-        MediaFormat::Movie => SharedString::new_static("Movie"),
-        MediaFormat::Special => SharedString::new_static("Special"),
+        MediaFormat::Tv => SharedString::new_static("ТВ"),
+        MediaFormat::TvShort => SharedString::new_static("Короткометр."),
+        MediaFormat::Movie => SharedString::new_static("Фильм"),
+        MediaFormat::Special => SharedString::new_static("Спешл"),
         MediaFormat::Ova => SharedString::new_static("OVA"),
         MediaFormat::Ona => SharedString::new_static("ONA"),
-        MediaFormat::Music => SharedString::new_static("Music"),
-        MediaFormat::Unknown => SharedString::new_static("Anime"),
+        MediaFormat::Music => SharedString::new_static("Клип"),
+        MediaFormat::Unknown => SharedString::new_static("Аниме"),
     }
 }

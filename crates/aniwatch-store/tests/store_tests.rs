@@ -107,6 +107,9 @@ fn collection_crud_and_media_cache() {
         duration_mins: Some(24),
         season: Some(MediaSeason::Spring),
         is_adult: false,
+        shiki_score: Some(Score100::try_from(86u8).unwrap()),
+        related: Box::new([]),
+        characters: Box::new([]),
     };
     store.upsert_media_detail(&detail, 600).unwrap();
     assert_eq!(store.get_media_detail(id1).unwrap(), Some(detail));
@@ -122,6 +125,8 @@ fn settings_and_rate_limit_persistence() {
         cover_cache_budget_mib: 512,
         max_concurrent_images: 6,
         preferred_quality: 720,
+        catalog_source: aniwatch_types::CatalogSource::Shikimori,
+        theme_skin: aniwatch_types::ThemeSkin::Amoled,
     };
     store.set_app_settings(&custom, 1_000).unwrap();
     assert_eq!(store.get_app_settings().unwrap(), custom);
@@ -255,4 +260,56 @@ fn dataset_soa_collection_and_watch_positions() {
     assert_eq!(positions[0].episode.get(), 1);
     assert_eq!(positions[0].position_sec, 420);
     assert_eq!(positions[1].episode.get(), 2);
+}
+
+#[test]
+fn proxy_config_shiki_mirror_and_watch_history() {
+    use aniwatch_store::{StoredProxyConfig, StoredProxyMode};
+    use aniwatch_types::{EpisodeNumber, WatchPosition};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    // Proxy config roundtrip.
+    assert_eq!(store.get_proxy_config().unwrap(), StoredProxyConfig::default());
+    let proxy = StoredProxyConfig {
+        mode: StoredProxyMode::Socks5,
+        url: "socks5://127.0.0.1:1080".into(),
+        username: Some("user".into()),
+        password: Some("pass".into()),
+    };
+    store.set_proxy_config(&proxy, 100).unwrap();
+    assert_eq!(store.get_proxy_config().unwrap(), proxy);
+
+    // Shikimori mirror roundtrip + clear.
+    assert_eq!(store.get_shiki_mirror().unwrap(), None);
+    store.set_shiki_mirror(Some("shikimori.me"), 200).unwrap();
+    assert_eq!(
+        store.get_shiki_mirror().unwrap().as_deref(),
+        Some("shikimori.me")
+    );
+    store.set_shiki_mirror(None, 300).unwrap();
+    assert_eq!(store.get_shiki_mirror().unwrap(), None);
+
+    // Watch history joined with media_cards + dataset_titles.
+    let id1 = MediaId::try_from(10u32).unwrap();
+    store.upsert_media_card(&sample_card(10), 400).unwrap();
+    store
+        .bulk_replace_dataset(&[(1010, "Аниме #10")], &[(1010, 10)], "2026-12-10", None)
+        .unwrap();
+    store
+        .upsert_watch_position(&WatchPosition {
+            media_id: id1,
+            episode: EpisodeNumber::try_from(3u16).unwrap(),
+            position_sec: 300,
+            duration_sec: 1440,
+            updated_at_ms: 5000,
+        })
+        .unwrap();
+
+    let history = store.list_recent_watch_history(10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].media_id, id1);
+    assert_eq!(history[0].episode.get(), 3);
+    assert_eq!(history[0].title, "Anime #10");
+    assert_eq!(history[0].russian_title.as_deref(), Some("Аниме #10"));
 }

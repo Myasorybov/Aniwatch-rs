@@ -46,4 +46,19 @@ impl From<serde_json::Error> for NetError {
     }
 }
 
+impl NetError {
+    /// Returns `true` if the error indicates transport blocking, timeout, TLS failure, or HTTP 403/451.
+    #[must_use]
+    pub const fn is_blocking_or_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_)
+                | Self::HttpStatus {
+                    status: 403 | 451,
+                    ..
+                }
+        )
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<NetError>() <= 48);
