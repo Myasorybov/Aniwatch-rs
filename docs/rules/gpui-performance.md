@@ -1,4 +1,4 @@
-# GPUI Desktop Performance Rules (`gpui = "0.2.2"`)
+# GPUI Desktop Performance Rules (`gpui-kit = "1.0.0"`)
 
 > Applies to `aniwatch-desktop` and all GPUI views, elements, image caches, and bridge adapters. Target: **< 4 ms** CPU frame time (120+ FPS headroom), **< 50 ms** cold start to first painted frame from local cache, **zero** UI-thread stalls.
 
@@ -74,15 +74,10 @@
 
 ## 6. Allocation Hygiene Inside `render()`
 
-- **`SharedString` everywhere:** Store titles, studio names, episode labels, and badge text as `SharedString` (`ArcCow<'static, str>`) in snapshots/view-models so cloning into `.child(...)` is an atomic refcount bump (`O(1)`), never `String::clone()` or `format!(...)` per frame.
-- **Pre-format static/numeric strings on state update:** Format `"Ep 12 • 24m"` or `"8.7 ★"` once when snapshot data arrives, not inside `render()` on every scroll frame.
-- **No per-frame `Vec` / struct cloning:**
-  - Iterate by reference (`&self.items[range]`) inside `uniform_list` callbacks; avoid `.to_vec()` or sorting/filtering inside `render()`.
-  - Keep `RenderOnce` card props small (`Copy` IDs, `SharedString`, `Option<Arc<RenderImage>>`, `Copy` flags).
-- **Precomputed `Copy` theme structs:**
-  - Define theme palettes as `Copy` structs of `Hsla` / `Rgba` values (`ThemeColors`) passed by value/reference—never allocate `String` keys or `HashMap` lookups per element in `render()`.
-- **Avoid expensive paint layers on scrolled cards:**
-  - Avoid stacked `shadow(...)` / multi-pass blur / complex nested `svg()` paths on every card in a scrolling `uniform_list`. Prefer crisp 1px borders (`border_1()`), flat surfaces, and pre-rasterized or simple geometric badges.
+- **Prefer `SharedString` for repeated text:** Store static or long-lived titles/labels as `SharedString` (`ArcCow<'static, str>`) so cloning into `.child(...)` is an `O(1)` refcount bump.
+- **No per-frame heavy cloning or sorting:** Iterate by reference (`&self.items[range]`) inside `uniform_list` / `list` callbacks; avoid sorting or filtering large tables inside `render()`.
+- **Precomputed `Copy` theme structs:** Pass `Theme` (`Copy` struct of `Hsla`) by value rather than `HashMap` string lookups per element.
+- **Keep scrolled list items lightweight:** Prefer crisp 1px borders (`border_1()`), clean gradients, and bounded image sizes on cards inside virtualized lists.
 
 ---
 

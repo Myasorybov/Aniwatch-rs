@@ -1,0 +1,692 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use aniwatch_core::CoreHandle;
+use aniwatch_types::{MediaId, PlayerUpscaleMode, SafeImageUrl};
+use parking_lot::Mutex as PlMutex;
+use rust_glass::Waker;
+use smol_str::SmolStr;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(all(feature = "embedded-mpv", target_os = "linux"))]
+mod egl_gl;
+#[cfg(feature = "embedded-mpv")]
+mod embedded;
+mod external;
+#[cfg(feature = "embedded-mpv")]
+mod libmpv_ffi;
+
+#[cfg(feature = "embedded-mpv")]
+pub use libmpv_ffi::ensure_c_numeric_locale;
+#[cfg(not(feature = "embedded-mpv"))]
+pub fn ensure_c_numeric_locale() {}
+pub use external::build_mpv_args;
+
+pub(super) static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) const STREAM_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+/// Ensures `127.0.0.1` and `localhost` are present in `NO_PROXY` / `no_proxy` before spawning
+/// worker threads so desktop `libmpv` (`stream_curl`) never routes local HLS proxy traffic
+/// through a system/shell `http_proxy`.
+pub fn ensure_loopback_no_proxy() {
+    for key in ["NO_PROXY", "no_proxy"] {
+        let updated = merged_no_proxy_value(std::env::var(key).ok().as_deref());
+        std::env::set_var(key, updated);
+    }
+}
+
+pub(super) fn merged_no_proxy_value(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for host in ["127.0.0.1", "localhost"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
+            entries.push(host.to_owned());
+        }
+    }
+    entries.join(",")
+}
+
+pub(super) fn shader_cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            let dir = PathBuf::from(local).join("aniwatch/mpv-shaders");
+            std::fs::create_dir_all(&dir).ok()?;
+            return Some(dir);
+        }
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("aniwatch/mpv-shaders");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+const SHADERS_VULKAN_HQ: [&str; 4] = [
+    "Anime4K_Clamp_Highlights.glsl",
+    "Anime4K_Restore_CNN_M.glsl",
+    "Anime4K_Upscale_CNN_x2_M.glsl",
+    "Anime4K_AutoDownscalePre_x2.glsl",
+];
+
+const CAS_SHADER_FILENAME: &str = "Aniwatch_CAS_Sharp.glsl";
+const CAS_SHADER_SOURCE: &str = r#"//!DESC Aniwatch-CAS-Contrast-Adaptive-Sharpening
+//!HOOK OUTPUT
+//!BIND HOOKED
+
+#define SHARPNESS 0.65
+
+vec4 hook() {
+    vec4 col = HOOKED_texOff(vec2(0.0, 0.0));
+    vec3 e = col.rgb;
+    vec3 b = HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
+    vec3 d = HOOKED_texOff(vec2(-1.0,  0.0)).rgb;
+    vec3 f = HOOKED_texOff(vec2( 1.0,  0.0)).rgb;
+    vec3 h = HOOKED_texOff(vec2( 0.0,  1.0)).rgb;
+
+    vec3 min_rgb = min(min(min(d, e), min(f, b)), h);
+    vec3 max_rgb = max(max(max(d, e), max(f, b)), h);
+
+    vec3 rcp_max = 1.0 / max(max_rgb, vec3(1e-5));
+    vec3 amp = clamp(min(min_rgb, 1.0 - max_rgb) * rcp_max, 0.0, 1.0);
+    amp = sqrt(amp);
+
+    float peak = -1.0 / mix(8.0, 5.0, clamp(SHARPNESS, 0.0, 1.0));
+    vec3 w = amp * peak;
+    vec3 rcp_w = 1.0 / (1.0 + 4.0 * w);
+
+    vec3 out_rgb = clamp(((b + d + f + h) * w + e) * rcp_w, 0.0, 1.0);
+    return vec4(out_rgb, col.a);
+}
+"#;
+
+const SHADERS_FAST: [&str; 6] = [
+    "Anime4K_Clamp_Highlights.glsl",
+    "Anime4K_Restore_CNN_M.glsl",
+    "Anime4K_Upscale_CNN_x2_M.glsl",
+    "Anime4K_AutoDownscalePre_x2.glsl",
+    "Anime4K_AutoDownscalePre_x4.glsl",
+    "Anime4K_Upscale_CNN_x2_M.glsl",
+];
+
+const SHADERS_QUALITY: [&str; 6] = [
+    "Anime4K_Clamp_Highlights.glsl",
+    "Anime4K_Restore_CNN_VL.glsl",
+    "Anime4K_Upscale_CNN_x2_VL.glsl",
+    "Anime4K_AutoDownscalePre_x2.glsl",
+    "Anime4K_AutoDownscalePre_x4.glsl",
+    "Anime4K_Upscale_CNN_x2_M.glsl",
+];
+
+const SHADERS_DENOISE: [&str; 6] = [
+    "Anime4K_Clamp_Highlights.glsl",
+    "Anime4K_Restore_CNN_Soft_VL.glsl",
+    "Anime4K_Upscale_Denoise_CNN_x2_VL.glsl",
+    "Anime4K_AutoDownscalePre_x2.glsl",
+    "Anime4K_AutoDownscalePre_x4.glsl",
+    "Anime4K_Upscale_CNN_x2_M.glsl",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerState {
+    Idle,
+    Launching,
+    Playing {
+        title: SmolStr,
+        episode: u16,
+        position_sec: u32,
+        duration_sec: u32,
+        buffered_sec: u32,
+        buffering: bool,
+        volume: u8,
+        muted: bool,
+        speed_x100: u16,
+        upscale_mode: PlayerUpscaleMode,
+        in_opening: bool,
+        opening_end_sec: Option<u16>,
+        is_offline: bool,
+    },
+    Paused {
+        title: SmolStr,
+        episode: u16,
+        position_sec: u32,
+        duration_sec: u32,
+        buffered_sec: u32,
+        buffering: bool,
+        volume: u8,
+        muted: bool,
+        speed_x100: u16,
+        upscale_mode: PlayerUpscaleMode,
+        in_opening: bool,
+        opening_end_sec: Option<u16>,
+        is_offline: bool,
+    },
+    Finished {
+        media_id: MediaId,
+        episode: u16,
+    },
+    Error(SmolStr),
+}
+
+#[derive(Debug, Clone)]
+pub enum PlayerIpcCmd {
+    TogglePause,
+    SeekTo(u32),
+    SeekRelative(i32),
+    SetVolume(u8),
+    ToggleMute,
+    SetSpeed(u16),
+    SetUpscaleMode(PlayerUpscaleMode),
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaSource {
+    Remote(SafeImageUrl),
+    LocalFile(PathBuf),
+}
+
+impl MediaSource {
+    #[must_use]
+    pub fn as_mpv_arg(&self) -> String {
+        match self {
+            Self::Remote(url) => url.as_str().to_owned(),
+            Self::LocalFile(path) => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::LocalFile(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MpvLaunchRequest {
+    pub media_id: MediaId,
+    pub episode: u16,
+    pub title: SmolStr,
+    pub source: MediaSource,
+    pub resume_sec: u32,
+    pub referer: Option<Box<str>>,
+    pub opening_skip: Option<(u16, u16)>,
+    pub upscale_mode: PlayerUpscaleMode,
+    pub auto_skip_opening: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Hybrid MPV controller: embedded `libmpv` GL/SW render by default, external IPC fallback on request.
+pub struct MpvController {
+    state_tx: watch::Sender<PlayerState>,
+    _state_rx: watch::Receiver<PlayerState>,
+    latest_frame: Arc<PlMutex<Option<VideoFrame>>>,
+    frame_pool: Arc<PlMutex<Vec<Vec<u8>>>>,
+    waker: Arc<PlMutex<Option<Waker>>>,
+    ipc_tx: Option<mpsc::UnboundedSender<PlayerIpcCmd>>,
+    active_cancel: Option<CancellationToken>,
+}
+
+impl Default for MpvController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MpvController {
+    #[must_use]
+    pub fn new() -> Self {
+        let (state_tx, _state_rx) = watch::channel(PlayerState::Idle);
+        Self {
+            state_tx,
+            _state_rx,
+            latest_frame: Arc::new(PlMutex::new(None)),
+            frame_pool: Arc::new(PlMutex::new(Vec::with_capacity(3))),
+            waker: Arc::new(PlMutex::new(None)),
+            ipc_tx: None,
+            active_cancel: None,
+        }
+    }
+
+    pub fn attach_waker(&self, waker: Option<Waker>) {
+        *self.waker.lock() = waker;
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<PlayerState> {
+        self.state_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn latest_state(&self) -> PlayerState {
+        self.state_tx.borrow().clone()
+    }
+
+    pub fn take_latest_frame(&self) -> Option<VideoFrame> {
+        self.latest_frame.lock().take()
+    }
+
+    pub fn recycle_frame_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut pool = self.frame_pool.lock();
+        if pool.len() < 3 {
+            pool.push(buf);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
+        }
+        self.ipc_tx = None;
+        *self.latest_frame.lock() = None;
+        self.frame_pool.lock().clear();
+        self.state_tx.send_replace(PlayerState::Idle);
+        if let Some(w) = self.waker.lock().as_ref() {
+            w.wake();
+        }
+    }
+
+    pub fn toggle_pause(&self) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::TogglePause);
+        }
+    }
+
+    pub fn seek_to(&self, sec: u32) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SeekTo(sec));
+        }
+    }
+
+    pub fn seek_relative(&self, delta_sec: i32) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SeekRelative(delta_sec));
+        }
+    }
+
+    pub fn set_volume(&self, vol: u8) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetVolume(vol));
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::ToggleMute);
+        }
+    }
+
+    pub fn set_speed(&self, speed_x100: u16) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSpeed(speed_x100));
+        }
+    }
+
+    pub fn set_upscale_mode(&self, mode: PlayerUpscaleMode) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetUpscaleMode(mode));
+        }
+    }
+
+    /// Launches the in-app embedded `libmpv` player (or external IPC if `embedded-mpv` is off).
+    pub fn launch(&mut self, runtime: &Runtime, req: MpvLaunchRequest, core: CoreHandle) {
+        #[cfg(feature = "embedded-mpv")]
+        {
+            if let Some(cancel) = self.active_cancel.take() {
+                cancel.cancel();
+            }
+            *self.latest_frame.lock() = None;
+            let cancel = CancellationToken::new();
+            self.active_cancel = Some(cancel.clone());
+            let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
+            self.ipc_tx = Some(ipc_tx);
+            self.state_tx.send_replace(PlayerState::Launching);
+            if let Some(w) = self.waker.lock().as_ref() {
+                w.wake();
+            }
+
+            let hls_session = match &req.source {
+                MediaSource::Remote(url) => {
+                    let _rt_guard = runtime.enter();
+                    core.start_hls_proxy_session(url, req.referer.as_deref(), req.resume_sec)
+                }
+                MediaSource::LocalFile(_) => None,
+            };
+
+            let state_tx = self.state_tx.clone();
+            let frame_slot = Arc::clone(&self.latest_frame);
+            let frame_pool = Arc::clone(&self.frame_pool);
+            let waker = Arc::clone(&self.waker);
+            let rt_handle = runtime.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("aniwatch-mpv-ctrl".to_owned())
+                .spawn(move || {
+                    let _rt_guard = rt_handle.enter();
+                    embedded::run_embedded_session(
+                        &req,
+                        &core,
+                        hls_session,
+                        &state_tx,
+                        &frame_slot,
+                        &frame_pool,
+                        &waker,
+                        ipc_rx,
+                        &cancel,
+                    );
+                });
+        }
+        #[cfg(not(feature = "embedded-mpv"))]
+        {
+            self.launch_external(runtime, req, core);
+        }
+    }
+
+    /// Launches external `mpv` process with Vulkan/Anime4K shaders over Unix socket JSON IPC.
+    pub fn launch_external(&mut self, runtime: &Runtime, req: MpvLaunchRequest, core: CoreHandle) {
+        self.stop();
+
+        let cancel = CancellationToken::new();
+        self.active_cancel = Some(cancel.clone());
+        let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
+        self.ipc_tx = Some(ipc_tx);
+        self.state_tx.send_replace(PlayerState::Launching);
+
+        let state_tx = self.state_tx.clone();
+        let waker = Arc::clone(&self.waker);
+        runtime.spawn(async move {
+            external::run_mpv_session(req, core, state_tx, waker, ipc_rx, cancel).await;
+        });
+    }
+}
+
+impl Drop for MpvController {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+#[must_use]
+pub fn anime4k_shaders_installed() -> bool {
+    let Some(dir) = discover_shader_dir() else {
+        return false;
+    };
+    SHADERS_FAST
+        .iter()
+        .chain(SHADERS_QUALITY.iter())
+        .chain(SHADERS_DENOISE.iter())
+        .all(|name| dir.join(name).is_file())
+}
+
+fn discover_shader_dir() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            dirs.push(PathBuf::from(local).join("aniwatch/shaders"));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            dirs.push(PathBuf::from(xdg).join("aniwatch/shaders"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(home).join(".local/share/aniwatch/shaders"));
+        }
+    }
+    dirs.push(PathBuf::from("./assets/shaders"));
+
+    dirs.into_iter()
+        .find(|d| d.join("Anime4K_Clamp_Highlights.glsl").is_file())
+}
+
+fn default_shader_write_dir() -> PathBuf {
+    if let Some(dir) = discover_shader_dir() {
+        return dir;
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("aniwatch/shaders");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("aniwatch/shaders");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/share/aniwatch/shaders");
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn ensure_cas_shader_path() -> Option<PathBuf> {
+    static CAS_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CAS_PATH
+        .get_or_init(|| {
+            let dir = default_shader_write_dir();
+            if std::fs::create_dir_all(&dir).is_err() {
+                return None;
+            }
+            let path = dir.join(CAS_SHADER_FILENAME);
+            let needs_write = match std::fs::read_to_string(&path) {
+                Ok(existing) => existing != CAS_SHADER_SOURCE,
+                Err(_) => true,
+            };
+            if needs_write && std::fs::write(&path, CAS_SHADER_SOURCE).is_err() {
+                return None;
+            }
+            Some(path)
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+const SHADER_LIST_SEP: &str = ";";
+#[cfg(not(windows))]
+const SHADER_LIST_SEP: &str = ":";
+
+#[must_use]
+pub fn resolve_shader_chain(mode: PlayerUpscaleMode) -> Option<String> {
+    if mode == PlayerUpscaleMode::Off {
+        return None;
+    }
+
+    if mode == PlayerUpscaleMode::HighQuality {
+        let mut paths = Vec::with_capacity(SHADERS_VULKAN_HQ.len() + 1);
+        if let Some(dir) = discover_shader_dir() {
+            if SHADERS_VULKAN_HQ
+                .iter()
+                .all(|name| dir.join(name).is_file())
+            {
+                for name in SHADERS_VULKAN_HQ {
+                    paths.push(dir.join(name).to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(cas) = ensure_cas_shader_path() {
+            paths.push(cas.to_string_lossy().into_owned());
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        return Some(paths.join(SHADER_LIST_SEP));
+    }
+
+    let names: &[&str] = match mode {
+        PlayerUpscaleMode::Off | PlayerUpscaleMode::HighQuality => return None,
+        PlayerUpscaleMode::Anime4kFast => &SHADERS_FAST,
+        PlayerUpscaleMode::Anime4kQuality => &SHADERS_QUALITY,
+        PlayerUpscaleMode::Anime4kDenoise => &SHADERS_DENOISE,
+    };
+    let dir = discover_shader_dir()?;
+    let mut paths = Vec::with_capacity(names.len());
+    for name in names {
+        let p = dir.join(name);
+        if !p.is_file() {
+            return None;
+        }
+        paths.push(p.to_string_lossy().into_owned());
+    }
+    Some(paths.join(SHADER_LIST_SEP))
+}
+
+#[must_use]
+pub const fn upscale_mode_label(mode: PlayerUpscaleMode) -> &'static str {
+    match mode {
+        PlayerUpscaleMode::Off => "Выкл",
+        PlayerUpscaleMode::HighQuality => "Vulkan HQ",
+        PlayerUpscaleMode::Anime4kFast => "Anime4K Fast",
+        PlayerUpscaleMode::Anime4kQuality => "Anime4K HQ",
+        PlayerUpscaleMode::Anime4kDenoise => "Anime4K Soft",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn sample_req(mode: PlayerUpscaleMode) -> MpvLaunchRequest {
+        MpvLaunchRequest {
+            media_id: MediaId::new(NonZeroU32::new(42).unwrap()),
+            episode: 3,
+            title: SmolStr::new("Frieren Ep 3"),
+            source: MediaSource::Remote(
+                SafeImageUrl::try_from("https://cdn.example.com/ep3.m3u8".to_owned()).unwrap(),
+            ),
+            resume_sec: 125,
+            referer: Some("https://kodik.example/".into()),
+            opening_skip: Some((90, 180)),
+            upscale_mode: mode,
+            auto_skip_opening: false,
+        }
+    }
+
+    #[test]
+    fn build_mpv_args_includes_ipc_title_resume_and_referer() {
+        let req = sample_req(PlayerUpscaleMode::Off);
+        let args = build_mpv_args(&req, &PathBuf::from("/tmp/mpv-test.sock"));
+        assert_eq!(args[0], "--input-ipc-server=/tmp/mpv-test.sock");
+        assert_eq!(args[1], "--force-media-title=Frieren Ep 3");
+        assert_eq!(args[2], "--start=125");
+        assert_eq!(args[3], "--referrer=https://kodik.example/");
+        assert!(args.iter().any(|a| a == "--demuxer-lavf-o=http_multiple=0,http_persistent=1,seg_max_retry=3"));
+        assert!(args.iter().any(|a| a == "--cache-pause-wait=0.5"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://cdn.example.com/ep3.m3u8")
+        );
+    }
+
+    #[test]
+    fn merged_no_proxy_preserves_existing_and_adds_loopback() {
+        assert_eq!(merged_no_proxy_value(None), "127.0.0.1,localhost");
+        assert_eq!(
+            merged_no_proxy_value(Some("example.com, localhost")),
+            "example.com,localhost,127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn build_mpv_args_local_file_omits_referer() {
+        let mut req = sample_req(PlayerUpscaleMode::Off);
+        req.source = MediaSource::LocalFile(PathBuf::from("/tmp/frieren_ep3.mp4"));
+        let args = build_mpv_args(&req, &PathBuf::from("/tmp/mpv-local.sock"));
+        assert!(!args.iter().any(|a| a.starts_with("--referrer=")));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/frieren_ep3.mp4"));
+    }
+
+    #[test]
+    fn build_mpv_args_high_quality_and_anime4k_modes() {
+        let hq = build_mpv_args(
+            &sample_req(PlayerUpscaleMode::HighQuality),
+            &PathBuf::from("/tmp/mpv-hq.sock"),
+        );
+        assert!(hq.iter().any(|a| a == "--vo=gpu-next"));
+        assert!(hq.iter().any(|a| a == "--gpu-api=vulkan"));
+        assert!(hq.iter().any(|a| a == "--scale=ewa_lanczossharp"));
+        assert!(hq.iter().any(|a| a == "--scale-antiring=0.6"));
+        let hq_shaders = hq
+            .iter()
+            .find(|a| a.starts_with("--glsl-shaders="))
+            .expect("HighQuality should attach CAS shader");
+        assert!(hq_shaders.contains(CAS_SHADER_FILENAME));
+        if anime4k_shaders_installed() {
+            assert!(hq_shaders.contains("Anime4K_Restore_CNN_M.glsl"));
+        }
+
+        let fast = build_mpv_args(
+            &sample_req(PlayerUpscaleMode::Anime4kFast),
+            &PathBuf::from("/tmp/mpv-a4k.sock"),
+        );
+        assert!(fast.iter().any(|a| a == "--vo=gpu-next"));
+        if anime4k_shaders_installed() {
+            assert!(fast.iter().any(|a| a.starts_with("--glsl-shaders=")));
+        }
+    }
+
+    #[test]
+    fn mpv_controller_updates_state_without_subscribers() {
+        let mut ctrl = MpvController::new();
+        assert!(matches!(ctrl.latest_state(), PlayerState::Idle));
+
+        ctrl.state_tx.send_replace(PlayerState::Playing {
+            title: SmolStr::new_static("Test"),
+            episode: 1,
+            position_sec: 45,
+            duration_sec: 1400,
+            buffered_sec: 60,
+            buffering: false,
+            volume: 80,
+            muted: false,
+            speed_x100: 125,
+            upscale_mode: PlayerUpscaleMode::Off,
+            in_opening: false,
+            opening_end_sec: None,
+            is_offline: false,
+        });
+        assert!(matches!(
+            ctrl.latest_state(),
+            PlayerState::Playing {
+                position_sec: 45,
+                speed_x100: 125,
+                ..
+            }
+        ));
+
+        ctrl.stop();
+        assert!(matches!(ctrl.latest_state(), PlayerState::Idle));
+    }
+}

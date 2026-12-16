@@ -1,3 +1,5 @@
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use aniwatch_types::{AppSettings, ImageVariant, LoadPriority, MediaCard, SafeImageUrl, ServiceProbe};
@@ -11,6 +13,10 @@ use crate::error::NetError;
 use crate::scheduler::{PriorityScheduler, RequestLane};
 use crate::singleflight::Singleflight;
 
+const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const IMAGE_RETRY_FALLBACK_MS: u64 = 350;
+const IMAGE_MAX_RETRY_DELAY_MS: u64 = 2_000;
+
 /// Proxy configuration for outbound HTTP/SOCKS5 traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ProxyMode {
@@ -21,12 +27,22 @@ pub enum ProxyMode {
     Socks5(Box<str>),
 }
 
-/// Proxy settings with optional authentication.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Proxy settings with optional authentication. Redacts `password` in `Debug`.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProxySettings {
     pub mode: ProxyMode,
     pub username: Option<Box<str>>,
     pub password: Option<Box<str>>,
+}
+
+impl fmt::Debug for ProxySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySettings")
+            .field("mode", &self.mode)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl ProxySettings {
@@ -73,8 +89,9 @@ impl ProxySettings {
             }
         };
 
-        if let (Some(user), Some(pass)) = (&self.username, &self.password) {
-            proxy = proxy.basic_auth(user.as_ref(), pass.as_ref());
+        if let Some(user) = &self.username {
+            let pass = self.password.as_deref().unwrap_or("");
+            proxy = proxy.basic_auth(user.as_ref(), pass);
         }
         builder = builder.proxy(proxy);
         Ok(builder)
@@ -101,8 +118,8 @@ impl Default for NetConfig {
             proxy: ProxySettings::default(),
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
-            pool_max_idle_per_host: 8,
-            pool_idle_timeout: Duration::from_secs(60),
+            pool_max_idle_per_host: 12,
+            pool_idle_timeout: Duration::from_secs(20),
             max_image_bytes: 16 * 1024 * 1024,
             max_json_bytes: 8 * 1024 * 1024,
             max_concurrent_images: PriorityScheduler::IMAGE_VISIBLE_LIMIT,
@@ -125,14 +142,18 @@ impl NetConfig {
 /// Shared HTTP/2 + rustls client with bounded pooling, priority scheduling, and image coalescing.
 pub struct NetClient {
     http: Client,
+    stream_http: Client,
     scheduler: PriorityScheduler,
     image_flight: Singleflight<Box<str>, Bytes>,
     max_image_bytes: usize,
     max_json_bytes: usize,
+    https_only: bool,
 }
 
 impl NetClient {
     pub const USER_AGENT: &'static str = "Aniwatch-rs/0.1";
+    pub const STREAM_USER_AGENT: &'static str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
     pub fn new(config: &NetConfig) -> Result<Self, NetError> {
         let builder = Client::builder()
@@ -144,6 +165,10 @@ impl NetClient {
             .zstd(true)
             .pool_max_idle_per_host(config.pool_max_idle_per_host.max(1))
             .pool_idle_timeout(config.pool_idle_timeout)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .https_only(config.https_only);
@@ -151,11 +176,50 @@ impl NetClient {
         let builder = config.proxy.apply(builder)?;
         let http = builder.build()?;
 
+        let https_only = config.https_only;
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("too many redirects");
+            }
+            if https_only && validate_stream_url(attempt.url().as_str()).is_err() {
+                return attempt.error("blocked unsafe stream redirect");
+            }
+            attempt.follow()
+        });
+
+        // Dedicated HTTP/2 streaming client for HLS playlists & media segments:
+        // uses per-read timeout instead of total-request timeout, keeps CDN sockets
+        // warm across segments, and disables auto-decompression so wire Content-Length matches.
+        let stream_builder = Client::builder()
+            .use_rustls_tls()
+            .user_agent(Self::STREAM_USER_AGENT)
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(4 * 1024 * 1024)
+            .http2_initial_connection_window_size(8 * 1024 * 1024)
+            .gzip(false)
+            .brotli(false)
+            .zstd(false)
+            .pool_max_idle_per_host(config.pool_max_idle_per_host.max(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .connect_timeout(config.connect_timeout.max(Duration::from_secs(8)))
+            .read_timeout(Duration::from_secs(15))
+            .redirect(redirect_policy)
+            .https_only(config.https_only);
+
+        let stream_builder = config.proxy.apply(stream_builder)?;
+        let stream_http = stream_builder.build()?;
+
         let visible_limit = config.max_concurrent_images.max(1);
         let prefetch_limit = (visible_limit / 2).max(1);
 
         Ok(Self {
             http,
+            stream_http,
             scheduler: PriorityScheduler::with_limits(
                 PriorityScheduler::API_CRITICAL_LIMIT,
                 visible_limit,
@@ -164,6 +228,7 @@ impl NetClient {
             image_flight: Singleflight::new(),
             max_image_bytes: config.max_image_bytes,
             max_json_bytes: config.max_json_bytes,
+            https_only: config.https_only,
         })
     }
 
@@ -173,8 +238,20 @@ impl NetClient {
     }
 
     #[must_use]
+    pub fn https_only(&self) -> bool {
+        self.https_only
+    }
+
+    #[must_use]
     pub fn http(&self) -> &Client {
         &self.http
+    }
+
+    /// Dedicated HTTP/2 streaming client with warm connection pooling, SSRF redirect guard,
+    /// and per-read timeout suitable for long-running HLS segment fetches.
+    #[must_use]
+    pub fn stream_http(&self) -> &Client {
+        &self.stream_http
     }
 
     #[must_use]
@@ -212,7 +289,9 @@ impl NetClient {
             () = cancel.cancelled() => Err(NetError::Cancelled),
             res = self.image_flight.execute(key, async {
                 self.scheduler
-                    .run(lane, cancel, || self.download_bytes_limited(url.as_str(), self.max_image_bytes))
+                    .run(lane, cancel, || {
+                        self.download_image_limited(url.as_str(), self.max_image_bytes, cancel)
+                    })
                     .await
             }) => res,
         }
@@ -233,18 +312,60 @@ impl NetClient {
         Ok((variant, bytes))
     }
 
-    async fn download_bytes_limited(&self, url: &str, max_bytes: usize) -> Result<Bytes, NetError> {
-        let mut resp = self.http.get(url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
+    async fn download_image_limited(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, NetError> {
+        for attempt in 0..2u8 {
+            if cancel.is_cancelled() {
+                return Err(NetError::Cancelled);
+            }
+            let resp = self
+                .http
+                .get(url)
+                .timeout(IMAGE_REQUEST_TIMEOUT)
+                .send()
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Self::read_response_limited(resp, max_bytes).await;
+            }
+            let retryable = matches!(status.as_u16(), 429 | 503);
+            if attempt == 0 && retryable {
+                let delay_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map_or(IMAGE_RETRY_FALLBACK_MS, |secs| {
+                        secs.saturating_mul(1000).clamp(100, IMAGE_MAX_RETRY_DELAY_MS)
+                    });
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(NetError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                continue;
+            }
             return Err(NetError::HttpStatus {
                 status: status.as_u16(),
                 message: status.canonical_reason().unwrap_or("HTTP error").into(),
             });
         }
+        Err(NetError::HttpStatus {
+            status: 503,
+            message: "Service Unavailable".into(),
+        })
+    }
 
+    pub(crate) async fn read_response_limited(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Bytes, NetError> {
         if let Some(len) = resp.content_length() {
-            if len as usize > max_bytes {
+            if usize::try_from(len).map_or(true, |l| l > max_bytes) {
                 return Err(NetError::ResponseTooLarge { limit: max_bytes });
             }
         }
@@ -348,35 +469,72 @@ pub async fn probe_url(
     }
 }
 
-/// Validates an external video stream URL (`https://` only, no loopback/private IP SSRF targets).
+/// Validates an external video stream URL (`https://` only, no userinfo/loopback/private/CGNAT/link-local SSRF targets).
 pub fn validate_stream_url(raw: &str) -> Result<SafeImageUrl, NetError> {
-    let url = SafeImageUrl::try_from(raw)?;
-    let rest = url
-        .as_str()
-        .strip_prefix("https://")
-        .ok_or(NetError::InvalidUrl("stream URL must use https://"))?;
-    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host == "0.0.0.0"
-        || is_private_ipv4(host)
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| NetError::InvalidUrl("invalid stream URL"))?;
+
+    if parsed.scheme() != "https" {
+        return Err(NetError::InvalidUrl("stream URL must use https://"));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(NetError::InvalidUrl("stream URL must not contain credentials"));
+    }
+
+    let host_raw = parsed
+        .host_str()
+        .ok_or(NetError::InvalidUrl("stream URL missing host"))?;
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
     {
         return Err(NetError::InvalidUrl("stream host is private or loopback"));
     }
-    Ok(url)
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        let disallowed = match ip {
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        };
+        if disallowed {
+            return Err(NetError::InvalidUrl("stream host is private or loopback"));
+        }
+    }
+
+    SafeImageUrl::try_from(trimmed).map_err(NetError::from)
 }
 
-fn is_private_ipv4(host: &str) -> bool {
-    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_benchmark
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
 }
 
 #[cfg(test)]
@@ -439,5 +597,67 @@ mod tests {
             .fetch_image_bytes(&url, LoadPriority::Visible, &cancel)
             .await;
         assert_eq!(res, Err(NetError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn fetch_image_bytes_retries_once_on_429() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                if n == 0 {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = b"ok-img";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                }
+            }
+        });
+
+        let client = NetClient::new(&NetConfig {
+            https_only: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = format!("http://{addr}/cover.jpg");
+        let bytes = client
+            .download_image_limited(&url, client.max_image_bytes, &CancellationToken::new())
+            .await
+            .expect("retry after 429 should succeed");
+        assert_eq!(bytes.as_ref(), b"ok-img");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn validate_stream_url_blocks_ssrf_bypasses() {
+        assert!(validate_stream_url("https://cdn.example.com/video.m3u8").is_ok());
+        assert!(validate_stream_url("https://public.com@127.0.0.1/x.m3u8").is_err());
+        assert!(validate_stream_url("https://127.1/x.m3u8").is_err());
+        assert!(validate_stream_url("https://0x7f000001/x.m3u8").is_err());
+        assert!(validate_stream_url("https://[::ffff:127.0.0.1]/x.m3u8").is_err());
+        assert!(validate_stream_url("https://[fe80::1]/x.m3u8").is_err());
+        assert!(validate_stream_url("https://100.64.0.1/x.m3u8").is_err());
+        assert!(validate_stream_url("https://app.localhost/x.m3u8").is_err());
+        assert!(validate_stream_url("https://metadata.google.internal/x.m3u8").is_err());
     }
 }

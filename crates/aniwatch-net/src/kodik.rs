@@ -1,20 +1,20 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::MalId;
-use bytes::BytesMut;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
-use crate::aniliberty::url_encode_component;
 use crate::client::{validate_stream_url, NetClient};
 use crate::error::NetError;
 use crate::scheduler::RequestLane;
+use crate::util::{parse_retry_after_secs, push_url_encoded, url_encode_component};
 
 pub const KODIK_SEARCH_BASE: &str = "https://kodik-api.com";
 pub const KODIK_PLAYER_BASE: &str = "https://kodikplayer.com";
@@ -99,7 +99,8 @@ impl KodikClient {
         preferred_quality: VideoQuality,
         cancel: &CancellationToken,
     ) -> Result<ResolvedStream, NetError> {
-        let normalized = normalize_kodik_url(episode_page_url, &self.player_base)?;
+        let normalized =
+            normalize_kodik_url(episode_page_url, &self.player_base, self.net.https_only())?;
         let referer = format!("{}/", self.player_base.trim_end_matches('/'));
 
         let html_bytes = self.get_bytes(&normalized, Some(&referer), cancel).await?;
@@ -117,7 +118,7 @@ impl KodikClient {
             .net
             .scheduler()
             .run(RequestLane::ApiCritical, cancel, || async {
-                let mut resp = self
+                let resp = self
                     .net
                     .http()
                     .post(&ftor_url)
@@ -134,9 +135,8 @@ impl KodikClient {
                     .await?;
                 let status = resp.status();
                 if status == StatusCode::TOO_MANY_REQUESTS {
-                    return Err(NetError::RateLimited {
-                        retry_after_secs: 5,
-                    });
+                    let retry_after_secs = parse_retry_after_secs(resp.headers(), 5);
+                    return Err(NetError::RateLimited { retry_after_secs });
                 }
                 if !status.is_success() {
                     return Err(NetError::HttpStatus {
@@ -144,7 +144,7 @@ impl KodikClient {
                         message: status.canonical_reason().unwrap_or("HTTP error").into(),
                     });
                 }
-                read_bounded(&mut resp, MAX_KODIK_BYTES).await
+                NetClient::read_response_limited(resp, MAX_KODIK_BYTES).await
             })
             .await?;
 
@@ -169,12 +169,11 @@ impl KodikClient {
                 if let Some(r) = ref_owned.as_deref() {
                     req = req.header(reqwest::header::REFERER, r);
                 }
-                let mut resp = req.send().await?;
+                let resp = req.send().await?;
                 let status = resp.status();
                 if status == StatusCode::TOO_MANY_REQUESTS {
-                    return Err(NetError::RateLimited {
-                        retry_after_secs: 5,
-                    });
+                    let retry_after_secs = parse_retry_after_secs(resp.headers(), 5);
+                    return Err(NetError::RateLimited { retry_after_secs });
                 }
                 if !status.is_success() {
                     return Err(NetError::HttpStatus {
@@ -182,27 +181,17 @@ impl KodikClient {
                         message: status.canonical_reason().unwrap_or("HTTP error").into(),
                     });
                 }
-                read_bounded(&mut resp, MAX_KODIK_BYTES).await
+                NetClient::read_response_limited(resp, MAX_KODIK_BYTES).await
             })
             .await
     }
 }
 
-async fn read_bounded(
-    resp: &mut reqwest::Response,
-    max_bytes: usize,
-) -> Result<bytes::Bytes, NetError> {
-    let mut buf = BytesMut::with_capacity(8192);
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(NetError::ResponseTooLarge { limit: max_bytes });
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf.freeze())
-}
-
-fn normalize_kodik_url(raw: &str, player_base: &str) -> Result<String, NetError> {
+fn normalize_kodik_url(
+    raw: &str,
+    player_base: &str,
+    https_only: bool,
+) -> Result<String, NetError> {
     let trimmed = raw.trim();
     let full = if trimmed.starts_with("//") {
         format!("https:{trimmed}")
@@ -211,8 +200,12 @@ fn normalize_kodik_url(raw: &str, player_base: &str) -> Result<String, NetError>
     } else {
         trimmed.to_owned()
     };
-    let validated = validate_stream_url(&full)?;
-    Ok(validated.as_str().to_owned())
+    if https_only {
+        let validated = validate_stream_url(&full)?;
+        Ok(validated.as_str().to_owned())
+    } else {
+        Ok(full)
+    }
 }
 
 // --- Search JSON decoding ---
@@ -247,23 +240,78 @@ struct RawKodikSeason<'a> {
     episodes: Option<BTreeMap<Cow<'a, str>, RawKodikEpisodeValue<'a>>>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum RawKodikEpisodeValue<'a> {
-    Link(#[serde(borrow)] Cow<'a, str>),
+    Link(Cow<'a, str>),
     Obj {
-        #[serde(borrow)]
         link: Option<Cow<'a, str>>,
-        #[serde(borrow)]
         title: Option<Cow<'a, str>>,
     },
     Null,
 }
 
+impl<'de: 'a, 'a> Deserialize<'de> for RawKodikEpisodeValue<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EpValueVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for EpValueVisitor<'a> {
+            type Value = RawKodikEpisodeValue<'a>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Kodik episode link string, object, or null")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawKodikEpisodeValue::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawKodikEpisodeValue::Null)
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(RawKodikEpisodeValue::Link(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawKodikEpisodeValue::Link(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawKodikEpisodeValue::Link(Cow::Owned(v)))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut link: Option<Cow<'a, str>> = None;
+                let mut title: Option<Cow<'a, str>> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "link" => link = map.next_value()?,
+                        "title" => title = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawKodikEpisodeValue::Obj { link, title })
+            }
+        }
+
+        deserializer.deserialize_any(EpValueVisitor(std::marker::PhantomData))
+    }
+}
+
 /// Decodes a Kodik `/search` JSON response into [`KodikTranslationData`] entries.
 pub fn decode_kodik_search(json_bytes: &[u8]) -> Result<Vec<KodikTranslationData>, NetError> {
-    let parsed: RawKodikSearch<'_> = serde_json::from_slice(json_bytes)?;
-    let mut out = Vec::with_capacity(parsed.results.len());
+    struct AccEntry {
+        tr_id: u32,
+        title: String,
+        item_episodes_count: Option<u16>,
+        ep_rows: Vec<(u16, SmolStr, Box<str>)>,
+    }
+
+    let parsed: RawKodikSearch<'_> = sonic_rs::from_slice(json_bytes)?;
+    let mut index_by_tr: HashMap<u32, usize> = HashMap::with_capacity(parsed.results.len());
+    let mut merged: Vec<AccEntry> = Vec::with_capacity(parsed.results.len());
 
     for item in parsed.results {
         let Some(tr) = item.translation else {
@@ -275,7 +323,8 @@ pub fn decode_kodik_search(json_bytes: &[u8]) -> Result<Vec<KodikTranslationData
         let tr_title = tr
             .title
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("Kodik");
 
         let mut ep_rows: Vec<(u16, SmolStr, Box<str>)> = Vec::new();
@@ -307,14 +356,48 @@ pub fn decode_kodik_search(json_bytes: &[u8]) -> Result<Vec<KodikTranslationData
                     ep_rows.push((num, ep_title, link.into_owned().into_boxed_str()));
                 }
             }
-        } else if let Some(movie_link) = item.link {
-            ep_rows.push((
-                1,
-                SmolStr::new_static("Фильм"),
-                movie_link.into_owned().into_boxed_str(),
-            ));
+        }
+        if ep_rows.is_empty() {
+            if let Some(movie_link) = item.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                ep_rows.push((
+                    1,
+                    SmolStr::new_static("Фильм"),
+                    movie_link.to_owned().into_boxed_str(),
+                ));
+            }
         }
 
+        if let Some(&idx) = index_by_tr.get(&tr_id) {
+            let existing = &mut merged[idx];
+            if existing.title == "Kodik" && tr_title != "Kodik" {
+                existing.title = tr_title.to_owned();
+            }
+            if existing.item_episodes_count.is_none() {
+                existing.item_episodes_count = item.episodes_count;
+            }
+            if !ep_rows.is_empty() {
+                if ep_rows.len() > existing.ep_rows.len() {
+                    let prev = std::mem::replace(&mut existing.ep_rows, ep_rows);
+                    existing.ep_rows.extend(prev);
+                } else {
+                    existing.ep_rows.extend(ep_rows);
+                }
+            }
+        } else {
+            let idx = merged.len();
+            index_by_tr.insert(tr_id, idx);
+            merged.push(AccEntry {
+                tr_id,
+                title: tr_title.to_owned(),
+                item_episodes_count: item.episodes_count,
+                ep_rows,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(merged.len());
+    for entry in merged {
+        let mut ep_rows = entry.ep_rows;
         ep_rows.sort_by_key(|r| r.0);
         ep_rows.dedup_by_key(|r| r.0);
 
@@ -325,14 +408,16 @@ pub fn decode_kodik_search(json_bytes: &[u8]) -> Result<Vec<KodikTranslationData
             episode_links.push((num, link));
         }
 
-        let episodes_count = item
-            .episodes_count
-            .unwrap_or_else(|| u16::try_from(episodes.len()).unwrap_or(u16::MAX));
+        let episodes_count = if !episodes.is_empty() {
+            u16::try_from(episodes.len()).unwrap_or(u16::MAX)
+        } else {
+            entry.item_episodes_count.unwrap_or(0)
+        };
 
         out.push(KodikTranslationData {
             option: TranslationOption {
-                id: SmolStr::from(tr_id.to_string()),
-                title: SmolStr::from(tr_title),
+                id: SmolStr::from(entry.tr_id.to_string()),
+                title: SmolStr::from(entry.title),
                 kind: VideoSourceKind::Kodik,
                 episodes_count,
             },
@@ -361,18 +446,36 @@ pub struct KodikPageFields {
 
 impl KodikPageFields {
     fn to_form_body(&self) -> String {
-        format!(
-            "d={}&d_sign={}&pd={}&pd_sign={}&ref={}&ref_sign={}&bad_user=false&cdn_is_working=true&type={}&hash={}&id={}",
-            url_encode_component(&self.d),
-            url_encode_component(&self.d_sign),
-            url_encode_component(&self.pd),
-            url_encode_component(&self.pd_sign),
-            url_encode_component(&self.r#ref),
-            url_encode_component(&self.ref_sign),
-            url_encode_component(&self.media_type),
-            url_encode_component(&self.hash),
-            url_encode_component(&self.id),
-        )
+        let cap = self.d.len()
+            + self.d_sign.len()
+            + self.pd.len()
+            + self.pd_sign.len()
+            + self.r#ref.len()
+            + self.ref_sign.len()
+            + self.media_type.len()
+            + self.hash.len()
+            + self.id.len()
+            + 128;
+        let mut out = String::with_capacity(cap);
+        out.push_str("d=");
+        push_url_encoded(&mut out, &self.d);
+        out.push_str("&d_sign=");
+        push_url_encoded(&mut out, &self.d_sign);
+        out.push_str("&pd=");
+        push_url_encoded(&mut out, &self.pd);
+        out.push_str("&pd_sign=");
+        push_url_encoded(&mut out, &self.pd_sign);
+        out.push_str("&ref=");
+        push_url_encoded(&mut out, &self.r#ref);
+        out.push_str("&ref_sign=");
+        push_url_encoded(&mut out, &self.ref_sign);
+        out.push_str("&bad_user=false&cdn_is_working=true&type=");
+        push_url_encoded(&mut out, &self.media_type);
+        out.push_str("&hash=");
+        push_url_encoded(&mut out, &self.hash);
+        out.push_str("&id=");
+        push_url_encoded(&mut out, &self.id);
+        out
     }
 }
 
@@ -510,20 +613,40 @@ fn parse_url_video_info(page_url: &str) -> Option<(&str, &str, &str)> {
         .and_then(|i| page_url[i + 3..].find('/').map(|j| i + 3 + j))
         .unwrap_or(0);
     let path = page_url[path_start..].split(['?', '#']).next()?;
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    for win in segments.windows(3) {
-        let [kind, id, hash] = [win[0], win[1], win[2]];
-        let is_kind = kind.eq_ignore_ascii_case("video")
-            || kind.eq_ignore_ascii_case("seria")
-            || kind.eq_ignore_ascii_case("serial");
-        let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-        let is_hash = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+    let mut prev2 = "";
+    let mut prev1 = "";
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let is_kind = prev2.eq_ignore_ascii_case("video")
+            || prev2.eq_ignore_ascii_case("seria")
+            || prev2.eq_ignore_ascii_case("serial");
+        let is_id = !prev1.is_empty() && prev1.bytes().all(|b| b.is_ascii_digit());
+        let is_hash = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric());
         if is_kind && is_id && is_hash {
-            return Some((kind, id, hash));
+            return Some((prev2, prev1, seg));
         }
+        prev2 = prev1;
+        prev1 = seg;
     }
     None
 }
+
+const B64_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        lut[(b'A' + i) as usize] = i;
+        lut[(b'a' + i) as usize] = 26 + i;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        lut[(b'0' + d) as usize] = 52 + d;
+        d += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut
+};
 
 /// Decodes a Kodik `/ftor` link (either plaintext `//...` or Caesar-shifted base64 `.m3u8`).
 #[must_use]
@@ -532,16 +655,16 @@ pub fn decode_ftor_link(src: &str) -> Option<String> {
         return normalize_protocol(src);
     }
 
-    for shift in 1..=25u8 {
-        let shifted = shift_ascii_letters(src, shift);
-        let Some(bytes) = decode_base64(&shifted) else {
+    let mut buf = Vec::with_capacity((src.len() * 3) / 4);
+    for shift in [0u8, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25] {
+        buf.clear();
+        if !decode_shifted_base64_into(src.as_bytes(), shift, &mut buf) {
             continue;
-        };
-        let Ok(plain) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if plain.contains(".m3u8") && (plain.starts_with("//") || plain.starts_with("http")) {
-            return normalize_protocol(plain);
+        }
+        if let Ok(plain) = std::str::from_utf8(&buf) {
+            if plain.contains(".m3u8") && (plain.starts_with("//") || plain.starts_with("http")) {
+                return normalize_protocol(plain);
+            }
         }
     }
     None
@@ -558,6 +681,37 @@ fn normalize_protocol(url: &str) -> Option<String> {
     }
 }
 
+fn decode_shifted_base64_into(input: &[u8], by: u8, out: &mut Vec<u8>) -> bool {
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for &raw_b in input {
+        if raw_b == b'=' {
+            break;
+        }
+        let shifted = match raw_b {
+            b'A'..=b'Z' => b'A' + (raw_b - b'A' + by) % 26,
+            b'a'..=b'z' => b'a' + (raw_b - b'a' + by) % 26,
+            _ => raw_b,
+        };
+        let val = B64_LUT[shifted as usize];
+        if val == 0xFF {
+            return false;
+        }
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+            if out.len() == 4 && !(out.starts_with(b"//") || out.starts_with(b"http")) {
+                return false;
+            }
+        }
+    }
+    !out.is_empty()
+}
+
+#[cfg(test)]
 fn shift_ascii_letters(input: &str, by: u8) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -569,27 +723,6 @@ fn shift_ascii_letters(input: &str, by: u8) -> String {
         out.push(next as char);
     }
     out
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
-
-    for b in input.bytes() {
-        if b == b'=' {
-            break;
-        }
-        let val = TABLE.iter().position(|&c| c == b)? as u32;
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[derive(Deserialize)]
@@ -610,7 +743,7 @@ pub fn pick_ftor_stream(
     preferred_quality: VideoQuality,
     referer: &str,
 ) -> Result<ResolvedStream, NetError> {
-    let parsed: FtorResponse<'_> = serde_json::from_slice(json_bytes)?;
+    let parsed: FtorResponse<'_> = sonic_rs::from_slice(json_bytes)?;
     let order: [(VideoQuality, &str); 3] = match preferred_quality {
         VideoQuality::Q1080 => [
             (VideoQuality::Q1080, "1080"),
@@ -801,5 +934,73 @@ mod tests {
         // SSRF 127.0.0.1 must be rejected even if requested directly at Q480 if Q720 wasn't there.
         let ssrf_json = br#"{"links":{"480":[{"src":"//127.0.0.1/evil.m3u8"}]}}"#;
         assert!(pick_ftor_stream(ssrf_json, VideoQuality::Q480, "https://kodikplayer.com/").is_err());
+    }
+
+    #[test]
+    fn merges_duplicate_translation_ids_and_preserves_all_episode_links() {
+        let json = br#"{
+          "results": [
+            {
+              "translation": { "id": 610, "title": "Kodik" },
+              "episodes_count": 1,
+              "seasons": {
+                "1": {
+                  "episodes": {
+                    "1": "//kodik.info/seria/1001/old/720p"
+                  }
+                }
+              }
+            },
+            {
+              "translation": { "id": 610, "title": "AniDUB" },
+              "episodes_count": 2,
+              "seasons": {
+                "1": {
+                  "episodes": {
+                    "1": "//kodik.info/seria/2001/new/720p",
+                    "2": "//kodik.info/seria/2002/new/720p"
+                  }
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let list = decode_kodik_search(json).expect("decode merged kodik");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].option.id, "610");
+        assert_eq!(list[0].option.title, "AniDUB");
+        assert_eq!(list[0].option.episodes_count, 2);
+        assert_eq!(list[0].episodes.numbers.as_slice(), &[1, 2]);
+        assert_eq!(
+            list[0].episode_links,
+            vec![
+                (1, Box::from("//kodik.info/seria/2001/new/720p")),
+                (2, Box::from("//kodik.info/seria/2002/new/720p")),
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_movie_link_when_seasons_object_is_empty() {
+        let json = br#"{
+          "results": [
+            {
+              "link": " //kodik.info/video/999/hash/720p ",
+              "translation": { "id": 777, "title": "Studio" },
+              "episodes_count": 1,
+              "seasons": {}
+            }
+          ]
+        }"#;
+
+        let list = decode_kodik_search(json).expect("decode movie fallback");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].episodes.numbers.as_slice(), &[1]);
+        assert_eq!(list[0].episodes.titles[0], "Фильм");
+        assert_eq!(
+            list[0].episode_links,
+            vec![(1, Box::from("//kodik.info/video/999/hash/720p"))]
+        );
     }
 }

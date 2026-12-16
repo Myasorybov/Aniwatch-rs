@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use flate2::read::GzDecoder;
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -97,7 +97,7 @@ impl DatasetClient {
             return Ok(DatasetFetchResult::Unchanged);
         }
 
-        let manifest: DatasetManifest = serde_json::from_slice(&manifest_bytes)?;
+        let manifest: DatasetManifest = sonic_rs::from_slice(&manifest_bytes)?;
         if manifest.built_at.is_empty() {
             return Err(NetError::Decode(SmolStr::new_static(
                 "dataset manifest missing builtAt",
@@ -125,14 +125,21 @@ impl DatasetClient {
             self.get_bytes_with_etag(&map_url, None, MAX_COMPRESSED_DATASET_BYTES, cancel),
         )?;
 
-        verify_sha256(&titles_gz, &titles_ref.sha256)?;
-        verify_sha256(&map_gz, &map_ref.sha256)?;
+        let titles_sha = titles_ref.sha256.clone();
+        let map_sha = map_ref.sha256.clone();
+        let (titles, mal_map) = tokio::task::spawn_blocking(move || -> Result<_, NetError> {
+            verify_sha256(&titles_gz, &titles_sha)?;
+            verify_sha256(&map_gz, &map_sha)?;
 
-        let titles_json = gunzip_limited(&titles_gz, MAX_DECOMPRESSED_DATASET_BYTES)?;
-        let map_json = gunzip_limited(&map_gz, MAX_DECOMPRESSED_DATASET_BYTES)?;
+            let titles_json = gunzip_limited(&titles_gz, MAX_DECOMPRESSED_DATASET_BYTES)?;
+            let map_json = gunzip_limited(&map_gz, MAX_DECOMPRESSED_DATASET_BYTES)?;
 
-        let titles = decode_titles_json(&titles_json)?;
-        let mal_map = decode_map_json(&map_json)?;
+            let titles = decode_titles_json(&titles_json)?;
+            let mal_map = decode_map_json(&map_json)?;
+            Ok((titles, mal_map))
+        })
+        .await
+        .map_err(|_| NetError::Cancelled)??;
 
         Ok(DatasetFetchResult::Updated {
             etag,
@@ -161,7 +168,7 @@ impl DatasetClient {
                         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
                     }
                 }
-                let mut resp = req.send().await?;
+                let resp = req.send().await?;
                 let status = resp.status();
                 if status == StatusCode::NOT_MODIFIED {
                     return Ok((status, None, Bytes::new()));
@@ -179,42 +186,27 @@ impl DatasetClient {
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim().into());
 
-                if let Some(len) = resp.content_length() {
-                    if len as usize > max_bytes {
-                        return Err(NetError::ResponseTooLarge { limit: max_bytes });
-                    }
-                }
-
-                let cap = resp
-                    .content_length()
-                    .and_then(|l| usize::try_from(l).ok())
-                    .map_or(8192, |l| l.min(max_bytes));
-                let mut buf = BytesMut::with_capacity(cap);
-                while let Some(chunk) = resp.chunk().await? {
-                    if buf.len().saturating_add(chunk.len()) > max_bytes {
-                        return Err(NetError::ResponseTooLarge { limit: max_bytes });
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-
-                Ok((status, etag, buf.freeze()))
+                let bytes = NetClient::read_response_limited(resp, max_bytes).await?;
+                Ok((status, etag, bytes))
             })
             .await
     }
 }
 
-/// Verifies lowercase hex SHA-256 of `bytes` against `expected_hex`.
+/// Verifies hex SHA-256 of `bytes` against `expected_hex` (64 hex chars, zero heap allocs).
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), NetError> {
-    if expected_hex.is_empty() {
-        return Ok(());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let expected = expected_hex.trim();
+    if expected.len() != 64 {
+        return Err(NetError::IntegrityMismatch("dataset sha256 missing or invalid length"));
     }
     let digest = Sha256::digest(bytes);
-    let mut actual = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut actual, "{b:02x}");
+    let mut actual = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        actual[i * 2] = HEX[(b >> 4) as usize];
+        actual[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
-    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    if actual.eq_ignore_ascii_case(expected.as_bytes()) {
         Ok(())
     } else {
         Err(NetError::IntegrityMismatch("dataset sha256 mismatch"))
@@ -250,7 +242,7 @@ pub fn decode_titles_json(json_bytes: &[u8]) -> Result<Vec<(u32, SmolStr)>, NetE
         russian: Option<Cow<'a, str>>,
     }
 
-    let parsed: Payload<'_> = serde_json::from_slice(json_bytes)?;
+    let parsed: Payload<'_> = sonic_rs::from_slice(json_bytes)?;
     let mut out = Vec::with_capacity(parsed.titles.len());
     for row in parsed.titles {
         if let Some(raw_ru) = row.russian {
@@ -271,7 +263,7 @@ pub fn decode_map_json(json_bytes: &[u8]) -> Result<Vec<(u32, u32)>, NetError> {
         pairs: Vec<[u32; 2]>,
     }
 
-    let parsed: Payload = serde_json::from_slice(json_bytes)?;
+    let parsed: Payload = sonic_rs::from_slice(json_bytes)?;
     let mut out = Vec::with_capacity(parsed.pairs.len());
     for [mal_id, anilist_id] in parsed.pairs {
         if mal_id > 0 && anilist_id > 0 {

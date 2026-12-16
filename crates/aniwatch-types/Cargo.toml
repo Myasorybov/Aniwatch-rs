@@ -16,3 +16,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+criterion.workspace = true
+dhat.workspace = true
+
+[[bench]]
+name = "viewport_and_soa"
+harness = false

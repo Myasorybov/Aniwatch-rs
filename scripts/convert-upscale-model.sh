@@ -4,8 +4,8 @@ set -euo pipefail
 # Converts an FP16 ONNX super-resolution model (e.g. 2x_Adore_renarchi_fp16.onnx)
 # to FP16-storage NCNN (.ncnn.param + .ncnn.bin) using CPU-only PyTorch + pnnx + ncnnoptimize.
 
-INPUT_ONNX="${1:-/home/ivan/Загрузки/2x_Adore_renarchi_fp16.onnx}"
-OUT_DIR="${2:-/home/ivan/.local/share/aniwatch/models}"
+INPUT_ONNX="${1:-${HOME}/Downloads/2x_Adore_renarchi_fp16.onnx}"
+OUT_DIR="${2:-${XDG_DATA_HOME:-$HOME/.local/share}/aniwatch/models}"
 MODEL_NAME="${3:-2x_adore_renarchi_fp16}"
 
 if [[ ! -f "$INPUT_ONNX" ]]; then

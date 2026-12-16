@@ -108,6 +108,31 @@ pub struct CharacterCard {
     pub image_url: Option<SafeImageUrl>,
 }
 
+/// User comment from a Shikimori anime discussion topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShikimoriComment {
+    pub id: u64,
+    pub author: SmolStr,
+    pub avatar_url: Option<SafeImageUrl>,
+    pub body: Box<str>,
+    pub created_at_sec: i64,
+    pub is_offtopic: bool,
+    pub is_summary: bool,
+    pub has_spoiler: bool,
+}
+
+/// Paginated Shikimori comments response for a media item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShikimoriCommentsPage {
+    pub media_id: MediaId,
+    pub mal_id: Option<MalId>,
+    pub topic_id: Option<u32>,
+    pub page: u16,
+    pub desc: bool,
+    pub has_more: bool,
+    pub comments: Box<[ShikimoriComment]>,
+}
+
 /// Full media details loaded on demand when opening a title page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaDetail {
@@ -143,6 +168,16 @@ pub struct AiringEntry {
     pub airing_at_sec: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CatalogSort {
+    #[default]
+    Popularity = 0,
+    Score = 1,
+    Trending = 2,
+    Newest = 3,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchFilter {
     pub query: SmolStr,
@@ -151,7 +186,10 @@ pub struct SearchFilter {
     pub year: Option<u16>,
     pub genres: SmallVec<[SmolStr; 4]>,
     pub page: u16,
+    #[serde(default)]
+    pub sort: CatalogSort,
 }
 
+const _: () = assert!(std::mem::size_of::<CatalogSort>() == 1);
 const _: () = assert!(std::mem::size_of::<ImageKey>() <= 8);
 const _: () = assert!(std::mem::size_of::<MediaCard>() <= 112);

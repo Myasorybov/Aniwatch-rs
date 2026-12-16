@@ -1,790 +1,546 @@
 use aniwatch_core::CoreCommand;
 use aniwatch_net::{ProxyMode as NetProxyMode, ProxySettings};
-use aniwatch_store::{BlobStats, StoredProxyMode};
-use aniwatch_types::{AppSettings, CatalogSource, NetHealth, ProxyDiagnostics, ThemeSkin};
-use gpui::prelude::FluentBuilder;
-use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+use aniwatch_store::{BlobStats, DatasetStats, StoredProxyMode};
+use aniwatch_types::{
+    AccountSyncSummary, AppSettings, AuthStatus, CatalogSource, ConnectAccountRequest, NetHealth,
+    OAuthProvider, OAuthToken, PlayerUpscaleMode, ProxyDiagnostics, ThemeSkin,
 };
+use rust_glass::prelude::*;
 
+use crate::image_cache::L1ImageCache;
+use crate::player::{anime4k_shaders_installed, upscale_mode_label};
 use crate::runtime::CoreBridge;
-use crate::theme::Theme;
+use crate::theme::{ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::upscaler::UpscalerStatus;
 
-#[derive(Clone, Copy, Debug)]
-pub struct ThemeSelected(pub ThemeSkin);
+const SKIN_LABELS: [&str; 3] = ["AMOLED", "Тёмная", "Светлая"];
+const SOURCE_LABELS: [&str; 3] = ["Авто", "Shikimori", "AniList"];
+const PROXY_LABELS: [&str; 4] = ["Выкл", "Система", "HTTP", "SOCKS5"];
+const UPSCALE_MODES: [PlayerUpscaleMode; 5] = [
+    PlayerUpscaleMode::Off,
+    PlayerUpscaleMode::HighQuality,
+    PlayerUpscaleMode::Anime4kFast,
+    PlayerUpscaleMode::Anime4kQuality,
+    PlayerUpscaleMode::Anime4kDenoise,
+];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyMode {
-    None,
-    System,
-    Http,
-    Socks5,
-}
-
-/// Exact Animori 3-Column Settings screen (`settings.png`) with Proxy Diagnostics.
 pub struct SettingsView {
-    bridge: CoreBridge,
-    theme_skin: ThemeSkin,
-    theme: Theme,
-    settings: AppSettings,
-    blob_stats: BlobStats,
-    collection_count: usize,
-    net_health: NetHealth,
-    proxy_mode: ProxyMode,
-    proxy_url: String,
-    proxy_url_display: SharedString,
-    diagnostics: Option<ProxyDiagnostics>,
-    testing_proxy: bool,
-    focus_handle: FocusHandle,
+    pub(super) theme_skin: ThemeSkin,
+    pub(super) glass_tint: f32,
+    pub(super) reduce_transparency: bool,
+    pub(super) settings: AppSettings,
+    pub(super) blob_stats: BlobStats,
+    pub(super) dataset_stats: DatasetStats,
+    pub(super) net_health: NetHealth,
+    pub(super) proxy_mode: StoredProxyMode,
+    pub(super) proxy_url: String,
+    pub(super) diagnostics: Option<ProxyDiagnostics>,
+    pub(super) testing_proxy: bool,
+    pub(super) auth_status: AuthStatus,
+    pub(super) anilist_token: String,
+    pub(super) shikimori_token: String,
+    pub(super) last_sync: Option<AccountSyncSummary>,
+    pub(super) auth_error: Option<String>,
+    pub(super) shaders_installed: bool,
 }
-
-impl EventEmitter<ThemeSelected> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(
-        bridge: CoreBridge,
-        theme_skin: ThemeSkin,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let settings = bridge.core().get_settings().unwrap_or_default();
+    #[must_use]
+    pub fn new(bridge: &CoreBridge, settings: AppSettings) -> Self {
+        let theme_skin = settings.theme_skin;
         let blob_stats = bridge.core().blob_stats().unwrap_or(BlobStats {
             count: 0,
             total_bytes: 0,
             max_bytes: 0,
         });
-        let collection_count = bridge.core().list_collection().map_or(0, |v| v.len());
+        let dataset_stats = bridge.core().dataset_stats().unwrap_or_default();
         let net_health = bridge.core().net_health();
+        let auth_status = bridge.core().auth_status().unwrap_or_default();
         let stored_proxy = bridge.core().get_proxy_config().ok();
         let (proxy_mode, proxy_url) = match stored_proxy {
-            Some(cfg) => {
-                let m = match cfg.mode {
-                    StoredProxyMode::None => ProxyMode::None,
-                    StoredProxyMode::System => ProxyMode::System,
-                    StoredProxyMode::Http => ProxyMode::Http,
-                    StoredProxyMode::Socks5 => ProxyMode::Socks5,
-                };
-                let u = if cfg.url.is_empty() {
-                    "http://127.0.0.1:8080".to_owned()
-                } else {
-                    cfg.url.to_string()
-                };
-                (m, u)
-            }
-            None => (ProxyMode::None, "http://127.0.0.1:8080".to_owned()),
+            Some(cfg) => (cfg.mode, cfg.url.to_string()),
+            None => (StoredProxyMode::None, String::new()),
         };
 
         Self {
-            bridge,
             theme_skin,
-            theme,
+            glass_tint: Theme::DEFAULT_GLASS_TINT,
+            reduce_transparency: false,
             settings,
             blob_stats,
-            collection_count,
+            dataset_stats,
             net_health,
             proxy_mode,
-            proxy_url_display: SharedString::from(proxy_url.clone()),
             proxy_url,
             diagnostics: None,
             testing_proxy: false,
-            focus_handle: cx.focus_handle(),
+            auth_status,
+            anilist_token: String::new(),
+            shikimori_token: String::new(),
+            last_sync: None,
+            auth_error: None,
+            shaders_installed: anime4k_shaders_installed(),
         }
     }
 
-    pub fn set_theme(&mut self, skin: ThemeSkin, theme: Theme, cx: &mut Context<Self>) {
-        self.theme_skin = skin;
-        self.theme = theme;
-        cx.notify();
-    }
-
-    pub fn set_blob_stats(&mut self, stats: BlobStats, cx: &mut Context<Self>) {
-        self.blob_stats = stats;
-        cx.notify();
-    }
-
-    pub fn set_collection_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.collection_count = count;
-        cx.notify();
-    }
-
-    pub fn set_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+    pub fn apply_settings(&mut self, settings: AppSettings) {
+        self.theme_skin = settings.theme_skin;
         self.settings = settings;
-        cx.notify();
     }
 
-    pub fn set_net_health(&mut self, health: NetHealth, cx: &mut Context<Self>) {
-        if self.net_health != health {
-            self.net_health = health;
-            cx.notify();
-        }
+    pub fn apply_net_health(&mut self, health: NetHealth) {
+        self.net_health = health;
     }
 
-    pub fn set_diagnostics(&mut self, diag: ProxyDiagnostics, cx: &mut Context<Self>) {
+    pub fn apply_cache_cleared(&mut self, stats: BlobStats) {
+        self.blob_stats = stats;
+    }
+
+    pub fn apply_dataset_synced(&mut self, stats: DatasetStats) {
+        self.dataset_stats = stats;
+    }
+
+    pub fn apply_proxy_diagnostics(&mut self, diag: ProxyDiagnostics) {
         self.testing_proxy = false;
         self.diagnostics = Some(diag);
-        cx.notify();
     }
 
-    fn toggle_russian_titles(&mut self, cx: &mut Context<Self>) {
-        self.settings.prefer_russian_titles = !self.settings.prefer_russian_titles;
-        self.bridge
-            .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
-        cx.notify();
+    pub fn apply_auth_status(&mut self, status: AuthStatus) {
+        self.auth_status = status;
+        self.auth_error = None;
     }
 
-    fn toggle_low_bandwidth(&mut self, cx: &mut Context<Self>) {
-        let is_low = self.settings.max_concurrent_images <= 2;
-        if is_low {
-            self.settings.max_concurrent_images = 4;
-            self.settings.cover_cache_budget_mib = 256;
-        } else {
-            self.settings.max_concurrent_images = 2;
-            self.settings.cover_cache_budget_mib = 64;
-        }
-        self.bridge
-            .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
-        cx.notify();
+    pub fn apply_account_synced(&mut self, summary: AccountSyncSummary) {
+        self.last_sync = Some(summary);
+        self.auth_error = None;
     }
 
-    fn toggle_ncnn_upscale(&mut self, cx: &mut Context<Self>) {
-        self.settings.enable_ncnn_upscale = !self.settings.enable_ncnn_upscale;
-        self.bridge.clear_l1_cache(cx);
-        self.bridge
-            .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
-        cx.notify();
+    pub fn apply_error(&mut self, msg: String) {
+        self.testing_proxy = false;
+        self.auth_error = Some(msg);
     }
 
-    fn set_catalog_source(&mut self, source: CatalogSource, cx: &mut Context<Self>) {
-        if self.settings.catalog_source != source {
-            self.settings.catalog_source = source;
-            self.bridge
-                .dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
-            self.bridge.dispatch(CoreCommand::RefreshHome);
-            cx.notify();
-        }
+    fn save_settings(&self, bridge: &CoreBridge) {
+        bridge.dispatch(CoreCommand::UpdateSettings(Box::new(self.settings)));
     }
 
-    fn apply_proxy(&self) {
-        let proxy = match self.proxy_mode {
-            ProxyMode::None => ProxySettings::none(),
-            ProxyMode::System => ProxySettings {
-                mode: NetProxyMode::System,
-                username: None,
-                password: None,
-            },
-            ProxyMode::Http => ProxySettings::http(self.proxy_url.as_str()),
-            ProxyMode::Socks5 => ProxySettings::socks5(self.proxy_url.as_str()),
+    fn apply_proxy(&self, bridge: &CoreBridge) {
+        let raw = self.proxy_url.trim().to_owned();
+        let mode = match self.proxy_mode {
+            StoredProxyMode::None => NetProxyMode::None,
+            StoredProxyMode::System => NetProxyMode::System,
+            StoredProxyMode::Http => NetProxyMode::Http(raw.into_boxed_str()),
+            StoredProxyMode::Socks5 => NetProxyMode::Socks5(raw.into_boxed_str()),
         };
-        self.bridge.dispatch(CoreCommand::UpdateProxy(Box::new(proxy)));
+        bridge.dispatch(CoreCommand::UpdateProxy(Box::new(ProxySettings {
+            mode,
+            username: None,
+            password: None,
+        })));
     }
 
-    fn handle_proxy_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let ctrl_u = event.keystroke.modifiers.control && key == "u";
-        if key == "backspace" {
-            if !self.proxy_url.is_empty() {
-                self.proxy_url.pop();
-                self.proxy_url_display = SharedString::from(self.proxy_url.clone());
-                cx.notify();
-            }
-        } else if key == "escape" || ctrl_u {
-            if !self.proxy_url.is_empty() {
-                self.proxy_url.clear();
-                self.proxy_url_display = SharedString::new_static("");
-                cx.notify();
-            }
-        } else if key == "enter" {
-            self.apply_proxy();
-        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-            if let Some(ch) = &event.keystroke.key_char {
-                if !ch.chars().any(char::is_control) {
-                    self.proxy_url.push_str(ch);
-                    self.proxy_url_display = SharedString::from(self.proxy_url.clone());
-                    cx.notify();
-                }
-            }
-        }
-    }
-}
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        bridge: &CoreBridge,
+        cache: &mut L1ImageCache,
+        pal: ApplePalette,
+    ) -> Option<ThemeSkin> {
+        let mut new_skin = None;
 
-impl Focusable for SettingsView {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
+        ScrollArea::new()
+            .id("settings-scroll")
+            .insets(SPACE_LG, 88.0)
+            .content_width(880.0)
+            .show(ui, |ui| {
+                ui.padded(vec2(SPACE_LG, 0.0), |ui| {
+                    ui.styled_text("Настройки", AppleType::display_md(), pal.ink);
+                    ui.space(SPACE_MD);
 
-impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let proxy_focused = self.focus_handle.is_focused(window);
-        let low_bw = self.settings.max_concurrent_images <= 2;
-        let cache_mib = self.blob_stats.total_bytes as f64 / (1024.0 * 1024.0);
+                    // 1. Оформление
+                    section(ui, "Оформление", |ui| {
+                        SettingsRow::new("Тема интерфейса")
+                            .icon(Icon::Palette, pal.accent)
+                            .show(ui, |ui| {
+                                let mut skin_idx = match self.theme_skin {
+                                    ThemeSkin::Amoled => 0,
+                                    ThemeSkin::Dark => 1,
+                                    ThemeSkin::Light => 2,
+                                };
+                                let prev = skin_idx;
+                                ComboBox::new(&mut skin_idx, &SKIN_LABELS).width(180.0).show(ui);
+                                if skin_idx != prev {
+                                    let picked = match skin_idx {
+                                        1 => ThemeSkin::Dark,
+                                        2 => ThemeSkin::Light,
+                                        _ => ThemeSkin::Amoled,
+                                    };
+                                    self.theme_skin = picked;
+                                    self.settings.theme_skin = picked;
+                                    self.save_settings(bridge);
+                                    new_skin = Some(picked);
+                                }
+                            });
 
-        let skin_cards = [
-            (ThemeSkin::Dark, "◐ Тёмная"),
-            (ThemeSkin::Light, "☀ Светлая"),
-            (ThemeSkin::Amoled, "⬤ AMOLED"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (skin, label))| {
-            let active = self.theme_skin == skin;
-            div()
-                .id(("set-skin", idx))
-                .flex_1()
-                .py(px(10.0))
-                .px(px(8.0))
-                .rounded(px(12.0))
-                .bg(if active {
-                    theme.accent_soft
-                } else {
-                    theme.panel_2
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.accent
-                } else {
-                    theme.line_soft
-                })
-                .text_xs()
-                .text_color(theme.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |_this, _ev, _win, cx| {
-                    cx.emit(ThemeSelected(skin));
-                }))
-                .child(label)
-        });
+                        SettingsRow::new("Плотность Liquid Glass")
+                            .icon(Icon::Drop, pal.accent)
+                            .show(ui, |ui| {
+                                ui.add(Slider::new(&mut self.glass_tint, 0.0..=1.0).width(180.0));
+                            });
 
-        let source_pills = [
-            (CatalogSource::Auto, "Авто"),
-            (CatalogSource::Shikimori, "Shikimori"),
-            (CatalogSource::AniList, "AniList"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (src, label))| {
-            let active = self.settings.catalog_source == src;
-            div()
-                .id(("set-src", idx))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(999.0))
-                .bg(if active {
-                    theme.accent_soft
-                } else {
-                    theme.panel_2
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.accent
-                } else {
-                    theme.line_soft
-                })
-                .text_xs()
-                .text_color(theme.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.set_catalog_source(src, cx);
-                }))
-                .child(label)
-        });
+                        SettingsRow::new("Уменьшить прозрачность")
+                            .icon(Icon::Eye, pal.ink_muted)
+                            .show(ui, |ui| {
+                                ui.add(Toggle::new(&mut self.reduce_transparency));
+                            });
 
-        let proxy_modes = [
-            (ProxyMode::None, "Выкл"),
-            (ProxyMode::System, "Системный"),
-            (ProxyMode::Http, "HTTP"),
-            (ProxyMode::Socks5, "SOCKS5"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mode, label))| {
-            let active = self.proxy_mode == mode;
-            div()
-                .id(("proxy-mode", idx))
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(999.0))
-                .cursor_pointer()
-                .bg(if active {
-                    theme.accent_soft
-                } else {
-                    theme.panel_2
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.accent
-                } else {
-                    theme.line_soft
-                })
-                .text_xs()
-                .text_color(theme.text)
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.proxy_mode = mode;
-                    cx.notify();
-                }))
-                .child(label)
-        });
+                        SettingsRow::new("Русские названия аниме")
+                            .icon(Icon::Info, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.settings.prefer_russian_titles;
+                                ui.add(Toggle::new(&mut self.settings.prefer_russian_titles));
+                                if self.settings.prefer_russian_titles != prev {
+                                    self.save_settings(bridge);
+                                }
+                            });
+                    });
 
-        // Column 1: Оформление + Прокси
-        let col_1 = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(div().text_sm().text_color(theme.text).child("Оформление"))
-                    .child(div().flex().gap(px(8.0)).children(skin_cards))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.dim)
-                                    .child("Русские названия (animori-data)"),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-ru-titles")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.accent_soft)
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.toggle_russian_titles(cx);
-                                    }))
-                                    .child(if self.settings.prefer_russian_titles {
-                                        "ВКЛ"
-                                    } else {
-                                        "ВЫКЛ"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.dim)
-                                    .child("Экономия трафика (2 потока)"),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-low-bw")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.accent_soft)
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.toggle_low_bandwidth(cx);
-                                    }))
-                                    .child(if low_bw { "ВКЛ" } else { "ВЫКЛ" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.dim)
-                                            .child("Апскейлинг обложек 2× (NCNN)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.faint)
-                                            .child(match self.bridge.upscaler_status() {
-                                                UpscalerStatus::Vulkan => "Vulkan GPU",
-                                                UpscalerStatus::Cpu => "CPU",
-                                                UpscalerStatus::Unavailable => "Модель не найдена",
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-ncnn-upscale")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.accent_soft)
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.toggle_ncnn_upscale(cx);
-                                    }))
-                                    .child(if self.settings.enable_ncnn_upscale {
-                                        "ВКЛ"
-                                    } else {
-                                        "ВЫКЛ"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.dim)
-                                    .child("Источник каталога"),
-                            )
-                            .child(div().flex().gap(px(6.0)).children(source_pills)),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(div().text_sm().text_color(theme.text).child("Прокси"))
-                    .child(div().flex().flex_wrap().gap(px(6.0)).children(proxy_modes))
-                    .child(
-                        div()
-                            .id("proxy-url-input")
-                            .track_focus(&self.focus_handle)
-                            .on_click(cx.listener(|this, _ev, window, _cx| {
-                                window.focus(&this.focus_handle);
-                            }))
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
-                                this.handle_proxy_key(ev, cx);
-                            }))
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(999.0))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(if proxy_focused {
-                                theme.accent
-                            } else {
-                                theme.line_soft
-                            })
-                            .cursor_text()
-                            .text_xs()
-                            .text_color(theme.text)
-                            .child(self.proxy_url_display.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("proxy-apply")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.accent)
-                                    .text_xs()
-                                    .text_color(theme.on_accent)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, _cx| {
-                                        this.apply_proxy();
-                                    }))
-                                    .child("Применить"),
-                            )
-                            .child(
-                                div()
-                                    .id("proxy-test-btn")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.panel_2)
-                                    .border_1()
-                                    .border_color(theme.line_soft)
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.testing_proxy = true;
-                                        this.bridge.dispatch(CoreCommand::TestProxy);
-                                        cx.notify();
-                                    }))
-                                    .child(if self.testing_proxy {
-                                        "Проверка..."
-                                    } else {
-                                        "Проверить сейчас"
-                                    }),
-                            ),
-                    )
-                    .when_some(self.diagnostics.as_ref(), |el, diag| {
-                        let probe_rows = diag.probes.iter().map(|p| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(if p.ok { theme.good } else { theme.bad })
-                                        .child(SharedString::from(format!(
-                                            "{} {}",
-                                            if p.ok { "✓" } else { "✗" },
-                                            p.name
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme.dim)
-                                        .child(format!("{} ms · {}", p.latency_ms, p.detail)),
-                                )
-                        });
-                        el.child(
-                            div()
-                                .pt(px(4.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .children(probe_rows),
-                        )
-                    }),
-            );
+                    ui.space(SPACE_MD);
 
-        // Column 2: Данные + О программе
-        let col_2 = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(div().text_sm().text_color(theme.text).child("Данные"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child(format!("Записей в списке: {}", self.collection_count)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child(format!("Постеров сохранено: {}", self.blob_stats.count)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child(format!("Занято на диске: {cache_mib:.2} MiB")),
-                    )
-                    .child(
-                        div()
-                            .pt(px(4.0))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("settings-clear-cache")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.panel_2)
-                                    .border_1()
-                                    .border_color(theme.line_soft)
-                                    .text_xs()
-                                    .text_color(theme.bad)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.bridge.clear_l1_cache(cx);
-                                        this.bridge.dispatch(CoreCommand::ClearCache);
-                                    }))
-                                    .child("Очистить кэш"),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-sync-dataset")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.accent_soft)
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, _cx| {
-                                        this.bridge.dispatch(CoreCommand::SyncDataset);
-                                    }))
-                                    .child("Обновить датасет названий"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_sm().text_color(theme.text).child("О программе"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child("Aniwatch-rs v0.1.0"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.faint)
-                            .child("Стек: Rust + GPUI 0.2.2 + SQLite WAL + animori-data"),
-                    ),
-            );
+                    // 2. Плеер и апскейлинг
+                    section(ui, "Плеер и апскейлинг", |ui| {
+                        SettingsRow::new("Апскейлер видео (libmpv / Anime4K)")
+                            .icon(Icon::Play, pal.accent)
+                            .show(ui, |ui| {
+                                let labels: [&str; 5] = [
+                                    upscale_mode_label(UPSCALE_MODES[0]),
+                                    upscale_mode_label(UPSCALE_MODES[1]),
+                                    upscale_mode_label(UPSCALE_MODES[2]),
+                                    upscale_mode_label(UPSCALE_MODES[3]),
+                                    upscale_mode_label(UPSCALE_MODES[4]),
+                                ];
+                                let mut idx = UPSCALE_MODES
+                                    .iter()
+                                    .position(|&m| m == self.settings.player_upscale)
+                                    .unwrap_or(0);
+                                let prev = idx;
+                                ComboBox::new(&mut idx, &labels).width(180.0).show(ui);
+                                if idx != prev {
+                                    self.settings.player_upscale = UPSCALE_MODES[idx];
+                                    self.save_settings(bridge);
+                                }
+                            });
 
-        // Column 3: Сеть и доступность
-        let active_src_label = match self.net_health.active_source {
-            CatalogSource::Auto => "Авто",
-            CatalogSource::AniList => "AniList",
-            CatalogSource::Shikimori => "Shikimori",
-        };
-        let col_3 = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(theme.panel)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.text)
-                            .child("Сеть и доступность"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if self.net_health.online {
-                                theme.good
-                            } else {
-                                theme.bad
-                            })
-                            .child(if self.net_health.online {
-                                "Интернет: подключено"
-                            } else {
-                                "Интернет: офлайн"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if self.net_health.anilist_blocked {
-                                theme.warn
-                            } else {
-                                theme.dim
-                            })
-                            .child(if self.net_health.anilist_blocked {
-                                "AniList: заблокирован / таймаут (активен фоллбэк)"
-                            } else {
-                                "AniList: доступен"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child(format!("Активный источник: {active_src_label}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.dim)
-                            .child(format!(
-                                "Лимит 429: {} ({}s) · Активных запросов: {}",
-                                if self.net_health.anilist_rate_limited {
-                                    "да"
+                        SettingsRow::new("Автопропуск опенинга")
+                            .icon(Icon::Forward, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.settings.auto_skip_opening;
+                                ui.add(Toggle::new(&mut self.settings.auto_skip_opening));
+                                if self.settings.auto_skip_opening != prev {
+                                    self.save_settings(bridge);
+                                }
+                            });
+
+                        let ncnn_label = match bridge.upscaler_status() {
+                            UpscalerStatus::Vulkan => "2× NCNN апскейл обложек (Vulkan)",
+                            UpscalerStatus::Cpu => "2× NCNN апскейл обложек (CPU)",
+                            UpscalerStatus::Unavailable => "2× NCNN апскейл обложек (модель не найдена)",
+                        };
+                        SettingsRow::new(ncnn_label)
+                            .icon(Icon::Photo, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.settings.enable_ncnn_upscale;
+                                ui.add(Toggle::new(&mut self.settings.enable_ncnn_upscale));
+                                if self.settings.enable_ncnn_upscale != prev {
+                                    self.save_settings(bridge);
+                                }
+                            });
+
+                        let shader_note = if self.shaders_installed {
+                            "Шейдеры Anime4K установлены в ~/.local/share/aniwatch/shaders"
+                        } else {
+                            "Шейдеры Anime4K не найдены — используется встроенный GPU ewa_lanczossharp"
+                        };
+                        ui.caption(shader_note);
+                    });
+
+                    ui.space(SPACE_MD);
+
+                    // 3. Каталог и сеть
+                    section(ui, "Каталог и сеть", |ui| {
+                        SettingsRow::new("Источник каталога")
+                            .icon(Icon::Grid, pal.accent)
+                            .show(ui, |ui| {
+                                let mut src_idx = match self.settings.catalog_source {
+                                    CatalogSource::Auto => 0,
+                                    CatalogSource::Shikimori => 1,
+                                    CatalogSource::AniList => 2,
+                                };
+                                let prev = src_idx;
+                                ComboBox::new(&mut src_idx, &SOURCE_LABELS).width(180.0).show(ui);
+                                if src_idx != prev {
+                                    self.settings.catalog_source = match src_idx {
+                                        1 => CatalogSource::Shikimori,
+                                        2 => CatalogSource::AniList,
+                                        _ => CatalogSource::Auto,
+                                    };
+                                    self.save_settings(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Цензура контента (скрывать 18+ / Хентай)")
+                            .icon(Icon::Eye, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.settings.censorship_enabled;
+                                ui.add(Toggle::new(&mut self.settings.censorship_enabled));
+                                if self.settings.censorship_enabled != prev {
+                                    self.save_settings(bridge);
+                                }
+                            });
+                        ui.caption("По умолчанию включено. Отключите, чтобы показывать 18+ и Хентай в каталоге, поиске, на главной и в календаре.");
+
+                        let health_text = if !self.net_health.online {
+                            "Сеть: Офлайн"
+                        } else if self.net_health.anilist_blocked {
+                            "Сеть: AniList заблокирован (активен Shikimori)"
+                        } else {
+                            "Сеть: Подключено"
+                        };
+                        SettingsRow::new(health_text)
+                            .icon(Icon::Wifi, if self.net_health.online { pal.green } else { pal.red })
+                            .show(ui, |ui| {
+                                if self.net_health.anilist_blocked
+                                    && ui.add(Button::new("Сбросить блокировку").small()).clicked()
+                                {
+                                    bridge.dispatch(CoreCommand::ResetAniListCircuitBreaker);
+                                }
+                            });
+
+                        SettingsRow::new("Режим прокси")
+                            .icon(Icon::Sliders, pal.accent)
+                            .show(ui, |ui| {
+                                let mut p_idx = match self.proxy_mode {
+                                    StoredProxyMode::None => 0,
+                                    StoredProxyMode::System => 1,
+                                    StoredProxyMode::Http => 2,
+                                    StoredProxyMode::Socks5 => 3,
+                                };
+                                let prev = p_idx;
+                                ComboBox::new(&mut p_idx, &PROXY_LABELS).width(180.0).show(ui);
+                                if p_idx != prev {
+                                    self.proxy_mode = match p_idx {
+                                        1 => StoredProxyMode::System,
+                                        2 => StoredProxyMode::Http,
+                                        3 => StoredProxyMode::Socks5,
+                                        _ => StoredProxyMode::None,
+                                    };
+                                    if matches!(self.proxy_mode, StoredProxyMode::None | StoredProxyMode::System) {
+                                        self.apply_proxy(bridge);
+                                    }
+                                }
+                            });
+
+                        if matches!(self.proxy_mode, StoredProxyMode::Http | StoredProxyMode::Socks5) {
+                            ui.space(SPACE_XS);
+                            ui.horizontal(|ui| {
+                                ui.spacing = SPACE_SM;
+                                ui.add(
+                                    TextEdit::new(&mut self.proxy_url)
+                                        .hint("http://127.0.0.1:8080 или socks5h://127.0.0.1:1080")
+                                        .width(360.0),
+                                );
+                                if ui.prominent_button("Применить").clicked() {
+                                    self.apply_proxy(bridge);
+                                }
+                                if ui.button("Проверить").clicked() {
+                                    self.testing_proxy = true;
+                                    bridge.dispatch(CoreCommand::TestProxy);
+                                }
+                            });
+                        }
+
+                        if self.testing_proxy {
+                            ui.space(SPACE_XS);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.space(SPACE_XS);
+                                ui.caption("Проверка доступности сервисов…");
+                            });
+                        } else if let Some(ref diag) = self.diagnostics {
+                            ui.space(SPACE_XS);
+                            for probe in &diag.probes {
+                                let msg = if probe.ok {
+                                    format!("{}: OK ({} мс)", probe.name, probe.latency_ms)
                                 } else {
-                                    "нет"
-                                },
-                                self.net_health.retry_after_secs,
-                                self.net_health.in_flight
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("settings-reset-cb")
-                            .mt(px(4.0))
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(theme.panel_2)
-                            .border_1()
-                            .border_color(theme.line_soft)
-                            .text_xs()
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, _cx| {
-                                this.bridge
-                                    .dispatch(CoreCommand::ResetAniListCircuitBreaker);
-                            }))
-                            .child("Сбросить блокировку AniList"),
-                    ),
-            );
+                                    format!("{}: Ошибка", probe.name)
+                                };
+                                ui.caption(&msg);
+                            }
+                        }
+                    });
 
-        div()
-            .size_full()
-            .min_h_0()
-            .p(px(18.0))
-            .flex()
-            .gap(px(14.0))
-            .overflow_hidden()
-            .child(col_1)
-            .child(col_2)
-            .child(col_3)
+                    ui.space(SPACE_MD);
+
+                    // 4. Аккаунты (AniList & Shikimori)
+                    section(ui, "Синхронизация аккаунтов", |ui| {
+                        let al_title = match &self.auth_status.anilist {
+                            Some(acc) => format!("AniList: {}", acc.username),
+                            None => "AniList: не подключён".to_owned(),
+                        };
+                        ui.styled_text(&al_title, AppleType::caption_strong(), pal.ink);
+                        ui.space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing = SPACE_SM;
+                            if self.auth_status.anilist.is_some() {
+                                if ui.prominent_button("Синхронизировать").clicked() {
+                                    bridge.dispatch(CoreCommand::SyncAccount(OAuthProvider::AniList));
+                                }
+                                if ui
+                                    .add(Button::new("Отключить").tinted(pal.red))
+                                    .clicked()
+                                {
+                                    bridge.dispatch(CoreCommand::DisconnectAccount(
+                                        OAuthProvider::AniList,
+                                    ));
+                                }
+                            } else {
+                                ui.add(
+                                    TextEdit::new(&mut self.anilist_token)
+                                        .hint("AniList OAuth токен…")
+                                        .password()
+                                        .width(340.0),
+                                );
+                                if ui.prominent_button("Подключить").clicked() {
+                                    let tok = self.anilist_token.trim().to_owned();
+                                    if let Ok(token) = OAuthToken::try_from(tok) {
+                                        bridge.dispatch(CoreCommand::ConnectAccount(Box::new(
+                                            ConnectAccountRequest::AniListToken { token },
+                                        )));
+                                        self.anilist_token.clear();
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.space(SPACE_SM);
+                        ui.separator();
+                        ui.space(SPACE_SM);
+
+                        let sh_title = match &self.auth_status.shikimori {
+                            Some(acc) => format!("Shikimori: {}", acc.username),
+                            None => "Shikimori: не подключён".to_owned(),
+                        };
+                        ui.styled_text(&sh_title, AppleType::caption_strong(), pal.ink);
+                        ui.space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing = SPACE_SM;
+                            if self.auth_status.shikimori.is_some() {
+                                if ui.prominent_button("Синхронизировать").clicked() {
+                                    bridge.dispatch(CoreCommand::SyncAccount(
+                                        OAuthProvider::Shikimori,
+                                    ));
+                                }
+                                if ui
+                                    .add(Button::new("Отключить").tinted(pal.red))
+                                    .clicked()
+                                {
+                                    bridge.dispatch(CoreCommand::DisconnectAccount(
+                                        OAuthProvider::Shikimori,
+                                    ));
+                                }
+                            } else {
+                                ui.add(
+                                    TextEdit::new(&mut self.shikimori_token)
+                                        .hint("Shikimori OAuth токен…")
+                                        .password()
+                                        .width(340.0),
+                                );
+                                if ui.prominent_button("Подключить").clicked() {
+                                    let tok = self.shikimori_token.trim().to_owned();
+                                    if let Ok(token) = OAuthToken::try_from(tok) {
+                                        bridge.dispatch(CoreCommand::ConnectAccount(Box::new(
+                                            ConnectAccountRequest::ShikimoriToken {
+                                                token,
+                                                refresh_token: None,
+                                                expires_at_ms: None,
+                                            },
+                                        )));
+                                        self.shikimori_token.clear();
+                                    }
+                                }
+                            }
+                        });
+
+                        if let Some(ref sync) = self.last_sync {
+                            ui.space(SPACE_XS);
+                            ui.caption(&format!(
+                                "Последняя синхронизация: {} отправлено, {} загружено",
+                                sync.pushed, sync.imported
+                            ));
+                        }
+                        if let Some(ref err) = self.auth_error {
+                            ui.space(SPACE_XS);
+                            ui.styled_text(err, AppleType::caption(), pal.red);
+                        }
+                    });
+
+                    ui.space(SPACE_MD);
+
+                    // 5. Хранилище и кэш
+                    section(ui, "Хранилище и кэш", |ui| {
+                        let used_mb = self.blob_stats.total_bytes as f64 / (1024.0 * 1024.0);
+                        let max_mb = self.blob_stats.max_bytes as f64 / (1024.0 * 1024.0);
+                        let cache_label = format!(
+                            "Дисковый кэш: {} файлов ({used_mb:.1} / {max_mb:.0} МБ)",
+                            self.blob_stats.count
+                        );
+                        SettingsRow::new(&cache_label)
+                            .icon(Icon::Folder, pal.accent)
+                            .show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        Button::new("Очистить кэш")
+                                            .icon(Icon::Trash)
+                                            .small()
+                                            .tinted(pal.red),
+                                    )
+                                    .clicked()
+                                {
+                                    cache.clear(ui.ctx);
+                                    bridge.dispatch(CoreCommand::ClearCache);
+                                }
+                            });
+
+                        SettingsRow::new("База русских названий (animori-data)")
+                            .icon(Icon::Download, pal.accent)
+                            .show(ui, |ui| {
+                                if ui.add(Button::new("Обновить базу").small()).clicked() {
+                                    bridge.dispatch(CoreCommand::SyncDataset);
+                                }
+                            });
+                        let dataset_note = if self.dataset_stats.titles_count > 0 {
+                            let built = self
+                                .dataset_stats
+                                .built_at
+                                .as_deref()
+                                .map(|s| s.get(..10).unwrap_or(s))
+                                .unwrap_or("—");
+                            format!(
+                                "Загружено: {} русских названий, {} связей MAL↔AniList (сборка {})",
+                                self.dataset_stats.titles_count,
+                                self.dataset_stats.pairs_count,
+                                built
+                            )
+                        } else {
+                            "База ещё не загружена — нажмите «Обновить базу» или дождитесь фоновой синхронизации".to_owned()
+                        };
+                        ui.caption(&dataset_note);
+                    });
+
+                    ui.space(SPACE_LG);
+                });
+            });
+
+        new_skin
     }
 }

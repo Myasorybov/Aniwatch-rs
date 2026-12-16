@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use aniwatch_types::{
-    AiringTable, AppSettings, CollectionEntry, CollectionTable, EpisodeNumber, EpisodeTable,
-    HomeSnapshot, ImageId, ImageKey, ImageVariant, MalId, MediaCard, MediaCardTable, MediaFormat,
-    MediaId, NetHealth, SafeImageUrl, Score100, ShelfKind, ShelfSnapshot, UiCommand, UiEvent,
-    ViewportRange, WatchStatus,
+    diff_viewport_into, season_and_year_from_unix_secs, select_spotlight_ids, AiringTable,
+    AppSettings, CollectionEntry, CollectionTable, EpisodeNumber, EpisodeTable, HomeSnapshot,
+    ImageId, ImageKey, ImageVariant, MalId, MediaCard, MediaCardTable, MediaFormat, MediaId,
+    MediaSeason, NetHealth, OAuthToken, SafeImageUrl, Score100, ShelfKind, ShelfSnapshot,
+    UiCommand, UiEvent, ViewportRange, WatchStatus,
 };
 
 #[test]
@@ -207,4 +208,145 @@ fn soa_tables_invariants_filter_and_sort() {
     eps.push(1, "Ep 1".into(), None, None, None, Some(90), Some(180), false, 45, 1440);
     eps.assert_invariants();
     assert_eq!(eps.find_by_number(1), Some(0));
+}
+
+#[test]
+fn oauth_token_validation_and_debug_redaction() {
+    assert!(OAuthToken::try_from("").is_err());
+    assert!(OAuthToken::try_from("   \t  ").is_err());
+    assert!(OAuthToken::try_from("tok\nen").is_err());
+    assert!(OAuthToken::try_from("tok\x7fen").is_err());
+    let oversized = "a".repeat(OAuthToken::MAX_LEN + 1);
+    assert!(OAuthToken::try_from(oversized).is_err());
+
+    let tok = OAuthToken::try_from("  super-secret-bearer-token  ").unwrap();
+    assert_eq!(tok.expose_secret(), "super-secret-bearer-token");
+    let dbg = format!("{tok:?}");
+    assert!(!dbg.contains("super-secret-bearer-token"));
+    assert!(dbg.contains("REDACTED"));
+    assert!(serde_json::from_str::<OAuthToken>("\"\"").is_err());
+}
+
+#[test]
+fn viewport_diff_computes_cancel_visible_and_preload() {
+    let prev = ViewportRange::new(1, 10, 15, 8, 18).unwrap();
+    let next = ViewportRange::new(1, 13, 18, 11, 21).unwrap();
+    let mut cancel = Vec::with_capacity(32);
+    let mut visible = Vec::with_capacity(32);
+    let mut preload = Vec::with_capacity(32);
+    diff_viewport_into(prev, next, &mut cancel, &mut visible, &mut preload);
+
+    assert_eq!(cancel, vec![8, 9, 10]);
+    assert_eq!(visible, vec![15, 16, 17]);
+    assert_eq!(preload, vec![18, 19, 20]);
+}
+
+#[test]
+fn soa_deserialization_rejects_mismatched_column_lengths() {
+    let mut cards = MediaCardTable::new();
+    cards.ids.push(MediaId::try_from(1u32).unwrap());
+    let bad_cards = postcard::to_allocvec(&cards).unwrap();
+    assert!(postcard::from_bytes::<MediaCardTable>(&bad_cards).is_err());
+
+    let mut coll = CollectionTable::new();
+    coll.media_ids.push(MediaId::try_from(1u32).unwrap());
+    let bad_coll = postcard::to_allocvec(&coll).unwrap();
+    assert!(postcard::from_bytes::<CollectionTable>(&bad_coll).is_err());
+
+    let mut airing = AiringTable::new();
+    airing.media_ids.push(MediaId::try_from(1u32).unwrap());
+    let bad_airing = postcard::to_allocvec(&airing).unwrap();
+    assert!(postcard::from_bytes::<AiringTable>(&bad_airing).is_err());
+
+    let mut eps = EpisodeTable::new();
+    eps.numbers.push(1);
+    let bad_eps = postcard::to_allocvec(&eps).unwrap();
+    assert!(postcard::from_bytes::<EpisodeTable>(&bad_eps).is_err());
+}
+
+#[test]
+fn anime_seasons_follow_calendar_quarters() {
+    // 2026-01-15 -> Winter 2026
+    assert_eq!(
+        season_and_year_from_unix_secs(1_768_435_200),
+        (MediaSeason::Winter, 2026)
+    );
+    // 2026-04-15 -> Spring 2026
+    assert_eq!(
+        season_and_year_from_unix_secs(1_776_211_200),
+        (MediaSeason::Spring, 2026)
+    );
+    // 2026-07-15 -> Summer 2026
+    assert_eq!(
+        season_and_year_from_unix_secs(1_784_073_600),
+        (MediaSeason::Summer, 2026)
+    );
+    // 2026-12-16 -> Fall 2026 (must not jump backward to Winter 2026)
+    assert_eq!(
+        season_and_year_from_unix_secs(1_797_379_200),
+        (MediaSeason::Fall, 2026)
+    );
+}
+
+#[test]
+fn spotlight_prioritizes_new_airing_above_six_and_rotates() {
+    let mk = |id: u32, year: u16, score: Option<u8>| MediaCard {
+        id: MediaId::try_from(id).unwrap(),
+        mal_id: None,
+        title: format!("Title {id}").into(),
+        thumb_url: None,
+        cover_url: None,
+        genres: Arc::from([]),
+        episodes: Some(12),
+        year: Some(year),
+        score: score.map(|s| Score100::try_from(s).unwrap()),
+        format: MediaFormat::Tv,
+        watch_status: None,
+    };
+
+    let trending = ShelfSnapshot {
+        kind: ShelfKind::Trending,
+        title: "Trending".into(),
+        cards: MediaCardTable::from_cards([
+            mk(1, 2013, Some(90)),
+            mk(2, 2026, Some(85)),
+        ]),
+        has_more: false,
+    };
+    let airing = ShelfSnapshot {
+        kind: ShelfKind::Airing,
+        title: "Airing".into(),
+        cards: MediaCardTable::from_cards([
+            mk(10, 1999, Some(87)), // old long-runner
+            mk(11, 2026, Some(59)), // below 6.0
+            mk(12, 2026, Some(60)), // exactly 6.0 (not strictly > 6.0)
+            mk(13, 2026, Some(61)),
+            mk(14, 2025, Some(74)),
+            mk(15, 2026, Some(82)),
+            mk(16, 2026, Some(79)),
+        ]),
+        has_more: false,
+    };
+
+    let shelves = [trending, airing];
+
+    // Deterministic order (seed = 0): strictly new airing > 60 first, then older airing > 60, then new trending > 60.
+    let ordered = select_spotlight_ids(&shelves, 2026, 0, &[], 6);
+    assert_eq!(
+        ordered,
+        [13u32, 14, 15, 16, 10, 2]
+            .into_iter()
+            .map(|n| MediaId::try_from(n).unwrap())
+            .collect::<Vec<_>>()
+    );
+
+    // With 4+ items in tier 0 and limit = 2, refresh avoids previously shown IDs and picks different ones.
+    let first_pick = select_spotlight_ids(&shelves, 2026, 0x1234_5678, &[], 2);
+    assert_eq!(first_pick.len(), 2);
+    assert!(first_pick.iter().all(|id| [13, 14, 15, 16].contains(&id.get())));
+
+    let second_pick = select_spotlight_ids(&shelves, 2026, 0x9ABC_DEF0, &first_pick, 2);
+    assert_eq!(second_pick.len(), 2);
+    assert!(second_pick.iter().all(|id| [13, 14, 15, 16].contains(&id.get())));
+    assert!(second_pick.iter().all(|id| !first_pick.contains(id)));
 }

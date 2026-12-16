@@ -1,0 +1,114 @@
+use aniwatch_ffi::{
+    install_panic_hook, AniwatchClient, FfiDownloadEpisodeRequest, FfiDownloadStatus, FfiEvent,
+    FfiImageVariant, FfiProxyMode, FfiThemeSkin, FfiVideoQuality, FfiVideoSourceKind,
+    FfiWatchStatus,
+};
+use tempfile::tempdir;
+
+#[test]
+fn ffi_client_boots_persists_collection_and_streams_events() {
+    install_panic_hook();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("aniwatch.db");
+    let blob_dir = dir.path().join("blobs");
+
+    let client = AniwatchClient::new(
+        db_path.to_string_lossy().into_owned(),
+        blob_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+
+    let stream = client.subscribe();
+    client
+        .set_watch_status(1535, FfiWatchStatus::Watching, 5)
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ev = rt
+        .block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stream.next_event(),
+            )
+            .await
+        })
+        .expect("timeout waiting for FfiEvent")
+        .expect("event stream closed");
+    assert!(matches!(ev, FfiEvent::CollectionUpdated { .. }));
+
+    let items = client.list_collection().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].media_id, 1535);
+    assert_eq!(items[0].progress, 5);
+
+    let auth = client.auth_status().unwrap();
+    assert!(auth.anilist.is_none());
+    assert!(auth.shikimori.is_none());
+
+    assert!(client
+        .blob_path_if_cached(1535, FfiImageVariant::Thumb)
+        .is_none());
+    assert!(client.set_watch_status(0, FfiWatchStatus::Watching, 1).is_err());
+}
+
+#[test]
+fn ffi_settings_proxy_dataset_and_downloads_roundtrip() {
+    install_panic_hook();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("aniwatch.db");
+    let blob_dir = dir.path().join("blobs");
+
+    let client = AniwatchClient::new(
+        db_path.to_string_lossy().into_owned(),
+        blob_dir.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+
+    let mut settings = client.get_settings().unwrap();
+    settings.theme_skin = FfiThemeSkin::Light;
+    settings.prefer_russian_titles = false;
+    client.update_settings(settings).unwrap();
+    let updated = client.get_settings().unwrap();
+    assert_eq!(updated.theme_skin, FfiThemeSkin::Light);
+    assert!(!updated.prefer_russian_titles);
+
+    let stats = client.dataset_stats().unwrap();
+    assert_eq!(stats.titles_count, 0);
+
+    client
+        .update_proxy(FfiProxyMode::Http, "http://127.0.0.1:8080".to_owned())
+        .unwrap();
+    let proxy = client.get_proxy_config().unwrap();
+    assert_eq!(proxy.mode, FfiProxyMode::Http);
+    assert_eq!(proxy.url, "http://127.0.0.1:8080");
+    client.reset_anilist_circuit_breaker();
+
+    client
+        .enqueue_download(FfiDownloadEpisodeRequest {
+            media_id: 1535,
+            mal_id: Some(1535),
+            episode: 1,
+            source: FfiVideoSourceKind::Aniliberty,
+            translation_id: "alib".to_owned(),
+            translation_title: "AniLiberty".to_owned(),
+            quality: FfiVideoQuality::Q1080,
+            media_title: "Death Note".to_owned(),
+            russian_title: Some("Тетрадь смерти".to_owned()),
+            episode_title: "Rebirth".to_owned(),
+            thumb_url: None,
+            duration_sec: 1440,
+            opening_start_sec: Some(10),
+            opening_end_sec: Some(90),
+        })
+        .unwrap();
+    let list = client.list_downloads().unwrap();
+    assert_eq!(list.len(), 1);
+    client.cancel_download(1535, 1).unwrap();
+    let after_cancel = client.list_downloads().unwrap();
+    assert_eq!(after_cancel[0].status, FfiDownloadStatus::Cancelled);
+    client.delete_download(1535, 1).unwrap();
+    assert!(client.list_downloads().unwrap().is_empty());
+}

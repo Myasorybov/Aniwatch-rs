@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aniwatch_types::{ImageVariant, MediaId};
 use bytes::Bytes;
@@ -8,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
 use crate::sqlite::SqliteStore;
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default disk budget for cached cover/banner images (256 MiB).
 pub const DEFAULT_BLOB_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
@@ -25,7 +28,7 @@ pub struct BlobStats {
 /// Bounded disk image cache storing raw compressed bytes (zero base64) with LRU eviction.
 pub struct BlobStore {
     root_dir: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     db: Arc<SqliteStore>,
 }
 
@@ -36,23 +39,34 @@ impl BlobStore {
         std::fs::create_dir_all(&root_dir)?;
         Ok(Self {
             root_dir,
-            max_bytes,
+            max_bytes: AtomicU64::new(max_bytes),
             db,
         })
     }
 
+    #[must_use]
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
     /// Computes a deterministic, filesystem-safe hex key for `(MediaId, ImageVariant)`.
     pub fn blob_key(media_id: MediaId, variant: ImageVariant) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut hasher = Sha256::new();
         hasher.update(media_id.get().to_le_bytes());
         hasher.update([variant as u8]);
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
+        let mut buf = [0u8; 64];
+        for (i, &byte) in digest.iter().enumerate() {
+            buf[i * 2] = HEX[(byte >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
         }
-        hex
+        // SAFETY: `HEX` contains only ASCII hex digits.
+        unsafe { String::from_utf8_unchecked(buf.to_vec()) }
     }
 
     fn path_for_key(&self, blob_key: &str) -> PathBuf {
@@ -77,16 +91,20 @@ impl BlobStore {
             });
         }
 
+        if !self.root_dir.exists() {
+            std::fs::create_dir_all(&self.root_dir)?;
+        }
+
         let key = Self::blob_key(media_id, variant);
         let final_path = self.path_for_key(&key);
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .root_dir
-            .join(format!("{key}.{}.tmp", std::process::id()));
+            .join(format!("{key}.{}.{seq}.tmp", std::process::id()));
 
         {
             let mut file = std::fs::File::create(&tmp_path)?;
             file.write_all(bytes)?;
-            file.sync_all()?;
         }
         std::fs::rename(&tmp_path, &final_path)?;
 
@@ -110,7 +128,6 @@ impl BlobStore {
             self.db.touch_blob(&key, now_ms)?;
             Ok(Some(path))
         } else {
-            self.db.delete_blob_index(&key)?;
             Ok(None)
         }
     }
@@ -135,31 +152,80 @@ impl BlobStore {
         Ok(BlobStats {
             count,
             total_bytes,
-            max_bytes: self.max_bytes,
+            max_bytes: self.max_bytes(),
         })
     }
 
     fn evict_to_budget(&self, keep_key: Option<&str>) -> Result<(), StoreError> {
+        let max_bytes = self.max_bytes();
         let (_, mut total) = self.db.blob_totals()?;
-        if total <= self.max_bytes {
+        if total <= max_bytes {
             return Ok(());
         }
 
-        let candidates = self.db.oldest_blobs(64)?;
-        for (key, size) in candidates {
-            if total <= self.max_bytes {
+        let mut evicted_keys: Vec<String> = Vec::new();
+        while total > max_bytes {
+            let candidates = self.db.oldest_blobs(64)?;
+            if candidates.is_empty() {
                 break;
             }
-            if keep_key == Some(key.as_str()) {
-                continue;
+            let batch_start_len = evicted_keys.len();
+            for (key, size) in candidates {
+                if total <= max_bytes {
+                    break;
+                }
+                if keep_key == Some(key.as_str()) {
+                    continue;
+                }
+                let path = self.path_for_key(&key);
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                total = total.saturating_sub(size);
+                evicted_keys.push(key);
             }
-            let path = self.path_for_key(&key);
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
+            if evicted_keys.len() == batch_start_len {
+                break;
             }
-            self.db.delete_blob_index(&key)?;
-            total = total.saturating_sub(size);
+            self.db.delete_blob_indices(&evicted_keys[batch_start_len..])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    #[test]
+    fn concurrent_puts_same_key_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!("aniwatch-blob-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(SqliteStore::open_in_memory().expect("in-memory sqlite"));
+        let store = Arc::new(BlobStore::new(&dir, 8 * 1024 * 1024, db).expect("blob store"));
+        let id = MediaId::new(NonZeroU32::new(16498).unwrap());
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let s = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    let payload = vec![b'A' + i; 128];
+                    s.put(id, ImageVariant::Cover, &payload, 1000 + u64::from(i))
+                        .expect("concurrent put should succeed");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let got = store
+            .get_bytes(id, ImageVariant::Cover, 2000)
+            .expect("get_bytes")
+            .expect("cached bytes");
+        assert_eq!(got.len(), 128);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

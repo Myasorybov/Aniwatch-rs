@@ -1,0 +1,1367 @@
+package dev.aniwatch.core
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.time.Instant
+import java.time.ZoneOffset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import uniffi.aniwatch_ffi.FfiAccountSyncSummary
+import uniffi.aniwatch_ffi.FfiAiringEntry
+import uniffi.aniwatch_ffi.FfiAnimeThemesList
+import uniffi.aniwatch_ffi.FfiAppSettings
+import uniffi.aniwatch_ffi.FfiAuthStatus
+import uniffi.aniwatch_ffi.FfiBlobStats
+import uniffi.aniwatch_ffi.FfiCatalogSort
+import uniffi.aniwatch_ffi.FfiCatalogSource
+import uniffi.aniwatch_ffi.FfiCollectionItem
+import uniffi.aniwatch_ffi.FfiComment
+import uniffi.aniwatch_ffi.FfiConnectAccountRequest
+import uniffi.aniwatch_ffi.FfiDatasetStats
+import uniffi.aniwatch_ffi.FfiDownloadEpisodeRequest
+import uniffi.aniwatch_ffi.FfiDownloadStatus
+import uniffi.aniwatch_ffi.FfiDownloadedEpisode
+import uniffi.aniwatch_ffi.FfiEpisodeRow
+import uniffi.aniwatch_ffi.FfiEvent
+import uniffi.aniwatch_ffi.FfiHomeSnapshot
+import uniffi.aniwatch_ffi.FfiImageTarget
+import uniffi.aniwatch_ffi.FfiImageVariant
+import uniffi.aniwatch_ffi.FfiLoadPriority
+import uniffi.aniwatch_ffi.FfiMediaCard
+import uniffi.aniwatch_ffi.FfiMediaDetail
+import uniffi.aniwatch_ffi.FfiMediaFormat
+import uniffi.aniwatch_ffi.FfiMediaSeason
+import uniffi.aniwatch_ffi.FfiNetHealth
+import uniffi.aniwatch_ffi.FfiOAuthProvider
+import uniffi.aniwatch_ffi.FfiProxyConfig
+import uniffi.aniwatch_ffi.FfiProxyMode
+import uniffi.aniwatch_ffi.FfiResolvedStream
+import uniffi.aniwatch_ffi.FfiSearchFilter
+import uniffi.aniwatch_ffi.FfiSearchResults
+import uniffi.aniwatch_ffi.FfiServiceProbe
+import uniffi.aniwatch_ffi.FfiShelfKind
+import uniffi.aniwatch_ffi.FfiShelfSnapshot
+import uniffi.aniwatch_ffi.FfiThemeSkin
+import uniffi.aniwatch_ffi.FfiTranslationOption
+import uniffi.aniwatch_ffi.FfiTranslationPref
+import uniffi.aniwatch_ffi.FfiVideoQuality
+import uniffi.aniwatch_ffi.FfiVideoSourceKind
+import uniffi.aniwatch_ffi.FfiViewportRange
+import uniffi.aniwatch_ffi.FfiWatchHistoryEntry
+import uniffi.aniwatch_ffi.FfiWatchStatus
+
+data class ActivePlayback(
+    val mediaId: UInt,
+    val episode: UShort,
+    val title: String,
+    val stream: FfiResolvedStream,
+    val isOffline: Boolean = false,
+    val localFilePath: String? = null,
+    val translation: FfiTranslationOption? = null,
+    val quality: FfiVideoQuality = FfiVideoQuality.Q1080,
+    val episodes: List<FfiEpisodeRow> = emptyList(),
+    val openingStartSec: UInt? = null,
+    val openingEndSec: UInt? = null,
+    val initialPositionSec: UInt = 0u,
+)
+
+data class PlaybackProgressHud(
+    val isPlaying: Boolean = false,
+    val positionSec: Long = 0L,
+    val durationSec: Long = 0L,
+)
+
+data class AniwatchUiState(
+    val home: FfiHomeSnapshot? = null,
+    val homeRefreshing: Boolean = false,
+    val homeLoadFailed: Boolean = false,
+    val spotlightIds: List<UInt> = emptyList(),
+    val spotlightSeed: Long = 0L,
+    val spotlightLastMs: Long? = null,
+    val spotlightDetails: Map<UInt, FfiMediaDetail> = emptyMap(),
+    val homeFeedCards: List<FfiMediaCard> = emptyList(),
+    val homeFeedPage: UShort = 0u,
+    val homeFeedHasMore: Boolean = true,
+    val homeFeedLoading: Boolean = false,
+
+    val searchQuery: String = "",
+    val searchFormat: FfiMediaFormat? = null,
+    val searchSeason: FfiMediaSeason? = null,
+    val searchYear: UShort? = null,
+    val searchGenres: List<String> = emptyList(),
+    val searchSort: FfiCatalogSort = FfiCatalogSort.POPULARITY,
+    val hideCompleted: Boolean = false,
+    val searchLoading: Boolean = false,
+    val searchResults: FfiSearchResults? = null,
+    val searchCards: List<FfiMediaCard> = emptyList(),
+
+    val activeDetailId: UInt? = null,
+    val selectedDetail: FfiMediaDetail? = null,
+    val detailLoading: Boolean = false,
+    val sourcesLoading: Boolean = false,
+    val translations: List<FfiTranslationOption> = emptyList(),
+    val selectedTranslationPref: FfiTranslationPref? = null,
+    val episodes: List<FfiEpisodeRow> = emptyList(),
+    val themes: FfiAnimeThemesList? = null,
+
+    val comments: List<FfiComment> = emptyList(),
+    val commentsPage: UShort = 0u,
+    val commentsHasMore: Boolean = false,
+    val commentsDesc: Boolean = true,
+    val commentsLoading: Boolean = false,
+    val commentsError: String? = null,
+
+    val collection: List<FfiCollectionItem> = emptyList(),
+    val watchHistory: List<FfiWatchHistoryEntry> = emptyList(),
+    val downloads: List<FfiDownloadedEpisode> = emptyList(),
+    val airing: List<FfiAiringEntry> = emptyList(),
+    val airingLoading: Boolean = false,
+
+    val settings: FfiAppSettings = FfiAppSettings(
+        preferRussianTitles = true,
+        autoSkipOpening = false,
+        autoNextEpisode = true,
+        coverCacheBudgetMib = 256u,
+        maxConcurrentImages = 4u,
+        preferredQuality = 1080u,
+        catalogSource = FfiCatalogSource.AUTO,
+        themeSkin = FfiThemeSkin.AMOLED,
+        censorshipEnabled = true,
+    ),
+    val blobStats: FfiBlobStats = FfiBlobStats(0u, 0u, 256u * 1024u * 1024u),
+    val datasetStats: FfiDatasetStats = FfiDatasetStats(0u, 0u, null),
+    val proxyConfig: FfiProxyConfig = FfiProxyConfig(FfiProxyMode.NONE, ""),
+    val proxyDiagnostics: List<FfiServiceProbe>? = null,
+    val testingProxy: Boolean = false,
+    val syncingDataset: Boolean = false,
+    val authStatus: FfiAuthStatus = FfiAuthStatus(null, null),
+    val lastSync: FfiAccountSyncSummary? = null,
+    val netHealth: FfiNetHealth = FfiNetHealth(
+        online = true,
+        anilistRateLimited = false,
+        anilistBlocked = false,
+        activeSource = FfiCatalogSource.AUTO,
+        retryAfterSecs = 0u,
+        inFlight = 0u,
+    ),
+
+    val activePlayback: ActivePlayback? = null,
+    val playbackMinimized: Boolean = false,
+    val playbackHud: PlaybackProgressHud = PlaybackProgressHud(),
+
+    val imageVariantPaths: Map<Pair<UInt, FfiImageVariant>, String> = emptyMap(),
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+// Keep viewport preloading and Compose on the same BlobStore key.
+val FfiMediaCard.posterVariant: FfiImageVariant
+    get() = if (coverUrl != null) FfiImageVariant.COVER else FfiImageVariant.THUMB
+
+fun FfiMediaCard.posterTarget(): FfiImageTarget =
+    FfiImageTarget(id, if (coverUrl == null) thumbUrl else null, coverUrl, null)
+
+private fun mergeCards(previous: List<FfiMediaCard>, page: UShort, incoming: List<FfiMediaCard>): List<FfiMediaCard> {
+    val base = if (page <= 1u) emptyList() else previous
+    val seen = base.mapTo(HashSet(base.size + incoming.size)) { it.id }
+    return buildList(base.size + incoming.size) {
+        addAll(base)
+        incoming.filterTo(this) { seen.add(it.id) }
+    }
+}
+
+private const val SPOTLIGHT_MIN_SCORE = 60
+private const val SPOTLIGHT_LIMIT = 8
+
+private fun splitMix64(seed: ULong): ULong {
+    var x = seed + 0x9E3779B97F4A7C15UL
+    x = (x xor (x shr 30)) * 0xBF58476D1CE4E5B9UL
+    x = (x xor (x shr 27)) * 0x94D049BB133111EBUL
+    return x xor (x shr 31)
+}
+
+private fun freshSpotlightSeed(): Long {
+    val mixed = splitMix64(System.currentTimeMillis().toULong() xor System.nanoTime().toULong())
+    return (mixed or 1UL).toLong()
+}
+
+private fun selectSpotlightIds(
+    shelves: List<FfiShelfSnapshot>,
+    currentYear: Int,
+    seed: Long,
+    avoidIds: List<UInt>,
+    limit: Int = SPOTLIGHT_LIMIT,
+): List<UInt> {
+    if (limit <= 0 || shelves.isEmpty()) return emptyList()
+    val recentMinYear = (currentYear - 1).coerceAtLeast(0)
+    val seen = HashSet<UInt>(64)
+    val tiers = Array(6) { ArrayList<UInt>() }
+
+    for (airingPass in arrayOf(true, false)) {
+        for (shelf in shelves) {
+            val isAiring = shelf.kind == FfiShelfKind.AIRING
+            if (isAiring != airingPass) continue
+            for (card in shelf.cards) {
+                if (!seen.add(card.id)) continue
+                val goodScore = (card.score?.toInt() ?: 0) > SPOTLIGHT_MIN_SCORE
+                val isNew = (card.year?.toInt() ?: -1) >= recentMinYear
+                val tier = when {
+                    isAiring && goodScore && isNew -> 0
+                    isAiring && goodScore -> 1
+                    !isAiring && goodScore && isNew -> 2
+                    !isAiring && goodScore -> 3
+                    isAiring -> 4
+                    else -> 5
+                }
+                tiers[tier].add(card.id)
+            }
+        }
+    }
+
+    val avoidSet = if (avoidIds.isEmpty()) emptySet() else avoidIds.toHashSet()
+    val out = ArrayList<UInt>(limit)
+    for (idx in tiers.indices) {
+        if (out.size >= limit) break
+        val tier = tiers[idx]
+        if (tier.isEmpty()) continue
+        if (seed != 0L) {
+            var state = splitMix64(seed.toULong() xor (idx + 1).toULong())
+            for (i in tier.size - 1 downTo 1) {
+                state = splitMix64(state)
+                val j = (state % (i + 1).toULong()).toInt()
+                val tmp = tier[i]
+                tier[i] = tier[j]
+                tier[j] = tmp
+            }
+            if (avoidSet.isNotEmpty()) {
+                val unseen = ArrayList<UInt>(tier.size)
+                val repeated = ArrayList<UInt>()
+                for (id in tier) {
+                    if (id in avoidSet) repeated.add(id) else unseen.add(id)
+                }
+                tier.clear()
+                tier.addAll(unseen)
+                tier.addAll(repeated)
+            }
+        }
+        val remaining = limit - out.size
+        for (i in 0 until minOf(remaining, tier.size)) {
+            out.add(tier[i])
+        }
+    }
+    return out
+}
+
+fun reduceUiState(state: AniwatchUiState, event: FfiEvent): AniwatchUiState = when (event) {
+    is FfiEvent.HomeUpdated -> {
+        val genMs = event.snapshot.generatedAtMs.toLong()
+        val currentYear = if (genMs > 0L) {
+            Instant.ofEpochMilli(genMs).atOffset(ZoneOffset.UTC).year
+        } else {
+            Instant.now().atOffset(ZoneOffset.UTC).year
+        }
+        val allPresent = state.spotlightIds.size >= SPOTLIGHT_LIMIT &&
+            state.spotlightIds.all { id -> event.snapshot.shelves.any { s -> s.cards.any { it.id == id } } }
+        val keepInitialOnBgSwr = genMs > 0L &&
+            !event.snapshot.fromCache &&
+            allPresent &&
+            state.home?.fromCache == true &&
+            !state.homeRefreshing &&
+            state.spotlightLastMs != null &&
+            (genMs - state.spotlightLastMs) in 0L until 5_000L
+
+        val (spotIds, nextSeed) = when {
+            genMs == 0L && state.spotlightSeed == 0L -> {
+                selectSpotlightIds(event.snapshot.shelves, currentYear, 0L, emptyList()) to 0L
+            }
+            keepInitialOnBgSwr -> {
+                state.spotlightIds to state.spotlightSeed
+            }
+            else -> {
+                val seed = if (state.spotlightLastMs != null || state.spotlightSeed != 0L) {
+                    val base = if (state.spotlightSeed != 0L) state.spotlightSeed.toULong() else 1UL
+                    (splitMix64(base xor genMs.toULong()) or 1UL).toLong()
+                } else {
+                    (splitMix64(genMs.toULong()) or 1UL).toLong()
+                }
+                val avoid = if (state.spotlightIds.isNotEmpty()) state.spotlightIds else emptyList()
+                selectSpotlightIds(event.snapshot.shelves, currentYear, seed, avoid) to seed
+            }
+        }
+        state.copy(
+            home = event.snapshot,
+            homeLoadFailed = false,
+            homeRefreshing = false,
+            spotlightIds = spotIds,
+            spotlightSeed = nextSeed,
+            spotlightLastMs = if (genMs > 0L) genMs else state.spotlightLastMs,
+            netHealth = event.snapshot.netHealth,
+        )
+    }
+
+    is FfiEvent.SpotlightLoaded -> state.copy(
+        spotlightDetails = state.spotlightDetails + (event.detail.card.id to event.detail),
+    )
+
+    is FfiEvent.HomeFeedPageLoaded -> {
+        val incoming = event.page
+        state.copy(
+            homeFeedCards = mergeCards(state.homeFeedCards, incoming.page, incoming.cards),
+            homeFeedPage = incoming.page,
+            homeFeedHasMore = incoming.hasMore,
+            homeFeedLoading = false,
+        )
+    }
+
+    is FfiEvent.MediaLoaded -> {
+        if (state.activeDetailId == null || state.activeDetailId == event.detail.card.id) {
+            state.copy(selectedDetail = event.detail, detailLoading = false)
+        } else {
+            state
+        }
+    }
+
+    is FfiEvent.SearchLoaded -> {
+        val res = event.results
+        state.copy(
+            searchResults = res,
+            searchCards = mergeCards(state.searchCards, res.page, res.cards),
+            searchLoading = false,
+        )
+    }
+
+    is FfiEvent.CollectionUpdated -> state.copy(collection = event.items)
+
+    is FfiEvent.AiringLoaded -> state.copy(airing = event.entries, airingLoading = false)
+
+    is FfiEvent.DownloadsUpdated -> state.copy(downloads = event.items)
+
+    is FfiEvent.WatchHistoryLoaded -> state.copy(watchHistory = event.entries)
+
+    is FfiEvent.SettingsUpdated -> state.copy(settings = event.settings)
+
+    is FfiEvent.CacheCleared -> state.copy(
+        blobStats = event.stats,
+        imageVariantPaths = emptyMap(),
+    )
+
+    is FfiEvent.NetHealthChanged -> state.copy(netHealth = event.health)
+
+    is FfiEvent.VideoSourcesLoaded -> {
+        if (state.activeDetailId == null || state.activeDetailId == event.mediaId) {
+            state.copy(
+                sourcesLoading = false,
+                translations = event.translations,
+                episodes = event.episodes,
+            )
+        } else {
+            state
+        }
+    }
+
+    is FfiEvent.ThemesLoaded -> {
+        if (state.activeDetailId == null || state.activeDetailId == event.mediaId) {
+            state.copy(themes = event.themes)
+        } else {
+            state
+        }
+    }
+
+    is FfiEvent.CommentsLoaded -> {
+        val page = event.page
+        if (state.activeDetailId != null && state.activeDetailId != event.mediaId) {
+            state
+        } else if (page.desc != state.commentsDesc) {
+            state
+        } else {
+            val base = if (page.page <= 1u) emptyList() else state.comments
+            val seen = base.mapTo(HashSet(base.size)) { it.id }
+            val merged = base + page.comments.filter { seen.add(it.id) }
+            state.copy(
+                comments = merged,
+                commentsPage = page.page,
+                commentsHasMore = page.hasMore,
+                commentsLoading = false,
+                commentsError = null,
+            )
+        }
+    }
+
+    is FfiEvent.CommentsFailed -> {
+        if (state.activeDetailId != null && state.activeDetailId != event.mediaId) {
+            state
+        } else {
+            state.copy(commentsLoading = false, commentsError = event.message)
+        }
+    }
+
+    is FfiEvent.AuthStatusChanged -> state.copy(authStatus = event.status)
+
+    is FfiEvent.AccountSynced -> state.copy(
+        lastSync = event.summary,
+        infoMessage = "Синхронизация: ↓${event.summary.imported} ↑${event.summary.pushed}",
+    )
+
+    is FfiEvent.DatasetSynced -> state.copy(
+        datasetStats = state.datasetStats.copy(
+            titlesCount = event.titlesCount,
+            pairsCount = event.pairsCount,
+        ),
+        syncingDataset = false,
+    )
+
+    is FfiEvent.ProxyDiagnostics -> state.copy(
+        proxyDiagnostics = event.probes,
+        testingProxy = false,
+    )
+
+    is FfiEvent.ImageReady -> {
+        val key = event.mediaId to event.variant
+        if (state.imageVariantPaths[key] == event.path) {
+            state
+        } else {
+            // Only keep recent UI paths. Rust owns the on-disk cache.
+            val paths = LinkedHashMap(state.imageVariantPaths)
+            paths[key] = event.path
+            if (paths.size > 256) paths.remove(paths.keys.first())
+            state.copy(imageVariantPaths = paths)
+        }
+    }
+
+    is FfiEvent.Error -> state.copy(
+        errorMessage = event.message,
+        homeRefreshing = false,
+        homeFeedLoading = false,
+        searchLoading = false,
+        detailLoading = false,
+        sourcesLoading = false,
+        airingLoading = false,
+        testingProxy = false,
+        syncingDataset = false,
+    )
+
+    else -> state
+}
+
+fun computeViewportRange(
+    surfaceId: UShort,
+    firstVisible: Int,
+    visibleCount: Int,
+    totalCount: Int,
+    preloadMargin: Int = 6,
+): FfiViewportRange {
+    val safeTotal = totalCount.coerceAtLeast(0)
+    val vStart = firstVisible.coerceIn(0, safeTotal)
+    val vEnd = (vStart + visibleCount.coerceAtLeast(0)).coerceIn(vStart, safeTotal)
+    val pStart = (vStart - preloadMargin).coerceAtLeast(0)
+    val pEnd = (vEnd + preloadMargin).coerceIn(pStart, safeTotal)
+    return FfiViewportRange(
+        surfaceId = surfaceId,
+        visibleStart = vStart.toUInt(),
+        visibleEnd = vEnd.toUInt(),
+        preloadStart = pStart.toUInt(),
+        preloadEnd = pEnd.toUInt(),
+    )
+}
+
+class AniwatchViewModel(application: Application) : AndroidViewModel(application) {
+    private val repo = AniwatchRepository(application.applicationContext)
+
+    private val _uiState = MutableStateFlow(AniwatchUiState(spotlightSeed = freshSpotlightSeed()))
+    val uiState: StateFlow<AniwatchUiState> = _uiState.asStateFlow()
+
+    private var searchDebounceJob: Job? = null
+    private val spotlightLoadedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<UInt>()
+    private val warmingImageKeys =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<UInt, FfiImageVariant>>()
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val settings = repo.getSettings()
+                val collection = repo.listCollection()
+                val auth = repo.authStatus()
+                val stats = repo.blobStats()
+                val dsStats = repo.datasetStats()
+                val proxy = repo.getProxyConfig()
+                val downloads = repo.listDownloads()
+                val health = repo.netHealth()
+                _uiState.update {
+                    it.copy(
+                        settings = settings,
+                        collection = collection,
+                        authStatus = auth,
+                        blobStats = stats,
+                        datasetStats = dsStats,
+                        proxyConfig = proxy,
+                        downloads = downloads,
+                        netHealth = health,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            // Register the stream before issuing commands. A warm cache
+            // can otherwise publish the first snapshot before we subscribe.
+            repo.events {
+                viewModelScope.launch {
+                    loadHome()
+                    loadAiringSchedule()
+                    loadWatchHistory()
+                    if (_uiState.value.searchQuery.isEmpty() && !_uiState.value.searchLoading) {
+                        dispatchSearch(page = 1u)
+                    }
+                }
+            }.collect { ev ->
+                _uiState.update { reduceUiState(it, ev) }
+                when (ev) {
+                    is FfiEvent.HomeUpdated -> {
+                        val state = _uiState.value
+                        state.spotlightIds.forEach { ensureSpotlightLoaded(it) }
+                        if (state.homeFeedCards.isEmpty() && !state.homeFeedLoading) {
+                            loadHomeFeedPage(1u)
+                        }
+                    }
+                    is FfiEvent.SpotlightLoaded -> {
+                        warmDetailHeaderImages(ev.detail, FfiLoadPriority.PRELOAD)
+                    }
+                    is FfiEvent.MediaLoaded -> {
+                        warmDetailHeaderImages(ev.detail, FfiLoadPriority.VISIBLE)
+                    }
+                    else -> {}
+                }
+            }
+        }
+    }
+
+    fun loadHome() = requestHome(refresh = false)
+
+    fun refreshHome() = requestHome(refresh = true)
+
+    private fun requestHome(refresh: Boolean) {
+        if (_uiState.value.homeRefreshing) return
+        _uiState.update {
+            val nextSeed = if (refresh) {
+                (splitMix64(it.spotlightSeed.toULong() xor System.nanoTime().toULong()) or 1UL).toLong()
+            } else {
+                it.spotlightSeed
+            }
+            it.copy(homeRefreshing = refresh, homeLoadFailed = false, spotlightSeed = nextSeed)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { if (refresh) repo.refreshHome() else repo.loadHome() }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            homeRefreshing = false,
+                            homeLoadFailed = true,
+                            errorMessage = if (it.home == null) null else err.message,
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun syntheticBannerId(url: String): UInt {
+        var hash = 0x811C_9DC5u
+        for (b in url.toByteArray(Charsets.UTF_8)) {
+            hash = hash xor (b.toUInt() and 0xFFu)
+            hash *= 0x0100_0193u
+        }
+        return hash or 0x8000_0000u
+    }
+
+    private fun warmDetailHeaderImages(detail: FfiMediaDetail, priority: FfiLoadPriority) {
+        val bannerUrl = detail.bannerUrl
+        if (!bannerUrl.isNullOrBlank()) {
+            warmImageVariant(
+                mediaId = syntheticBannerId(bannerUrl),
+                variant = FfiImageVariant.BANNER,
+                url = bannerUrl,
+                priority = priority,
+            )
+        }
+        val coverUrl = detail.card.coverUrl ?: detail.card.thumbUrl
+        if (!coverUrl.isNullOrBlank()) {
+            warmImageVariant(
+                mediaId = detail.card.id,
+                variant = detail.card.posterVariant,
+                url = coverUrl,
+                priority = priority,
+            )
+        }
+    }
+
+    private fun warmImageVariant(
+        mediaId: UInt,
+        variant: FfiImageVariant,
+        url: String,
+        priority: FfiLoadPriority,
+    ) {
+        val key = mediaId to variant
+        if (_uiState.value.imageVariantPaths.containsKey(key) || !warmingImageKeys.add(key)) {
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val path = runCatching {
+                    repo.resolveImagePath(mediaId, variant, url, priority)
+                }.getOrNull()
+                if (path != null) {
+                    _uiState.update { state ->
+                        if (state.imageVariantPaths[key] == path) {
+                            state
+                        } else {
+                            val paths = LinkedHashMap(state.imageVariantPaths)
+                            paths[key] = path
+                            if (paths.size > 256) paths.remove(paths.keys.first())
+                            state.copy(imageVariantPaths = paths)
+                        }
+                    }
+                }
+            } finally {
+                warmingImageKeys.remove(key)
+            }
+        }
+    }
+
+    fun ensureSpotlightLoaded(mediaId: UInt) {
+        if (_uiState.value.spotlightDetails.containsKey(mediaId) || !spotlightLoadedIds.add(mediaId)) {
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.loadSpotlight(mediaId) }
+                .onFailure { spotlightLoadedIds.remove(mediaId) }
+        }
+    }
+
+    fun loadHomeFeedPage(page: UShort) {
+        if (_uiState.value.homeFeedLoading) return
+        _uiState.update { it.copy(homeFeedLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.loadHomeFeedPage(page) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(homeFeedLoading = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun loadAiringSchedule() {
+        _uiState.update { it.copy(airingLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.loadAiringSchedule() }
+                .onSuccess { entries ->
+                    _uiState.update { it.copy(airing = entries, airingLoading = false) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(airingLoading = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun loadWatchHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.loadWatchHistory() }
+                .onSuccess { entries -> _uiState.update { it.copy(watchHistory = entries) } }
+        }
+    }
+
+    fun setSearchQuery(query: String, immediate: Boolean = false) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchDebounceJob?.cancel()
+        if (immediate) {
+            dispatchSearch(page = 1u)
+        } else {
+            searchDebounceJob = viewModelScope.launch {
+                delay(260L)
+                searchDebounceJob = null
+                dispatchSearch(page = 1u)
+            }
+        }
+    }
+
+    fun updateCatalogFilters(
+        sort: FfiCatalogSort = _uiState.value.searchSort,
+        format: FfiMediaFormat? = _uiState.value.searchFormat,
+        season: FfiMediaSeason? = _uiState.value.searchSeason,
+        year: UShort? = _uiState.value.searchYear,
+        genres: List<String> = _uiState.value.searchGenres,
+        hideCompleted: Boolean = _uiState.value.hideCompleted,
+    ) {
+        val onlyHideChanged = sort == _uiState.value.searchSort &&
+            format == _uiState.value.searchFormat &&
+            season == _uiState.value.searchSeason &&
+            year == _uiState.value.searchYear &&
+            genres == _uiState.value.searchGenres
+        _uiState.update {
+            it.copy(
+                searchSort = sort,
+                searchFormat = format,
+                searchSeason = season,
+                searchYear = year,
+                searchGenres = genres,
+                hideCompleted = hideCompleted,
+            )
+        }
+        if (!onlyHideChanged) {
+            dispatchSearch(page = 1u)
+        }
+    }
+
+    fun resetCatalogFilters() {
+        _uiState.update {
+            it.copy(
+                searchFormat = null,
+                searchSeason = null,
+                searchYear = null,
+                searchGenres = emptyList(),
+                hideCompleted = false,
+            )
+        }
+        dispatchSearch(page = 1u)
+    }
+
+    fun applyQuickCatalogSort(sort: FfiCatalogSort) {
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                searchSort = sort,
+                searchFormat = null,
+                searchSeason = null,
+                searchYear = null,
+                searchGenres = emptyList(),
+            )
+        }
+        dispatchSearch(page = 1u)
+    }
+
+    fun applyQuickCatalogGenre(genre: String) {
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                searchFormat = null,
+                searchSeason = null,
+                searchYear = null,
+                searchGenres = listOf(genre),
+            )
+        }
+        dispatchSearch(page = 1u)
+    }
+
+    fun loadNextCatalogPage() {
+        val state = _uiState.value
+        if (state.searchLoading || searchDebounceJob?.isActive == true || state.searchResults?.hasMore != true) return
+        val next = (state.searchResults.page.toInt() + 1).coerceAtLeast(2).toUShort()
+        dispatchSearch(page = next)
+    }
+
+    private fun dispatchSearch(page: UShort) {
+        if (page == 1.toUShort()) searchDebounceJob?.cancel()
+        val s = _uiState.value
+        _uiState.update { it.copy(searchLoading = true) }
+        val filter = FfiSearchFilter(
+            query = s.searchQuery.trim(),
+            format = s.searchFormat,
+            season = s.searchSeason,
+            year = s.searchYear,
+            genres = s.searchGenres,
+            sort = s.searchSort,
+            page = page,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.search(filter) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(searchLoading = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun openMedia(mediaId: UInt, malId: UInt?, title: String) {
+        val cachedSpotlight = _uiState.value.spotlightDetails[mediaId]
+        _uiState.update {
+            it.copy(
+                activeDetailId = mediaId,
+                selectedDetail = cachedSpotlight,
+                detailLoading = cachedSpotlight == null,
+                sourcesLoading = true,
+                translations = emptyList(),
+                selectedTranslationPref = null,
+                episodes = emptyList(),
+                themes = null,
+                comments = emptyList(),
+                commentsPage = 0u,
+                commentsHasMore = false,
+                commentsLoading = true,
+                commentsError = null,
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val pref = runCatching { repo.getMediaTranslationPref(mediaId) }.getOrNull()
+            _uiState.update { it.copy(selectedTranslationPref = pref) }
+
+            val detail = runCatching { repo.loadDetail(mediaId) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(detailLoading = false, errorMessage = err.message) }
+                }
+                .getOrNull()
+
+            val effectiveMal = detail?.card?.malId ?: malId
+            val effectiveTitle = detail?.card?.title ?: title
+
+            launch {
+                runCatching { repo.loadVideoSources(mediaId, effectiveMal, effectiveTitle) }
+                    .onFailure { _uiState.update { it.copy(sourcesLoading = false) } }
+            }
+            launch {
+                val desc = _uiState.value.commentsDesc
+                runCatching { repo.loadComments(mediaId, effectiveMal, 1u, desc) }
+                    .onFailure { err ->
+                        _uiState.update {
+                            it.copy(commentsLoading = false, commentsError = err.message)
+                        }
+                    }
+            }
+            if (effectiveMal != null) {
+                launch {
+                    runCatching { repo.loadThemes(mediaId, effectiveMal) }
+                }
+            }
+        }
+    }
+
+    fun toggleCommentsOrder() {
+        val detail = _uiState.value.selectedDetail ?: return
+        val nextDesc = !_uiState.value.commentsDesc
+        _uiState.update {
+            it.copy(
+                commentsDesc = nextDesc,
+                comments = emptyList(),
+                commentsPage = 0u,
+                commentsHasMore = false,
+                commentsLoading = true,
+                commentsError = null,
+            )
+        }
+        loadCommentsPage(detail.card.id, detail.card.malId, 1u, nextDesc)
+    }
+
+    fun loadMoreComments() {
+        val state = _uiState.value
+        val detail = state.selectedDetail ?: return
+        if (state.commentsLoading || !state.commentsHasMore) return
+        val nextPage = (state.commentsPage.toInt() + 1).coerceAtLeast(1).toUShort()
+        _uiState.update { it.copy(commentsLoading = true, commentsError = null) }
+        loadCommentsPage(detail.card.id, detail.card.malId, nextPage, state.commentsDesc)
+    }
+
+    fun retryComments() {
+        val state = _uiState.value
+        val detail = state.selectedDetail ?: return
+        val page = if (state.commentsPage == 0u.toUShort()) 1u.toUShort() else (state.commentsPage.toInt() + 1).toUShort()
+        _uiState.update { it.copy(commentsLoading = true, commentsError = null) }
+        loadCommentsPage(detail.card.id, detail.card.malId, page, state.commentsDesc)
+    }
+
+    private fun loadCommentsPage(mediaId: UInt, malId: UInt?, page: UShort, desc: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.loadComments(mediaId, malId, page, desc) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(commentsLoading = false, commentsError = err.message) }
+                }
+        }
+    }
+
+    fun reportViewport(
+        surfaceId: UShort,
+        firstVisible: Int,
+        visibleCount: Int,
+        cards: List<FfiMediaCard>,
+    ) {
+        if (cards.isEmpty()) return
+        val range = computeViewportRange(surfaceId, firstVisible, visibleCount, cards.size)
+        val vStart = range.visibleStart.toInt()
+        val vEnd = range.visibleEnd.toInt()
+        val pStart = range.preloadStart.toInt()
+        val pEnd = range.preloadEnd.toInt()
+
+        val visibleTargets = cards.subList(vStart, vEnd).map {
+            it.posterTarget()
+        }
+        val preloadTargets = buildList {
+            for (i in pStart until vStart) {
+                add(cards[i].posterTarget())
+            }
+            for (i in vEnd until pEnd) {
+                add(cards[i].posterTarget())
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.updateViewport(range, visibleTargets, preloadTargets) }
+        }
+    }
+
+    suspend fun resolveLocalImage(
+        mediaId: UInt,
+        variant: FfiImageVariant,
+        url: String,
+    ): String? {
+        // resolveImagePath checks BlobStore on a Rust worker before fetching.
+        return runCatching {
+            repo.resolveImagePath(mediaId, variant, url, FfiLoadPriority.VISIBLE)
+        }.getOrNull()
+    }
+
+    fun setWatchStatus(mediaId: UInt, status: FfiWatchStatus, progress: UShort) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.setWatchStatus(mediaId, status, progress) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteCollection(mediaId: UInt) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.deleteCollection(mediaId) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun selectTranslation(mediaId: UInt, source: FfiVideoSourceKind, translationId: String) {
+        _uiState.update {
+            it.copy(selectedTranslationPref = FfiTranslationPref(source, translationId))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.selectTranslation(mediaId, source, translationId) }
+        }
+    }
+
+    fun playEpisode(
+        mediaId: UInt,
+        title: String,
+        translation: FfiTranslationOption,
+        episode: FfiEpisodeRow,
+        quality: FfiVideoQuality,
+        episodes: List<FfiEpisodeRow> = _uiState.value.episodes,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val completed = runCatching { repo.getCompletedDownload(mediaId, episode.number) }.getOrNull()
+            if (completed != null) {
+                val stream = FfiResolvedStream(
+                    url = completed.filePath,
+                    quality = completed.quality,
+                    source = completed.source,
+                    referer = null,
+                )
+                _uiState.update {
+                    it.copy(
+                        activePlayback = ActivePlayback(
+                            mediaId = mediaId,
+                            episode = episode.number,
+                            title = "$title — Серия ${episode.number}",
+                            stream = stream,
+                            isOffline = true,
+                            localFilePath = completed.filePath,
+                            translation = translation,
+                            quality = quality,
+                            episodes = episodes,
+                            openingStartSec = completed.openingStartSec ?: episode.openingStartSec,
+                            openingEndSec = completed.openingEndSec ?: episode.openingEndSec,
+                            initialPositionSec = if (episode.watched) 0u else episode.positionSec,
+                        ),
+                        playbackMinimized = false,
+                    )
+                }
+                return@launch
+            }
+
+            runCatching {
+                val stream = repo.resolveStream(
+                    mediaId = mediaId,
+                    source = translation.kind,
+                    translationId = translation.id,
+                    episode = episode.number,
+                    quality = quality,
+                )
+                _uiState.update {
+                    it.copy(
+                        activePlayback = ActivePlayback(
+                            mediaId = mediaId,
+                            episode = episode.number,
+                            title = "$title — Серия ${episode.number}",
+                            stream = stream,
+                            isOffline = false,
+                            translation = translation,
+                            quality = quality,
+                            episodes = episodes,
+                            openingStartSec = episode.openingStartSec,
+                            openingEndSec = episode.openingEndSec,
+                            initialPositionSec = if (episode.watched) 0u else episode.positionSec,
+                        ),
+                        playbackMinimized = false,
+                    )
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun playOfflineDownload(dl: FfiDownloadedEpisode) {
+        val baseTitle = if (_uiState.value.settings.preferRussianTitles && !dl.russianTitle.isNullOrBlank()) {
+            dl.russianTitle ?: dl.mediaTitle
+        } else {
+            dl.mediaTitle
+        }
+        _uiState.update {
+            it.copy(
+                activePlayback = ActivePlayback(
+                    mediaId = dl.mediaId,
+                    episode = dl.episode,
+                    title = "$baseTitle — Серия ${dl.episode}",
+                    stream = FfiResolvedStream(
+                        url = dl.filePath,
+                        quality = dl.quality,
+                        source = dl.source,
+                        referer = null,
+                    ),
+                    isOffline = true,
+                    localFilePath = dl.filePath,
+                    quality = dl.quality,
+                    openingStartSec = dl.openingStartSec,
+                    openingEndSec = dl.openingEndSec,
+                ),
+                playbackMinimized = false,
+            )
+        }
+    }
+
+    fun switchPlaybackEpisode(episode: FfiEpisodeRow) {
+        val cur = _uiState.value.activePlayback ?: return
+        val tr = cur.translation ?: return
+        val baseTitle = cur.title.substringBefore(" — Серия ")
+        playEpisode(
+            mediaId = cur.mediaId,
+            title = baseTitle,
+            translation = tr,
+            episode = episode,
+            quality = cur.quality,
+            episodes = cur.episodes,
+        )
+    }
+
+    fun playThemeUrl(mediaId: UInt, title: String, url: String) {
+        _uiState.update {
+            it.copy(
+                activePlayback = ActivePlayback(
+                    mediaId = mediaId,
+                    episode = 1u,
+                    title = title,
+                    stream = FfiResolvedStream(
+                        url = url,
+                        quality = FfiVideoQuality.Q1080,
+                        source = FfiVideoSourceKind.ANILIBERTY,
+                        referer = null,
+                    ),
+                ),
+                playbackMinimized = false,
+            )
+        }
+    }
+
+    fun minimizePlayback() {
+        _uiState.update { it.copy(playbackMinimized = true) }
+    }
+
+    fun expandPlayback() {
+        _uiState.update { it.copy(playbackMinimized = false) }
+    }
+
+    fun updatePlaybackHud(isPlaying: Boolean, positionSec: Long, durationSec: Long) {
+        _uiState.update {
+            it.copy(playbackHud = PlaybackProgressHud(isPlaying, positionSec, durationSec))
+        }
+    }
+
+    fun saveWatchPosition(mediaId: UInt, episode: UShort, positionSec: UInt, durationSec: UInt) {
+        val watched = durationSec > 60u &&
+            positionSec.toULong() * 100uL >= durationSec.toULong() * 85uL
+        _uiState.update { state ->
+            val updatedEpisodes = if (state.activeDetailId == mediaId) {
+                state.episodes.map { row ->
+                    if (row.number == episode) {
+                        row.copy(
+                            positionSec = positionSec,
+                            durationSec = durationSec,
+                            watched = row.watched || watched,
+                        )
+                    } else {
+                        row
+                    }
+                }
+            } else {
+                state.episodes
+            }
+            val updatedPlayback = state.activePlayback?.let { pb ->
+                if (pb.mediaId == mediaId) {
+                    pb.copy(
+                        episodes = pb.episodes.map { row ->
+                            if (row.number == episode) {
+                                row.copy(
+                                    positionSec = positionSec,
+                                    durationSec = durationSec,
+                                    watched = row.watched || watched,
+                                )
+                            } else {
+                                row
+                            }
+                        },
+                    )
+                } else {
+                    pb
+                }
+            }
+            state.copy(episodes = updatedEpisodes, activePlayback = updatedPlayback)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.saveWatchPosition(mediaId, episode, positionSec, durationSec) }
+            runCatching { repo.loadWatchHistory() }
+                .onSuccess { entries -> _uiState.update { it.copy(watchHistory = entries) } }
+        }
+    }
+
+    fun closePlayback() {
+        _uiState.update {
+            it.copy(
+                activePlayback = null,
+                playbackMinimized = false,
+                playbackHud = PlaybackProgressHud(),
+            )
+        }
+    }
+
+    fun downloadEpisode(
+        detail: FfiMediaDetail,
+        translation: FfiTranslationOption,
+        episode: FfiEpisodeRow,
+        quality: FfiVideoQuality,
+    ) {
+        val req = buildDownloadRequest(detail, translation, episode, quality)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.enqueueDownload(req) }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            downloads = runCatching { repo.listDownloads() }.getOrDefault(it.downloads),
+                            infoMessage = "Серия ${episode.number} добавлена в загрузки",
+                        )
+                    }
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun downloadSeason(
+        detail: FfiMediaDetail,
+        translation: FfiTranslationOption,
+        episodes: List<FfiEpisodeRow>,
+        quality: FfiVideoQuality,
+    ) {
+        val reqs = episodes.map { buildDownloadRequest(detail, translation, it, quality) }
+        if (reqs.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.enqueueSeasonDownloads(reqs) }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            downloads = runCatching { repo.listDownloads() }.getOrDefault(it.downloads),
+                            infoMessage = "В загрузки добавлено серий: ${reqs.size}",
+                        )
+                    }
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    private fun buildDownloadRequest(
+        detail: FfiMediaDetail,
+        translation: FfiTranslationOption,
+        ep: FfiEpisodeRow,
+        quality: FfiVideoQuality,
+    ) = FfiDownloadEpisodeRequest(
+        mediaId = detail.card.id,
+        malId = detail.card.malId,
+        episode = ep.number,
+        source = translation.kind,
+        translationId = translation.id,
+        translationTitle = translation.title,
+        quality = quality,
+        mediaTitle = detail.card.title,
+        russianTitle = detail.russianTitle,
+        episodeTitle = ep.title,
+        thumbUrl = detail.card.thumbUrl,
+        durationSec = ep.durationSec,
+        openingStartSec = ep.openingStartSec,
+        openingEndSec = ep.openingEndSec,
+    )
+
+    fun cancelDownload(mediaId: UInt, episode: UShort) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.cancelDownload(mediaId, episode) }
+        }
+    }
+
+    fun deleteDownload(mediaId: UInt, episode: UShort) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.deleteDownload(mediaId, episode) }
+        }
+    }
+
+    fun retryDownload(mediaId: UInt, episode: UShort) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.retryDownload(mediaId, episode) }
+        }
+    }
+
+    fun updateSettings(settings: FfiAppSettings) {
+        val old = _uiState.value.settings
+        val reloadCatalog = settings.censorshipEnabled != old.censorshipEnabled ||
+            settings.catalogSource != old.catalogSource
+        _uiState.update { it.copy(settings = settings) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.updateSettings(settings)
+                if (reloadCatalog) {
+                    repo.refreshHome()
+                    repo.loadAiringSchedule()
+                    dispatchSearch(page = 1u)
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun clearCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.clearCache() }
+                .onSuccess { stats ->
+                    _uiState.update {
+                        it.copy(
+                            blobStats = stats,
+                            imageVariantPaths = emptyMap(),
+                            infoMessage = "Кэш очищен",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun syncDataset() {
+        _uiState.update { it.copy(syncingDataset = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.syncDataset()
+                repo.datasetStats()
+            }.onSuccess { stats ->
+                _uiState.update {
+                    it.copy(
+                        datasetStats = stats,
+                        syncingDataset = false,
+                        infoMessage = "База русских названий обновлена",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(syncingDataset = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun updateProxy(mode: FfiProxyMode, url: String) {
+        val cleanUrl = url.trim()
+        _uiState.update { it.copy(proxyConfig = FfiProxyConfig(mode, cleanUrl)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.updateProxy(mode, cleanUrl)
+                _uiState.update {
+                    it.copy(
+                        netHealth = repo.netHealth(),
+                        infoMessage = "Настройки прокси применены",
+                    )
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun testProxy() {
+        _uiState.update { it.copy(testingProxy = true, proxyDiagnostics = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.testProxy() }
+                .onFailure { err ->
+                    _uiState.update { it.copy(testingProxy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun resetAnilistCircuitBreaker() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.resetAnilistCircuitBreaker() }
+            _uiState.update { it.copy(netHealth = repo.netHealth()) }
+        }
+    }
+
+    fun connectAniList(token: String) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.connectAccount(FfiConnectAccountRequest.AniListToken(trimmed))
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun connectShikimori(input: String) {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val req = if (trimmed.startsWith("token:")) {
+                    FfiConnectAccountRequest.ShikimoriToken(
+                        token = trimmed.removePrefix("token:").trim(),
+                        refreshToken = null,
+                        expiresAtMs = null,
+                    )
+                } else {
+                    FfiConnectAccountRequest.ShikimoriNickname(trimmed)
+                }
+                repo.connectAccount(req)
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun syncAccount(provider: FfiOAuthProvider) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.syncAccount(provider) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun disconnectAccount(provider: FfiOAuthProvider) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.disconnectAccount(provider) }
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearInfo() {
+        _uiState.update { it.copy(infoMessage = null) }
+    }
+}
+
+fun List<FfiDownloadedEpisode>.activeCount(): Int =
+    count { it.status == FfiDownloadStatus.QUEUED || it.status == FfiDownloadStatus.DOWNLOADING }

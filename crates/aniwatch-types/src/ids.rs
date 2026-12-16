@@ -1,7 +1,8 @@
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// Errors produced when validating untrusted boundary values.
@@ -15,6 +16,8 @@ pub enum ValidationError {
     InvalidScore(u16),
     #[error("invalid image URL: {0}")]
     InvalidImageUrl(&'static str),
+    #[error("invalid OAuth token: {0}")]
+    InvalidToken(&'static str),
 }
 
 macro_rules! define_nonzero_u32_id {
@@ -183,8 +186,7 @@ impl From<EpisodeNumber> for u16 {
 }
 
 /// Validated HTTPS image URL (`<= 2048` bytes, no whitespace/control chars, non-empty host).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SafeImageUrl(Box<str>);
 
 impl SafeImageUrl {
@@ -241,6 +243,136 @@ impl From<SafeImageUrl> for String {
         value.0.into_string()
     }
 }
+
+impl Serialize for SafeImageUrl {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SafeImageUrl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SafeImageUrlVisitor;
+
+        impl Visitor<'_> for SafeImageUrlVisitor {
+            type Value = SafeImageUrl;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a validated https:// image URL string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                SafeImageUrl::try_from(v).map_err(de::Error::custom)
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                SafeImageUrl::try_from(v).map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_str(SafeImageUrlVisitor)
+    }
+}
+
+/// Validated non-empty OAuth bearer/code secret (`<= 4096` bytes, no control/whitespace-only).
+/// Always redacts its value in `Debug` output so secrets cannot leak into logs or error reports.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthToken(Box<str>);
+
+impl OAuthToken {
+    pub const MAX_LEN: usize = 4096;
+
+    /// Returns the raw secret for `Authorization` header construction only.
+    #[inline]
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    fn validate(raw: &str) -> Result<(), ValidationError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ValidationError::InvalidToken("empty or whitespace-only"));
+        }
+        if raw.len() > Self::MAX_LEN {
+            return Err(ValidationError::InvalidToken("exceeds 4096 bytes"));
+        }
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ValidationError::InvalidToken("contains control bytes"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OAuthToken([REDACTED])")
+    }
+}
+
+impl TryFrom<&str> for OAuthToken {
+    type Error = ValidationError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::validate(value)?;
+        Ok(Self(value.trim().into()))
+    }
+}
+
+impl TryFrom<String> for OAuthToken {
+    type Error = ValidationError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::validate(&value)?;
+        let trimmed = value.trim();
+        if trimmed.len() == value.len() {
+            Ok(Self(value.into_boxed_str()))
+        } else {
+            Ok(Self(trimmed.into()))
+        }
+    }
+}
+
+impl From<OAuthToken> for String {
+    fn from(value: OAuthToken) -> Self {
+        value.0.into_string()
+    }
+}
+
+impl Serialize for OAuthToken {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for OAuthToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OAuthTokenVisitor;
+
+        impl Visitor<'_> for OAuthTokenVisitor {
+            type Value = OAuthToken;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a validated OAuth token string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                OAuthToken::try_from(v).map_err(de::Error::custom)
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                OAuthToken::try_from(v).map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_str(OAuthTokenVisitor)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<OAuthToken>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<OAuthToken>>() == 16);
 
 const _: () = assert!(std::mem::size_of::<MediaId>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<MediaId>>() == 4);

@@ -1,0 +1,744 @@
+@file:kotlin.OptIn(ExperimentalMaterial3Api::class)
+
+package dev.aniwatch.ui.player
+
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.media.AudioManager
+import android.net.Uri
+import android.util.Rational
+import androidx.annotation.OptIn
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.BrightnessHigh
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import androidx.media3.ui.PlayerView
+import dev.aniwatch.core.ActivePlayback
+import dev.aniwatch.ui.components.AniChip
+import dev.aniwatch.ui.components.IconAction
+import dev.aniwatch.ui.components.PrimaryButton
+import dev.aniwatch.ui.components.SecondaryButton
+import dev.aniwatch.ui.components.TagPill
+import dev.aniwatch.ui.theme.AniType
+import dev.aniwatch.ui.theme.ImmersiveBarsEffect
+import dev.aniwatch.ui.theme.LocalPalette
+import dev.aniwatch.ui.theme.Radius
+import dev.aniwatch.ui.theme.Space
+import dev.aniwatch.ui.util.formatClock
+import java.io.File
+import kotlinx.coroutines.delay
+import uniffi.aniwatch_ffi.FfiEpisodeRow
+
+private val SpeedOptions = listOf(1.0f to "1×", 1.25f to "1.25×", 1.5f to "1.5×", 2.0f to "2×", 0.75f to "0.75×")
+
+@Stable
+class PlayerUiController {
+    internal var player: ExoPlayer? = null
+
+    fun togglePlayPause() {
+        val p = player ?: return
+        if (p.isPlaying) p.pause() else p.play()
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun Media3PlayerSlot(
+    playback: ActivePlayback,
+    minimized: Boolean,
+    autoSkipOpening: Boolean,
+    autoNextEpisode: Boolean,
+    controller: PlayerUiController,
+    onUpdateHud: (Boolean, Long, Long) -> Unit,
+    onSavePosition: (UInt, UShort, UInt, UInt) -> Unit,
+    onSwitchEpisode: (FfiEpisodeRow) -> Unit,
+    onMinimize: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!minimized) {
+        ImmersiveBarsEffect()
+    }
+
+    val pal = LocalPalette.current
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val audioManager = remember {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+
+    val streamKey = playback.localFilePath ?: playback.stream.url
+    val player = remember(streamKey) {
+        val httpFactory = DefaultHttpDataSource.Factory().apply {
+            setUserAgent(
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+            )
+            setAllowCrossProtocolRedirects(true)
+            setConnectTimeoutMs(8_000)
+            setReadTimeoutMs(15_000)
+            playback.stream.referer?.let { ref ->
+                setDefaultRequestProperties(mapOf("Referer" to ref))
+            }
+        }
+        val dsFactory = DefaultDataSource.Factory(context, httpFactory)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .build()
+            .apply {
+                val uri = playback.localFilePath?.let { Uri.fromFile(File(it)) }
+                    ?: Uri.parse(playback.stream.url)
+                val item = MediaItem.fromUri(uri)
+                val isHls = playback.localFilePath == null &&
+                    playback.stream.url.substringBefore('?').substringBefore('#')
+                        .lowercase().endsWith(".m3u8")
+                if (isHls) {
+                    val hlsSource = HlsMediaSource.Factory(dsFactory)
+                        .setAllowChunklessPreparation(true)
+                        .createMediaSource(item)
+                    setMediaSource(hlsSource)
+                } else {
+                    setMediaItem(item)
+                }
+                if (playback.initialPositionSec > 5u) {
+                    seekTo(playback.initialPositionSec.toLong() * 1000L)
+                }
+                prepare()
+                playWhenReady = true
+            }
+    }
+
+    var isPlaying by remember(player) { mutableStateOf(true) }
+    var isBuffering by remember(player) { mutableStateOf(true) }
+    var posMs by remember(player) { mutableLongStateOf(0L) }
+    var durMs by remember(player) { mutableLongStateOf(0L) }
+    var speed by remember(player) { mutableFloatStateOf(1.0f) }
+    var hudVisible by remember { mutableStateOf(true) }
+    var hudTick by remember { mutableStateOf(0) }
+    var autoSkippedThisEp by remember(streamKey) { mutableStateOf(false) }
+
+    var showTrackSheet by remember { mutableStateOf(false) }
+    var showEpisodesSheet by remember { mutableStateOf(false) }
+    var seekFlashText by remember { mutableStateOf<String?>(null) }
+    var gestureHudText by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // true=brightness, false=volume
+
+    // The full-screen player sits above NavHost. Leave its route intact.
+    BackHandler(
+        enabled = !minimized && !showTrackSheet && !showEpisodesSheet,
+        onBack = onClose,
+    )
+
+    val currentEpIdx = remember(playback.episodes, playback.episode) {
+        playback.episodes.indexOfFirst { it.number == playback.episode }
+    }
+    val prevEpisode = if (currentEpIdx > 0) playback.episodes[currentEpIdx - 1] else null
+    val nextEpisode = if (currentEpIdx >= 0 && currentEpIdx + 1 < playback.episodes.size) {
+        playback.episodes[currentEpIdx + 1]
+    } else {
+        null
+    }
+
+    DisposableEffect(player) {
+        controller.player = player
+        val session = MediaSession.Builder(context, player).build()
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_ENDED && autoNextEpisode && nextEpisode != null) {
+                    val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
+                    if (durSec > 0u) {
+                        onSavePosition(playback.mediaId, playback.episode, durSec, durSec)
+                    }
+                    onSwitchEpisode(nextEpisode)
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            if (controller.player === player) controller.player = null
+            player.removeListener(listener)
+            val posSec = (player.currentPosition / 1000L).coerceAtLeast(0L).toUInt()
+            val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
+            if (durSec > 0u) {
+                onSavePosition(playback.mediaId, playback.episode, posSec, durSec)
+            }
+            session.release()
+            player.release()
+        }
+    }
+
+    // 500ms UI poll + 3s throttled FFI save + auto-skip OP
+    LaunchedEffect(player, autoSkipOpening) {
+        var saveCounter = 0
+        while (true) {
+            val curPos = player.currentPosition.coerceAtLeast(0L)
+            val curDur = player.duration.coerceAtLeast(0L)
+            isPlaying = player.isPlaying
+            posMs = curPos
+            durMs = curDur
+            onUpdateHud(player.isPlaying, curPos / 1000L, curDur / 1000L)
+
+            val posSec = curPos / 1000L
+            val opStart = playback.openingStartSec?.toLong() ?: 0L
+            val opEnd = playback.openingEndSec?.toLong()
+            if (autoSkipOpening && !autoSkippedThisEp && opEnd != null && posSec in opStart until opEnd) {
+                autoSkippedThisEp = true
+                player.seekTo(opEnd * 1000L)
+            }
+
+            saveCounter++
+            if (saveCounter >= 6 && player.isPlaying && curDur > 0L) {
+                saveCounter = 0
+                onSavePosition(
+                    playback.mediaId,
+                    playback.episode,
+                    (curPos / 1000L).toUInt(),
+                    (curDur / 1000L).toUInt(),
+                )
+            }
+            delay(500L)
+        }
+    }
+
+    // Auto-hide HUD after 3.2s
+    LaunchedEffect(hudVisible, hudTick, isPlaying, showTrackSheet, showEpisodesSheet) {
+        if (hudVisible && isPlaying && !showTrackSheet && !showEpisodesSheet) {
+            delay(3_200L)
+            hudVisible = false
+        }
+    }
+
+    // Auto-clear flash overlays
+    LaunchedEffect(seekFlashText) {
+        if (seekFlashText != null) {
+            delay(750L)
+            seekFlashText = null
+        }
+    }
+    LaunchedEffect(gestureHudText) {
+        if (gestureHudText != null) {
+            delay(900L)
+            gestureHudText = null
+        }
+    }
+
+    if (minimized) {
+        Box(modifier = Modifier.size(0.dp)) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        this.player = player
+                        useController = false
+                    }
+                },
+                update = { view -> view.player = player },
+            )
+        }
+        return
+    }
+
+    var draggingSeek by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val inOpening = remember(posMs, playback.openingStartSec, playback.openingEndSec) {
+        val opEnd = playback.openingEndSec?.toLong() ?: return@remember false
+        val opStart = playback.openingStartSec?.toLong() ?: 0L
+        (posMs / 1000L) in opStart until opEnd
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    useController = false
+                }
+            },
+            update = { view -> view.player = player },
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(player) {
+                    detectTapGestures(
+                        onTap = {
+                            hudVisible = !hudVisible
+                            if (hudVisible) hudTick++
+                        },
+                        onDoubleTap = { offset ->
+                            val forward = offset.x >= size.width / 2f
+                            val deltaMs = if (forward) 10_000L else -10_000L
+                            player.seekTo((player.currentPosition + deltaMs).coerceAtLeast(0L))
+                            seekFlashText = if (forward) "+10 сек" else "-10 сек"
+                        },
+                    )
+                }
+                .pointerInput(player) {
+                    detectVerticalDragGestures { change, dragAmount ->
+                        change.consume()
+                        val isLeft = change.position.x < size.width / 2f
+                        if (isLeft && activity != null) {
+                            val lp = activity.window.attributes
+                            val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                            val next = (cur - dragAmount / 600f).coerceIn(0.05f, 1.0f)
+                            lp.screenBrightness = next
+                            activity.window.attributes = lp
+                            gestureHudText = true to "${(next * 100).toInt()}%"
+                        } else if (!isLeft) {
+                            val dir = if (dragAmount < 0f) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+                            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            gestureHudText = false to "${(cur * 100 / max)}%"
+                        }
+                    }
+                },
+        )
+
+        // Buffering indicator
+        if (isBuffering && seekFlashText == null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.60f))
+                    .padding(14.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(30.dp),
+                )
+            }
+        }
+
+        // Gesture / seek flash feedback
+        seekFlashText?.let { txt ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+            ) {
+                Text(txt, style = AniType.bodyStrong, color = Color.White)
+            }
+        }
+        gestureHudText?.let { (isBrightness, value) ->
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 80.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (isBrightness) Icons.Default.BrightnessHigh else Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(value, style = AniType.captionStrong, color = Color.White)
+            }
+        }
+
+        // Skip opening floating pill
+        if (inOpening && playback.openingEndSec != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
+                    .padding(end = Space.MD.dp, bottom = if (hudVisible) 130.dp else 28.dp),
+            ) {
+                PrimaryButton(
+                    label = "Пропустить OP",
+                    icon = Icons.Default.FastForward,
+                    onClick = {
+                        player.seekTo(playback.openingEndSec.toLong() * 1000L)
+                        hudTick++
+                    },
+                )
+            }
+        }
+
+        // Controls HUD overlay
+        AnimatedVisibility(
+            visible = hudVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                // Top scrim & bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)),
+                        )
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                        .padding(horizontal = Space.SM.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    IconAction(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Закрыть плеер",
+                        onClick = onClose,
+                        tint = Color.White,
+                    )
+                    IconAction(
+                        icon = Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Свернуть в мини-плеер",
+                        onClick = onMinimize,
+                        tint = Color.White,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            playback.title,
+                            style = AniType.bodyStrong,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (playback.isOffline) {
+                            TagPill("Офлайн", color = pal.green)
+                        }
+                    }
+                    // Speed pill
+                    val curSpeedLabel = SpeedOptions.firstOrNull { it.first == speed }?.second ?: "${speed}×"
+                    Text(
+                        text = curSpeedLabel,
+                        style = AniType.captionStrong,
+                        color = Color.White,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .clickable {
+                                val nextIdx = (SpeedOptions.indexOfFirst { it.first == speed } + 1) % SpeedOptions.size
+                                val nextSpd = SpeedOptions[nextIdx].first
+                                speed = nextSpd
+                                player.setPlaybackSpeed(nextSpd)
+                                hudTick++
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                    IconAction(
+                        icon = Icons.Default.Audiotrack,
+                        contentDescription = "Дорожки",
+                        onClick = { showTrackSheet = true },
+                        tint = Color.White,
+                    )
+                    if (playback.episodes.size > 1) {
+                        IconAction(
+                            icon = Icons.Default.Layers,
+                            contentDescription = "Серии",
+                            onClick = { showEpisodesSheet = true },
+                            tint = Color.White,
+                        )
+                    }
+                    if (activity != null) {
+                        IconAction(
+                            icon = Icons.Default.PictureInPictureAlt,
+                            contentDescription = "Картинка в картинке",
+                            onClick = {
+                                activity.enterPictureInPictureMode(
+                                    PictureInPictureParams.Builder()
+                                        .setAspectRatio(Rational(16, 9))
+                                        .build(),
+                                )
+                            },
+                            tint = Color.White,
+                        )
+                    }
+                }
+
+                // Bottom scrubber + transport bar
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))),
+                        )
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
+                        .padding(horizontal = Space.MD.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val liveFrac = if (durMs > 0) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+                    val sliderVal = if (draggingSeek) dragFraction else liveFrac
+                    val shownSec = if (draggingSeek && durMs > 0) {
+                        ((dragFraction * durMs).toLong() / 1000L)
+                    } else {
+                        posMs / 1000L
+                    }
+
+                    Slider(
+                        value = sliderVal,
+                        onValueChange = { f ->
+                            draggingSeek = true
+                            dragFraction = f
+                            hudTick++
+                        },
+                        onValueChangeFinished = {
+                            if (durMs > 0) {
+                                player.seekTo((dragFraction * durMs).toLong())
+                            }
+                            draggingSeek = false
+                            hudTick++
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = pal.accent,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${formatClock(shownSec)} / ${formatClock(durMs / 1000L)}",
+                            style = AniType.caption,
+                            color = Color.White.copy(alpha = 0.9f),
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (prevEpisode != null) {
+                                IconAction(
+                                    icon = Icons.Default.SkipPrevious,
+                                    contentDescription = "Предыдущая серия",
+                                    onClick = { onSwitchEpisode(prevEpisode) },
+                                    tint = Color.White,
+                                )
+                            }
+                            IconAction(
+                                icon = Icons.Default.FastRewind,
+                                contentDescription = "-10 сек",
+                                onClick = {
+                                    player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
+                                    hudTick++
+                                },
+                                tint = Color.White,
+                            )
+                            IconAction(
+                                icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Пауза" else "Играть",
+                                onClick = {
+                                    if (player.isPlaying) player.pause() else player.play()
+                                    hudTick++
+                                },
+                                tint = Color.Black,
+                                background = Color.White,
+                                modifier = Modifier.size(48.dp),
+                            )
+                            IconAction(
+                                icon = Icons.Default.FastForward,
+                                contentDescription = "+10 сек",
+                                onClick = {
+                                    player.seekTo(player.currentPosition + 10_000L)
+                                    hudTick++
+                                },
+                                tint = Color.White,
+                            )
+                            if (nextEpisode != null) {
+                                IconAction(
+                                    icon = Icons.Default.SkipNext,
+                                    contentDescription = "Следующая серия",
+                                    onClick = { onSwitchEpisode(nextEpisode) },
+                                    tint = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTrackSheet) {
+        val groups = player.currentTracks.groups
+            .filter { it.type == C.TRACK_TYPE_AUDIO || it.type == C.TRACK_TYPE_TEXT }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showTrackSheet = false },
+            sheetState = sheetState,
+            containerColor = pal.surfaceCard,
+            contentColor = pal.ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Space.MD.dp)
+                    .padding(bottom = Space.LG.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Аудио и субтитры", style = AniType.displayMd, color = pal.ink)
+                if (groups.isEmpty()) {
+                    Text("Дополнительные дорожки не найдены", style = AniType.body, color = pal.inkMuted)
+                } else {
+                    groups.forEachIndexed { idx, group ->
+                        val kind = if (group.type == C.TRACK_TYPE_AUDIO) "Аудио" else "Субтитры"
+                        val fmt = group.getTrackFormat(0)
+                        val lang = fmt.label ?: fmt.language ?: "#${idx + 1}"
+                        SecondaryButton(
+                            label = "$kind: $lang",
+                            onClick = {
+                                player.trackSelectionParameters = player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, 0))
+                                    .build()
+                                showTrackSheet = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEpisodesSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showEpisodesSheet = false },
+            sheetState = sheetState,
+            containerColor = pal.surfaceCard,
+            contentColor = pal.ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .padding(horizontal = Space.MD.dp)
+                    .padding(bottom = Space.LG.dp),
+                verticalArrangement = Arrangement.spacedBy(Space.SM.dp),
+            ) {
+                Text("Серии", style = AniType.displayMd, color = pal.ink)
+                LazyColumn(
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(playback.episodes, key = { it.number.toInt() }) { ep ->
+                        val cur = ep.number == playback.episode
+                        AniChip(
+                            label = buildString {
+                                append("Серия ${ep.number}")
+                                if (ep.watched) append(" ✓")
+                            },
+                            selected = cur,
+                            onClick = {
+                                showEpisodesSheet = false
+                                if (!cur) onSwitchEpisode(ep)
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,409 +1,481 @@
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
-use aniwatch_core::{CoreCommand, ImageTarget};
-use aniwatch_types::soa::MediaCardTable;
-use aniwatch_types::{LoadPriority, MediaFormat, SearchFilter, SearchResults, ViewportRange};
-use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, UniformListScrollHandle, Window, div, px, uniform_list,
-};
+use aniwatch_core::CoreCommand;
+use aniwatch_types::{CatalogSort, MediaFormat, MediaId, MediaSeason, SearchFilter, SearchResults};
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
+use crate::image_cache::L1ImageCache;
 use crate::runtime::CoreBridge;
-use crate::theme::Theme;
-use crate::views::card::{CardSelected, MediaCardView};
+use crate::theme::{ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+use crate::views::card::{CardGrid, CardRenderer};
+use crate::views::genres::CATALOG_GENRES;
 
-const GRID_COLUMNS: usize = 4;
-const SEARCH_SURFACE_ID: u16 = 10;
+const CATALOG_SURFACE_ID: u16 = 100;
 
-/// Virtualized Russian Animori Search screen with debounced `Task<()>` cancellation.
+const SORT_LABELS: [&str; 4] = ["Популярные", "В тренде", "Рейтинг", "Новинки"];
+
+const FORMAT_OPTIONS: [(MediaFormat, &str); 5] = [
+    (MediaFormat::Tv, "ТВ-сериал"),
+    (MediaFormat::Movie, "Фильм"),
+    (MediaFormat::Ova, "OVA"),
+    (MediaFormat::Ona, "ONA"),
+    (MediaFormat::Special, "Спецвыпуск"),
+];
+
+const SEASON_OPTIONS: [(MediaSeason, &str); 4] = [
+    (MediaSeason::Winter, "Зима"),
+    (MediaSeason::Spring, "Весна"),
+    (MediaSeason::Summer, "Лето"),
+    (MediaSeason::Fall, "Осень"),
+];
+
 pub struct CatalogView {
-    bridge: CoreBridge,
-    theme: Theme,
+    prefer_russian: bool,
+    censorship_enabled: bool,
     query: String,
-    query_display: SharedString,
-    selected_format: Option<MediaFormat>,
-    table: MediaCardTable,
-    cards: Vec<Entity<MediaCardView>>,
-    debounce_task: Option<Task<()>>,
-    scroll_handle: UniformListScrollHandle,
-    last_viewport: Option<ViewportRange>,
-    focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
-}
+    last_query: String,
+    pending_debounce: Option<Instant>,
+    focus_requested: bool,
 
-impl EventEmitter<CardSelected> for CatalogView {}
+    sort_idx: usize,
+    selected_format: Option<MediaFormat>,
+    selected_season: Option<MediaSeason>,
+    selected_year: Option<u16>,
+    selected_genres: SmallVec<[SmolStr; 4]>,
+    hide_completed: bool,
+    filters_open: bool,
+    completed_ids: HashSet<MediaId>,
+
+    grid: CardGrid,
+    year_text: String,
+    page: u16,
+    has_more: bool,
+    loading: bool,
+    prefetched: HashSet<MediaId>,
+}
 
 impl CatalogView {
-    pub fn new(bridge: CoreBridge, theme: Theme, cx: &mut Context<Self>) -> Self {
-        Self {
-            bridge,
-            theme,
-            query: String::new(),
-            query_display: SharedString::new_static(""),
-            selected_format: None,
-            table: MediaCardTable::new(),
-            cards: Vec::new(),
-            debounce_task: None,
-            scroll_handle: UniformListScrollHandle::default(),
-            last_viewport: None,
-            focus_handle: cx.focus_handle(),
-            _subscriptions: Vec::new(),
-        }
-    }
-
-    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        self.theme = theme;
-        for card in &self.cards {
-            card.update(cx, |c, cx| c.set_theme(theme, cx));
-        }
-        cx.notify();
-    }
-
-    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
-        for (idx, card) in self.cards.iter().enumerate() {
-            if let Some(row) = self.table.get(idx) {
-                let title = row.display_title(prefer_russian);
-                card.update(cx, |c, cx| c.set_title(title, cx));
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn apply_results(
-        &mut self,
-        results: &SearchResults,
+    #[must_use]
+    pub fn new(
+        bridge: &CoreBridge,
+        completed_ids: HashSet<MediaId>,
         prefer_russian: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let theme = self.theme;
-        let mut subscriptions = Vec::with_capacity(results.cards.len());
-        let mut cards = Vec::with_capacity(results.cards.len());
-        for idx in 0..results.cards.len() {
-            if let Some(row) = results.cards.get(idx) {
-                let bridge_clone = self.bridge.clone();
-                let entity =
-                    cx.new(|_| MediaCardView::from_ref(row, prefer_russian, bridge_clone, theme));
-                subscriptions.push(cx.subscribe(
-                    &entity,
-                    |_this, _emitter, event: &CardSelected, cx| {
-                        cx.emit(event.clone());
-                    },
-                ));
-                cards.push(entity);
-            }
-        }
-        self.table = results.cards.clone();
-        self.cards = cards;
-        self.last_viewport = None;
-        self._subscriptions = subscriptions;
-        cx.notify();
-    }
-
-    pub fn trigger_search_now(&mut self) {
-        self.debounce_task = None;
-        let filter = SearchFilter {
-            query: SmolStr::new(self.query.trim()),
-            format: self.selected_format,
-            season: None,
-            year: None,
-            genres: SmallVec::new(),
+        censorship_enabled: bool,
+    ) -> Self {
+        let mut view = Self {
+            prefer_russian,
+            censorship_enabled,
+            query: String::new(),
+            last_query: String::new(),
+            pending_debounce: None,
+            focus_requested: false,
+            sort_idx: 0,
+            selected_format: None,
+            selected_season: None,
+            selected_year: None,
+            selected_genres: SmallVec::new(),
+            hide_completed: false,
+            filters_open: false,
+            completed_ids,
+            grid: CardGrid::default(),
+            year_text: String::new(),
             page: 1,
+            has_more: false,
+            loading: false,
+            prefetched: HashSet::new(),
         };
-        self.bridge.dispatch(CoreCommand::Search(Box::new(filter)));
+        view.dispatch_search(1, bridge);
+        view
     }
 
-    fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
+    pub fn focus_search(&mut self) {
+        self.focus_requested = true;
+    }
+
+    pub fn set_prefer_russian(&mut self, prefer: bool) {
+        self.prefer_russian = prefer;
+    }
+
+    pub fn set_censorship_enabled(&mut self, enabled: bool, bridge: &CoreBridge) {
+        if self.censorship_enabled != enabled {
+            self.censorship_enabled = enabled;
+            if enabled {
+                self.selected_genres
+                    .retain(|g| g.as_str() != "Hentai" && g.as_str() != "Хентай");
+            }
+            self.dispatch_search(1, bridge);
+        }
+    }
+
+    pub fn set_completed_ids(&mut self, ids: HashSet<MediaId>) {
+        self.completed_ids = ids;
+        if self.hide_completed {
+            self.rebuild_cards();
+        }
+    }
+
+    pub fn apply_sort(&mut self, sort: CatalogSort, bridge: &CoreBridge) {
+        let idx = match sort {
+            CatalogSort::Popularity => 0,
+            CatalogSort::Trending => 1,
+            CatalogSort::Score => 2,
+            CatalogSort::Newest => 3,
+        };
+        self.sort_idx = idx;
+        self.apply_query("", bridge);
+    }
+
+    pub fn apply_genre(&mut self, genre: SmolStr, bridge: &CoreBridge) {
+        self.query.clear();
+        self.last_query.clear();
+        self.pending_debounce = None;
+        self.selected_format = None;
+        self.selected_season = None;
+        self.selected_year = None;
+        self.year_text.clear();
+        self.selected_genres.clear();
+        self.selected_genres.push(genre);
+        self.filters_open = true;
+        self.dispatch_search(1, bridge);
+    }
+
+    pub fn apply_query(&mut self, query: &str, bridge: &CoreBridge) {
+        self.query = query.to_owned();
+        self.last_query = self.query.clone();
+        self.pending_debounce = None;
+        self.selected_format = None;
+        self.selected_season = None;
+        self.selected_year = None;
+        self.year_text.clear();
+        self.selected_genres.clear();
+        self.dispatch_search(1, bridge);
+    }
+
+    fn selected_sort(&self) -> CatalogSort {
+        match self.sort_idx {
+            1 => CatalogSort::Trending,
+            2 => CatalogSort::Score,
+            3 => CatalogSort::Newest,
+            _ => CatalogSort::Popularity,
+        }
+    }
+
+    fn dispatch_search(&mut self, page: u16, bridge: &CoreBridge) {
+        self.loading = true;
+        if page == 1 {
+            self.pending_debounce = None;
+        }
         let filter = SearchFilter {
-            query: SmolStr::new(self.query.trim()),
+            query: SmolStr::from(self.query.trim()),
+            genres: self.selected_genres.clone(),
+            year: self.selected_year,
+            season: self.selected_season,
             format: self.selected_format,
-            season: None,
-            year: None,
-            genres: SmallVec::new(),
-            page: 1,
+            sort: self.selected_sort(),
+            page,
         };
-        let bridge = self.bridge.clone();
-        self.debounce_task = Some(cx.spawn(async move |_this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            bridge.dispatch(CoreCommand::Search(Box::new(filter)));
-        }));
+        bridge.dispatch(CoreCommand::Search(Box::new(filter)));
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let ctrl_u = event.keystroke.modifiers.control && key == "u";
-        if key == "backspace" {
-            if !self.query.is_empty() {
-                self.query.pop();
-                self.query_display = SharedString::from(self.query.clone());
-                self.schedule_debounced_search(cx);
-                cx.notify();
-            }
-        } else if key == "enter" {
-            self.trigger_search_now();
-        } else if key == "escape" || ctrl_u {
-            if !self.query.is_empty() {
-                self.query.clear();
-                self.query_display = SharedString::new_static("");
-                self.schedule_debounced_search(cx);
-                cx.notify();
-            }
-        } else if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-            if let Some(ch) = &event.keystroke.key_char {
-                if !ch.chars().any(char::is_control) {
-                    self.query.push_str(ch);
-                    self.query_display = SharedString::from(self.query.clone());
-                    self.schedule_debounced_search(cx);
-                    cx.notify();
-                }
-            }
+    pub fn apply_results(&mut self, res: &SearchResults) {
+        self.loading = false;
+        self.page = res.page;
+        self.has_more = res.has_more;
+
+        if res.page <= 1 {
+            self.grid = CardGrid::default();
+            self.prefetched.clear();
         }
+        self.grid.append(
+            &res.cards,
+            self.hide_completed.then_some(&self.completed_ids),
+        );
     }
 
-    fn report_viewport(&mut self, visible_rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
-        let total = self.cards.len();
-        let visible_start = visible_rows.start.saturating_mul(GRID_COLUMNS).min(total);
-        let visible_end = visible_rows.end.saturating_mul(GRID_COLUMNS).min(total);
-        let preload_start = visible_rows
-            .start
-            .saturating_sub(1)
-            .saturating_mul(GRID_COLUMNS)
-            .min(total);
-        let preload_end = visible_rows
-            .end
-            .saturating_add(2)
-            .saturating_mul(GRID_COLUMNS)
-            .min(total);
+    fn rebuild_cards(&mut self) {
+        self.grid
+            .refilter(self.hide_completed.then_some(&self.completed_ids));
+    }
 
-        let Ok(range) = ViewportRange::new(
-            SEARCH_SURFACE_ID,
-            visible_start as u32,
-            visible_end.max(visible_start) as u32,
-            preload_start as u32,
-            preload_end.max(preload_start) as u32,
-        ) else {
-            return;
-        };
+    fn active_filter_count(&self) -> usize {
+        usize::from(self.selected_format.is_some())
+            + usize::from(self.selected_season.is_some())
+            + usize::from(self.selected_year.is_some())
+            + self.selected_genres.len()
+            + usize::from(self.hide_completed)
+    }
 
-        if self.last_viewport == Some(range) {
-            return;
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        bridge: &CoreBridge,
+        cache: &mut L1ImageCache,
+        pal: ApplePalette,
+        upscale: bool,
+    ) -> Option<MediaId> {
+        let mut clicked_id = None;
+
+        if let Some(deadline) = self.pending_debounce {
+            let now = Instant::now();
+            if now >= deadline {
+                self.pending_debounce = None;
+                self.dispatch_search(1, bridge);
+            } else {
+                ui.ctx.request_repaint_after(deadline - now);
+            }
         }
-        self.last_viewport = Some(range);
 
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |this, cx| {
-                let mut visible_targets: Vec<ImageTarget> =
-                    Vec::with_capacity(visible_end.saturating_sub(visible_start));
-                for (idx, card) in this.cards.iter().enumerate() {
-                    if idx >= visible_start && idx < visible_end {
-                        card.update(cx, |c, cx| {
-                            c.ensure_poster(&this.bridge, LoadPriority::Visible, cx);
-                        });
-                        visible_targets.push(ImageTarget {
-                            media_id: this.table.ids[idx],
-                            thumb_url: this.table.thumb_urls[idx].clone(),
-                            cover_url: this.table.cover_urls[idx].clone(),
-                            banner_url: None,
-                        });
-                    } else if (idx >= preload_start && idx < visible_start)
-                        || (idx >= visible_end && idx < preload_end)
-                    {
-                        card.update(cx, |c, cx| {
-                            c.ensure_poster(&this.bridge, LoadPriority::Preload, cx);
-                        });
-                    } else {
-                        card.update(cx, |c, _| c.cancel_pending());
+        ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+            ui.with_max_width(1340.0, |ui| {
+                let filter_width = 148.0;
+                let sort_width = (ui.available_width() * 0.38).clamp(410.0, 500.0);
+                let search_width =
+                    ui.available_width() - sort_width - filter_width - 2.0 * SPACE_SM;
+                ui.horizontal(|ui| {
+                    ui.spacing = SPACE_SM;
+                    let search_resp = ui.add(
+                        TextEdit::new(&mut self.query)
+                            .search()
+                            .hint("Поиск аниме…")
+                            .width(search_width),
+                    );
+                    if self.focus_requested {
+                        self.focus_requested = false;
+                        ui.ctx.set_focus(Some(search_resp.id));
                     }
+                    if self.query != self.last_query {
+                        self.last_query = self.query.clone();
+                        self.pending_debounce = Some(Instant::now() + Duration::from_millis(260));
+                        ui.ctx.request_repaint_after(Duration::from_millis(260));
+                    }
+                    if ui.ctx.shows_focus(search_resp.id) && ui.ctx.input.take_key(Key::Enter) {
+                        self.pending_debounce = None;
+                        self.dispatch_search(1, bridge);
+                    }
+
+                    let prev_sort = self.sort_idx;
+                    ui.add(
+                        pal.segmented(&mut self.sort_idx, &SORT_LABELS)
+                            .width(sort_width)
+                            .fit(),
+                    );
+                    if self.sort_idx != prev_sort {
+                        self.dispatch_search(1, bridge);
+                    }
+
+                    let f_count = self.active_filter_count();
+                    let filter_label = if f_count > 0 {
+                        format!("Фильтры ({f_count})")
+                    } else {
+                        "Фильтры".to_owned()
+                    };
+                    if ui
+                        .add(
+                            Button::new(&filter_label)
+                                .icon(Icon::Sliders)
+                                .width(filter_width)
+                                .selected(self.filters_open),
+                        )
+                        .clicked()
+                    {
+                        self.filters_open = !self.filters_open;
+                    }
+                });
+
+                // Expandable Filter Utility Card (stable scope_id)
+                ui.scope_id(Id::new("catalog-filters-scope"), |ui| {
+                    if self.filters_open {
+                        ui.space(SPACE_SM);
+                        ui.card(|ui| {
+                            ui.padded(vec2(SPACE_MD, SPACE_SM), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.styled_text("Формат:", AppleType::caption_strong(), pal.ink);
+                                    ui.space(SPACE_XS);
+                                    for (fmt, label) in FORMAT_OPTIONS {
+                                        let active = self.selected_format == Some(fmt);
+                                        if ui
+                                            .add(Button::new(label).small().selected(active))
+                                            .clicked()
+                                        {
+                                            self.selected_format =
+                                                if active { None } else { Some(fmt) };
+                                            self.dispatch_search(1, bridge);
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.styled_text("Сезон:", AppleType::caption_strong(), pal.ink);
+                                    ui.space(SPACE_XS);
+                                    for (season, label) in SEASON_OPTIONS {
+                                        let active = self.selected_season == Some(season);
+                                        if ui
+                                            .add(Button::new(label).small().selected(active))
+                                            .clicked()
+                                        {
+                                            self.selected_season =
+                                                if active { None } else { Some(season) };
+                                            self.dispatch_search(1, bridge);
+                                        }
+                                    }
+                                    ui.styled_text("Год", AppleType::caption_strong(), pal.ink);
+                                    ui.add(
+                                        TextEdit::new(&mut self.year_text)
+                                            .hint("Любой")
+                                            .width(98.0),
+                                    );
+                                    self.year_text.retain(|c| c.is_ascii_digit());
+                                    self.year_text.truncate(4);
+                                    let year = self
+                                        .year_text
+                                        .parse::<u16>()
+                                        .ok()
+                                        .filter(|y| (1960..=2100).contains(y));
+                                    if (self.year_text.is_empty() || year.is_some())
+                                        && year != self.selected_year
+                                    {
+                                        self.selected_year = year;
+                                        self.dispatch_search(1, bridge);
+                                    }
+                                    if !self.year_text.is_empty() && year.is_none() {
+                                        ui.styled_text(
+                                            "1960–2100",
+                                            AppleType::fine_print(),
+                                            pal.ink_muted,
+                                        );
+                                    }
+                                });
+
+                                self.genre_filters(ui, bridge);
+                                ui.horizontal(|ui| {
+                                    let prev_hide = self.hide_completed;
+                                    ui.toggle(&mut self.hide_completed, "Скрыть просмотренные");
+                                    if self.hide_completed != prev_hide {
+                                        self.rebuild_cards();
+                                    }
+                                    if (self.active_filter_count() > 0
+                                        || !self.year_text.is_empty())
+                                        && ui.add(Button::new("Сбросить").plain().small()).clicked()
+                                    {
+                                        self.selected_format = None;
+                                        self.selected_season = None;
+                                        self.selected_year = None;
+                                        self.year_text.clear();
+                                        self.selected_genres.clear();
+                                        self.hide_completed = false;
+                                        self.dispatch_search(1, bridge);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+
+                ui.space(4.0);
+
+                if self.grid.is_empty() && !self.loading && !self.has_more {
+                    ui.card(|ui| {
+                        ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+                            ui.styled_text("Ничего не найдено", AppleType::body_strong(), pal.ink);
+                            ui.space(4.0);
+                            ui.styled_text(
+                                "Попробуйте изменить запрос или сбросить фильтры.",
+                                AppleType::caption(),
+                                pal.ink_muted,
+                            );
+                        });
+                    });
+                    return;
                 }
 
-                let preload_targets: Vec<ImageTarget> = (preload_start..preload_end)
-                    .filter(|&idx| idx < visible_start || idx >= visible_end)
-                    .map(|idx| ImageTarget {
-                        media_id: this.table.ids[idx],
-                        thumb_url: this.table.thumb_urls[idx].clone(),
-                        cover_url: this.table.cover_urls[idx].clone(),
-                        banner_url: None,
-                    })
-                    .collect();
+                let near_bottom =
+                    ScrollArea::new()
+                        .id("catalog-grid")
+                        .insets(0.0, 88.0)
+                        .show(ui, |ui| {
+                            let mut renderer = CardRenderer {
+                                cache,
+                                bridge,
+                                pal,
+                                upscale,
+                                prefer_russian: self.prefer_russian,
+                                prefetched: &mut self.prefetched,
+                            };
+                            let (clicked, near) =
+                                self.grid.show(ui, CATALOG_SURFACE_ID, &mut renderer);
+                            clicked_id = clicked;
+                            if self.loading {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spinner();
+                                });
+                            }
+                            near || self.grid.is_empty()
+                        });
 
-                this.bridge
-                    .update_viewport(range, &visible_targets, &preload_targets);
+                if near_bottom && self.has_more && !self.loading && self.pending_debounce.is_none()
+                {
+                    self.dispatch_search(self.page.saturating_add(1), bridge);
+                }
             });
         });
+
+        clicked_id
     }
-}
 
-impl Focusable for CatalogView {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for CatalogView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let selected_fmt = self.selected_format;
-        let search_focused = self.focus_handle.is_focused(window);
-
-        let formats: [(Option<MediaFormat>, &'static str); 6] = [
-            (None, "Все"),
-            (Some(MediaFormat::Tv), "ТВ"),
-            (Some(MediaFormat::Movie), "Фильм"),
-            (Some(MediaFormat::Ova), "OVA"),
-            (Some(MediaFormat::Ona), "ONA"),
-            (Some(MediaFormat::Special), "Спешл"),
-        ];
-
-        let chips = formats.into_iter().enumerate().map(|(idx, (fmt_opt, label))| {
-            let active = selected_fmt == fmt_opt;
-            div()
-                .id(("catalog-fmt", idx))
-                .px(px(12.0))
-                .py(px(5.0))
-                .rounded(px(999.0))
-                .cursor_pointer()
-                .bg(if active {
-                    theme.accent_soft
-                } else {
-                    theme.panel
-                })
-                .border_1()
-                .border_color(if active {
-                    theme.accent
-                } else {
-                    theme.line_soft
-                })
-                .text_xs()
-                .text_color(if active { theme.text } else { theme.dim })
-                .on_click(cx.listener(move |this, _ev, _win, cx| {
-                    this.selected_format = fmt_opt;
-                    this.trigger_search_now();
-                    cx.notify();
-                }))
-                .child(label)
-        });
-
-        let search_text = if self.query_display.is_empty() {
-            SharedString::new_static("⌕ Поиск аниме...")
-        } else {
-            self.query_display.clone()
-        };
-
-        let controls = div()
-            .p(px(18.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("catalog-search-input")
-                            .track_focus(&self.focus_handle)
-                            .on_click(cx.listener(|this, _ev, window, _cx| {
-                                window.focus(&this.focus_handle);
-                            }))
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
-                                this.handle_key_down(ev, cx);
-                            }))
-                            .flex_1()
-                            .px(px(16.0))
-                            .py(px(9.0))
-                            .rounded(px(999.0))
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(if search_focused {
-                                theme.accent
-                            } else {
-                                theme.line_soft
-                            })
-                            .cursor_text()
-                            .text_sm()
-                            .text_color(if self.query_display.is_empty() {
-                                theme.faint
-                            } else {
-                                theme.text
-                            })
-                            .child(search_text),
-                    )
-                    .child(
-                        div()
-                            .id("catalog-search-btn")
-                            .px(px(16.0))
-                            .py(px(9.0))
-                            .rounded(px(999.0))
-                            .bg(theme.accent)
-                            .text_xs()
-                            .text_color(theme.on_accent)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, _cx| {
-                                this.trigger_search_now();
-                            }))
-                            .child("Найти"),
-                    ),
-            )
-            .child(div().flex().items_center().gap(px(8.0)).children(chips));
-
-        let body = if self.cards.is_empty() {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.faint)
-                .child("Введите название или выберите формат для поиска.")
-        } else {
-            let row_count = self.cards.len().div_ceil(GRID_COLUMNS);
-            let scroll_handle = self.scroll_handle.clone();
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .px(px(18.0))
-                .pb(px(16.0))
-                .child(
-                    uniform_list(
-                        "catalog-grid",
-                        row_count,
-                        cx.processor(|this, range: std::ops::Range<usize>, _win, cx| {
-                            this.report_viewport(range.clone(), cx);
-                            range
-                                .map(|row_idx| {
-                                    let start = row_idx * GRID_COLUMNS;
-                                    let end = (start + GRID_COLUMNS).min(this.cards.len());
-                                    div()
-                                        .w_full()
-                                        .h(px(316.0))
-                                        .flex()
-                                        .gap(px(14.0))
-                                        .pb(px(12.0))
-                                        .children(this.cards[start..end].iter().cloned())
-                                })
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(scroll_handle)
-                    .size_full(),
-                )
-        };
-
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(controls)
-            .child(body)
+    fn genre_filters(&mut self, ui: &mut Ui, bridge: &CoreBridge) {
+        let mut options = SmallVec::<[(&str, &str); 24]>::from_slice(&CATALOG_GENRES);
+        if !self.censorship_enabled {
+            options.push(("Hentai", "Хентай"));
+        }
+        for genre in &self.selected_genres {
+            if !options.iter().any(|&(key, _)| key == genre.as_str()) {
+                options.push((genre, genre));
+            }
+        }
+        let mut toggle = None;
+        let width = ui.available_width();
+        let mut rest = options.as_slice();
+        while !rest.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing = SPACE_XS;
+                let mut used = 0.0;
+                while let Some((&(key, label), tail)) = rest.split_first() {
+                    let chip_width = ui
+                        .layout_text(label, &AppleType::fine_print().weight(Weight::Semibold))
+                        .size
+                        .x
+                        + 24.0;
+                    if used > 0.0 && used + chip_width > width {
+                        break;
+                    }
+                    let active = self.selected_genres.iter().any(|g| g.as_str() == key);
+                    if ui
+                        .add(
+                            Button::new(label)
+                                .small()
+                                .width(chip_width)
+                                .selected(active),
+                        )
+                        .clicked()
+                    {
+                        toggle = Some((SmolStr::new(key), active));
+                    }
+                    used += chip_width + SPACE_XS;
+                    rest = tail;
+                }
+            });
+        }
+        drop(options);
+        if let Some((genre, active)) = toggle {
+            if active {
+                self.selected_genres.retain(|g| g != &genre);
+            } else {
+                self.selected_genres.push(genre);
+            }
+            self.dispatch_search(1, bridge);
+        }
     }
 }

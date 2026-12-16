@@ -1,6 +1,12 @@
 //! Safe RAII FFI wrapper over `/usr/include/ncnn/c_api.h` for 2x anime cover upscaling.
 
+#[cfg(feature = "ncnn-upscale")]
 use std::path::PathBuf;
+
+pub const TILE_CONTENT: usize = 128;
+pub const TILE_PAD: usize = 8;
+pub const TILE_IN: usize = TILE_CONTENT + TILE_PAD * 2; // 144 (multiple of 8)
+pub const TILE_OUT: usize = TILE_IN * 2; // 288
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -10,25 +16,81 @@ pub enum UpscalerStatus {
     Unavailable = 2,
 }
 
+impl UpscalerStatus {
+    #[cfg(feature = "ncnn-upscale")]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Vulkan,
+            1 => Self::Cpu,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Fills a `TILE_IN x TILE_IN` RGBA/BGRA tile with `TILE_PAD` border clamping.
+pub fn fill_padded_tile(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    dst: &mut [u8],
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let left_clamp = TILE_PAD.saturating_sub(x0).min(TILE_IN);
+    let sx_start = (x0 + left_clamp).saturating_sub(TILE_PAD);
+    let copy_px = if sx_start < w {
+        (w - sx_start).min(TILE_IN - left_clamp)
+    } else {
+        0
+    };
+    let right_start = left_clamp + copy_px;
+
+    for ty in 0..TILE_IN {
+        let sy = (y0 + ty).saturating_sub(TILE_PAD).min(h - 1);
+        let src_row_off = sy * w * 4;
+        let dst_row = &mut dst[ty * TILE_IN * 4..(ty + 1) * TILE_IN * 4];
+
+        if left_clamp > 0 {
+            let first_px = &src[src_row_off..src_row_off + 4];
+            for tx in 0..left_clamp {
+                dst_row[tx * 4..tx * 4 + 4].copy_from_slice(first_px);
+            }
+        }
+        if copy_px > 0 {
+            let s_off = src_row_off + sx_start * 4;
+            let d_off = left_clamp * 4;
+            dst_row[d_off..d_off + copy_px * 4]
+                .copy_from_slice(&src[s_off..s_off + copy_px * 4]);
+        }
+        if right_start < TILE_IN {
+            let last_px = &src[src_row_off + (w - 1) * 4..src_row_off + w * 4];
+            for tx in right_start..TILE_IN {
+                dst_row[tx * 4..tx * 4 + 4].copy_from_slice(last_px);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ncnn-upscale")]
 mod imp {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use parking_lot::Mutex;
 
-    use super::{UpscalerStatus, discover_model_paths};
-
-    const TILE_CONTENT: usize = 128;
-    const TILE_PAD: usize = 8;
-    const TILE_IN: usize = TILE_CONTENT + TILE_PAD * 2; // 144 (multiple of 8)
-    const TILE_OUT: usize = TILE_IN * 2; // 288
+    use super::{
+        TILE_CONTENT, TILE_IN, TILE_OUT, UpscalerStatus, discover_model_paths, fill_padded_tile,
+    };
 
     const NCNN_MAT_PIXEL_RGB: c_int = 1;
-    const NCNN_MAT_PIXEL_BGRA: c_int = 5;
-    const BGRA_TO_RGB: c_int = NCNN_MAT_PIXEL_BGRA | (NCNN_MAT_PIXEL_RGB << 16);
-    const RGB_TO_BGRA: c_int = NCNN_MAT_PIXEL_RGB | (NCNN_MAT_PIXEL_BGRA << 16);
+    const NCNN_MAT_PIXEL_RGBA: c_int = 4;
+    const RGBA_TO_RGB: c_int = NCNN_MAT_PIXEL_RGBA | (NCNN_MAT_PIXEL_RGB << 16);
+    const RGB_TO_RGBA: c_int = NCNN_MAT_PIXEL_RGB | (NCNN_MAT_PIXEL_RGBA << 16);
 
     #[repr(C)]
     struct NcnnOptionOpaque {
@@ -176,20 +238,30 @@ mod imp {
             Some(net)
         }
 
-        fn infer_tile_144_bgra(&self, tile_in_bgra: &[u8], tile_out_bgra: &mut [u8]) -> bool {
-            debug_assert_eq!(tile_in_bgra.len(), TILE_IN * TILE_IN * 4);
-            debug_assert_eq!(tile_out_bgra.len(), TILE_OUT * TILE_OUT * 4);
+        fn infer_tile_144_rgba(&self, tile_in_rgba: &[u8], tile_out_rgba: &mut [u8]) -> bool {
+            self.infer_tile_144_with_format(tile_in_rgba, tile_out_rgba, RGBA_TO_RGB, RGB_TO_RGBA)
+        }
+
+        fn infer_tile_144_with_format(
+            &self,
+            tile_in: &[u8],
+            tile_out: &mut [u8],
+            in_fmt: c_int,
+            out_fmt: c_int,
+        ) -> bool {
+            debug_assert_eq!(tile_in.len(), TILE_IN * TILE_IN * 4);
+            debug_assert_eq!(tile_out.len(), TILE_OUT * TILE_OUT * 4);
 
             const IN_NAME: &CStr = c"in0";
             const OUT_NAME: &CStr = c"out0";
             const NORM_IN: [f32; 3] = [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0];
             const SCALE_OUT: [f32; 3] = [255.0, 255.0, 255.0];
 
-            // SAFETY: `tile_in_bgra` has exact `TILE_IN * TILE_IN * 4` bytes.
+            // SAFETY: `tile_in` has exact `TILE_IN * TILE_IN * 4` bytes.
             let in_mat = unsafe {
                 ncnn_mat_from_pixels(
-                    tile_in_bgra.as_ptr(),
-                    BGRA_TO_RGB,
+                    tile_in.as_ptr(),
+                    in_fmt,
                     TILE_IN as c_int,
                     TILE_IN as c_int,
                     (TILE_IN * 4) as c_int,
@@ -251,7 +323,7 @@ mod imp {
                 && has_data;
 
             if ok {
-                // SAFETY: `out_mat` is 288x288x3; `SCALE_OUT` has 3 floats; `tile_out_bgra` has 288*288*4 bytes.
+                // SAFETY: `out_mat` is 288x288x3; `SCALE_OUT` has 3 floats; `tile_out` has 288*288*4 bytes.
                 unsafe {
                     ncnn_mat_substract_mean_normalize(
                         out_mat,
@@ -260,8 +332,8 @@ mod imp {
                     );
                     ncnn_mat_to_pixels(
                         out_mat,
-                        tile_out_bgra.as_mut_ptr(),
-                        RGB_TO_BGRA,
+                        tile_out.as_mut_ptr(),
+                        out_fmt,
                         (TILE_OUT * 4) as c_int,
                     );
                 }
@@ -284,13 +356,21 @@ mod imp {
 
     struct InnerState {
         net: Option<NcnnNet>,
-        status: UpscalerStatus,
         param_path: PathBuf,
         bin_path: PathBuf,
+        tile_in: Vec<u8>,
+        tile_out: Vec<u8>,
     }
 
     pub struct NcnnUpscaler {
+        status: AtomicU8,
         inner: Mutex<InnerState>,
+    }
+
+    impl Default for NcnnUpscaler {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl NcnnUpscaler {
@@ -298,11 +378,13 @@ mod imp {
         pub fn new() -> Self {
             let Some((param_path, bin_path)) = discover_model_paths() else {
                 return Self {
+                    status: AtomicU8::new(UpscalerStatus::Unavailable as u8),
                     inner: Mutex::new(InnerState {
                         net: None,
-                        status: UpscalerStatus::Unavailable,
                         param_path: PathBuf::new(),
                         bin_path: PathBuf::new(),
+                        tile_in: Vec::new(),
+                        tile_out: Vec::new(),
                     }),
                 };
             };
@@ -310,11 +392,13 @@ mod imp {
             if let Some(net) = NcnnNet::load(&param_path, &bin_path, true) {
                 tracing::info!("ncnn 2x upscaler initialized (Vulkan FP16)");
                 return Self {
+                    status: AtomicU8::new(UpscalerStatus::Vulkan as u8),
                     inner: Mutex::new(InnerState {
                         net: Some(net),
-                        status: UpscalerStatus::Vulkan,
                         param_path,
                         bin_path,
+                        tile_in: vec![0u8; TILE_IN * TILE_IN * 4],
+                        tile_out: vec![0u8; TILE_OUT * TILE_OUT * 4],
                     }),
                 };
             }
@@ -322,75 +406,94 @@ mod imp {
             if let Some(net) = NcnnNet::load(&param_path, &bin_path, false) {
                 tracing::info!("ncnn 2x upscaler initialized (CPU fallback)");
                 return Self {
+                    status: AtomicU8::new(UpscalerStatus::Cpu as u8),
                     inner: Mutex::new(InnerState {
                         net: Some(net),
-                        status: UpscalerStatus::Cpu,
                         param_path,
                         bin_path,
+                        tile_in: vec![0u8; TILE_IN * TILE_IN * 4],
+                        tile_out: vec![0u8; TILE_OUT * TILE_OUT * 4],
                     }),
                 };
             }
 
             Self {
+                status: AtomicU8::new(UpscalerStatus::Unavailable as u8),
                 inner: Mutex::new(InnerState {
                     net: None,
-                    status: UpscalerStatus::Unavailable,
                     param_path,
                     bin_path,
+                    tile_in: Vec::new(),
+                    tile_out: Vec::new(),
                 }),
             }
         }
 
         #[must_use]
         pub fn status(&self) -> UpscalerStatus {
-            self.inner.lock().status
+            UpscalerStatus::from_u8(self.status.load(Ordering::Acquire))
         }
 
-        /// Upscales a packed BGRA8 image 2x using tiled `144x144` inference (`128x128` + `8px` pad).
-        pub fn upscale_bgra_2x(
+        /// Upscales a packed RGBA8 image 2x using tiled `144x144` inference (`128x128` + `8px` pad).
+        pub fn upscale_rgba_2x(
             &self,
-            src_bgra: &[u8],
+            src_rgba: &[u8],
             src_w: u32,
             src_h: u32,
         ) -> Option<(Vec<u8>, u32, u32)> {
             let w = usize::try_from(src_w).ok()?;
             let h = usize::try_from(src_h).ok()?;
-            if w == 0 || h == 0 || src_bgra.len() != w * h * 4 {
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let expected_in = w.checked_mul(h)?.checked_mul(4)?;
+            if src_rgba.len() != expected_in {
                 return None;
             }
 
-            let mut guard = self.inner.lock();
-            guard.net.as_ref()?;
+            let out_w_u32 = src_w.checked_mul(2)?;
+            let out_h_u32 = src_h.checked_mul(2)?;
+            let out_w = w.checked_mul(2)?;
+            let out_h = h.checked_mul(2)?;
+            let out_bytes = out_w.checked_mul(out_h)?.checked_mul(4)?;
 
-            let out_w = w * 2;
-            let out_h = h * 2;
-            let mut out_bgra = vec![0u8; out_w * out_h * 4];
-            let mut tile_in = vec![0u8; TILE_IN * TILE_IN * 4];
-            let mut tile_out = vec![0u8; TILE_OUT * TILE_OUT * 4];
+            let mut guard = self.inner.lock();
+            let state = &mut *guard;
+            state.net.as_ref()?;
+
+            if state.tile_in.len() != TILE_IN * TILE_IN * 4 {
+                state.tile_in.resize(TILE_IN * TILE_IN * 4, 0);
+            }
+            if state.tile_out.len() != TILE_OUT * TILE_OUT * 4 {
+                state.tile_out.resize(TILE_OUT * TILE_OUT * 4, 0);
+            }
+
+            let mut out = vec![0u8; out_bytes];
 
             let tiles_x = w.div_ceil(TILE_CONTENT);
             let tiles_y = h.div_ceil(TILE_CONTENT);
+            let pad_out = super::TILE_PAD * 2;
 
             for ty in 0..tiles_y {
                 for tx in 0..tiles_x {
                     let src_x0 = tx * TILE_CONTENT;
                     let src_y0 = ty * TILE_CONTENT;
-                    fill_padded_tile(src_bgra, w, h, src_x0, src_y0, &mut tile_in);
+                    fill_padded_tile(src_rgba, w, h, src_x0, src_y0, &mut state.tile_in);
 
-                    let mut ok = guard
+                    let mut ok = state
                         .net
                         .as_ref()
-                        .is_some_and(|n| n.infer_tile_144_bgra(&tile_in, &mut tile_out));
+                        .is_some_and(|n| n.infer_tile_144_rgba(&state.tile_in, &mut state.tile_out));
 
                     // If Vulkan fails at runtime, fall back once to CPU net.
-                    if !ok && guard.status == UpscalerStatus::Vulkan {
+                    if !ok && self.status() == UpscalerStatus::Vulkan {
                         tracing::warn!("ncnn Vulkan tile failed; falling back to CPU");
                         if let Some(cpu_net) =
-                            NcnnNet::load(&guard.param_path, &guard.bin_path, false)
+                            NcnnNet::load(&state.param_path, &state.bin_path, false)
                         {
-                            ok = cpu_net.infer_tile_144_bgra(&tile_in, &mut tile_out);
-                            guard.net = Some(cpu_net);
-                            guard.status = UpscalerStatus::Cpu;
+                            ok = cpu_net.infer_tile_144_rgba(&state.tile_in, &mut state.tile_out);
+                            state.net = Some(cpu_net);
+                            self.status.store(UpscalerStatus::Cpu as u8, Ordering::Release);
                         }
                     }
 
@@ -400,41 +503,19 @@ mod imp {
 
                     let copy_w = (w - src_x0).min(TILE_CONTENT) * 2;
                     let copy_h = (h - src_y0).min(TILE_CONTENT) * 2;
-                    let pad_out = TILE_PAD * 2;
                     let dst_x0 = src_x0 * 2;
                     let dst_y0 = src_y0 * 2;
 
                     for row in 0..copy_h {
                         let src_off = ((pad_out + row) * TILE_OUT + pad_out) * 4;
                         let dst_off = ((dst_y0 + row) * out_w + dst_x0) * 4;
-                        out_bgra[dst_off..dst_off + copy_w * 4]
-                            .copy_from_slice(&tile_out[src_off..src_off + copy_w * 4]);
+                        out[dst_off..dst_off + copy_w * 4]
+                            .copy_from_slice(&state.tile_out[src_off..src_off + copy_w * 4]);
                     }
                 }
             }
 
-            Some((out_bgra, src_w * 2, src_h * 2))
-        }
-    }
-
-    fn fill_padded_tile(
-        src: &[u8],
-        w: usize,
-        h: usize,
-        x0: usize,
-        y0: usize,
-        dst: &mut [u8],
-    ) {
-        for ty in 0..TILE_IN {
-            let sy = (y0 + ty).saturating_sub(TILE_PAD).min(h - 1);
-            let src_row = sy * w;
-            let dst_row = ty * TILE_IN;
-            for tx in 0..TILE_IN {
-                let sx = (x0 + tx).saturating_sub(TILE_PAD).min(w - 1);
-                let s_off = (src_row + sx) * 4;
-                let d_off = (dst_row + tx) * 4;
-                dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
-            }
+            Some((out, out_w_u32, out_h_u32))
         }
     }
 }
@@ -444,6 +525,12 @@ mod imp {
     use super::UpscalerStatus;
 
     pub struct NcnnUpscaler;
+
+    impl Default for NcnnUpscaler {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl NcnnUpscaler {
         #[must_use]
@@ -456,9 +543,9 @@ mod imp {
             UpscalerStatus::Unavailable
         }
 
-        pub fn upscale_bgra_2x(
+        pub fn upscale_rgba_2x(
             &self,
-            _src_bgra: &[u8],
+            _src_rgba: &[u8],
             _src_w: u32,
             _src_h: u32,
         ) -> Option<(Vec<u8>, u32, u32)> {
@@ -469,11 +556,18 @@ mod imp {
 
 pub use imp::NcnnUpscaler;
 
+#[cfg(feature = "ncnn-upscale")]
 fn discover_model_paths() -> Option<(PathBuf, PathBuf)> {
     const PARAM_NAME: &str = "2x_adore_renarchi_fp16.ncnn.param";
     const BIN_NAME: &str = "2x_adore_renarchi_fp16.ncnn.bin";
 
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            dirs.push(PathBuf::from(local).join("aniwatch/models"));
+        }
+    }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         if !xdg.is_empty() {
             dirs.push(PathBuf::from(xdg).join("aniwatch/models"));

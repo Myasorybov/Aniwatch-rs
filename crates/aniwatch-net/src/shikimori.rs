@@ -1,36 +1,45 @@
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
-    EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, SafeImageUrl, Score100,
-    SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
+    CatalogSort, EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, MediaSeason,
+    SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
+    ShikimoriComment,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
-use crate::aniliberty::url_encode_component;
 use crate::client::NetClient;
 use crate::error::NetError;
 use crate::scheduler::RequestLane;
+use crate::util::{parse_iso8601_unix_secs, parse_retry_after_secs, url_encode_component};
 
-pub const SHIKIMORI_MIRRORS: [&str; 3] = ["shikimori.one", "shikimori.io", "shikimori.rip"];
-const SHIKI_PER_MIRROR_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SHIKIMORI_MIRRORS: [&str; 5] = [
+    "shikimori.io",
+    "shikimori.rip",
+    "shikimori.one",
+    "shikimori.net",
+    "node-db559b.shikimori.app",
+];
+const SHIKI_PER_MIRROR_TIMEOUT: Duration = Duration::from_secs(8);
+const SHIKI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const SHIKI_PROBE_PATH: &str = "/api/animes/1";
 const MAX_SHIKI_JSON_BYTES: usize = 4 * 1024 * 1024;
 const SHIKI_UA: &str = "Aniwatch-rs/0.1";
 
-/// Shikimori REST API client with automatic mirror rotation and 5s per-mirror timeout.
+/// Shikimori REST API client with parallel mirror race resolution and automatic failover.
 pub struct ShikimoriClient {
     net: Arc<NetClient>,
     mirrors: Vec<Box<str>>,
-    active_idx: AtomicUsize,
     scheme: &'static str,
+    working_origin: parking_lot::RwLock<Option<SmolStr>>,
+    resolve_mu: tokio::sync::Mutex<()>,
 }
 
 impl ShikimoriClient {
@@ -40,17 +49,21 @@ impl ShikimoriClient {
             .iter()
             .map(|&m| Box::from(m))
             .collect();
-        if let Some(pref) = preferred_mirror {
-            let trimmed = pref.trim();
-            if let Some(pos) = mirrors.iter().position(|m| m.as_ref() == trimmed) {
+        let mut seeded_origin = None;
+        if let Some(pref) = preferred_mirror.and_then(normalize_mirror_host) {
+            if let Some(pos) = mirrors.iter().position(|m| m.as_ref() == pref) {
                 mirrors.rotate_left(pos);
+            } else {
+                mirrors.insert(0, Box::from(pref));
             }
+            seeded_origin = Some(SmolStr::from(format!("https://{pref}")));
         }
         Self {
             net,
             mirrors,
-            active_idx: AtomicUsize::new(0),
             scheme: "https",
+            working_origin: parking_lot::RwLock::new(seeded_origin),
+            resolve_mu: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -63,47 +76,207 @@ impl ShikimoriClient {
         } else {
             ("https", base_url.trim_end_matches('/'))
         };
+        let origin = SmolStr::from(format!("{scheme}://{host}"));
         Self {
             net,
             mirrors: vec![Box::from(host)],
-            active_idx: AtomicUsize::new(0),
             scheme,
+            working_origin: parking_lot::RwLock::new(Some(origin)),
+            resolve_mu: tokio::sync::Mutex::new(()),
         }
     }
 
     #[must_use]
-    pub fn active_mirror(&self) -> &str {
-        let idx = self.active_idx.load(Ordering::Relaxed) % self.mirrors.len();
-        &self.mirrors[idx]
+    pub fn with_mirrors(net: Arc<NetClient>, scheme: &'static str, mirrors: Vec<Box<str>>) -> Self {
+        let mirrors = if mirrors.is_empty() {
+            SHIKIMORI_MIRRORS.iter().map(|&m| Box::from(m)).collect()
+        } else {
+            mirrors
+        };
+        Self {
+            net,
+            mirrors,
+            scheme,
+            working_origin: parking_lot::RwLock::new(None),
+            resolve_mu: tokio::sync::Mutex::new(()),
+        }
     }
 
-    fn active_origin(&self, idx: usize) -> String {
-        let host = &self.mirrors[idx % self.mirrors.len()];
-        format!("{}://{host}", self.scheme)
+    #[must_use]
+    pub fn active_mirror(&self) -> SmolStr {
+        let guard = self.working_origin.read();
+        if let Some(origin) = guard.as_deref() {
+            let host = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"))
+                .unwrap_or(origin);
+            return SmolStr::from(host);
+        }
+        SmolStr::from(self.mirrors[0].as_ref())
     }
 
-    async fn get_json(
+    fn mirror_origin(&self, host: &str) -> SmolStr {
+        SmolStr::from(format!("{}://{host}", self.scheme))
+    }
+
+    fn invalidate_origin(&self, failed_origin: &str) {
+        if self.mirrors.len() <= 1 {
+            return;
+        }
+        let mut guard = self.working_origin.write();
+        if guard.as_deref() == Some(failed_origin) {
+            *guard = None;
+        }
+    }
+
+    async fn resolve_origin(
         &self,
+        exclude_origin: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<SmolStr, NetError> {
+        if exclude_origin.is_none() {
+            if let Some(origin) = self.working_origin.read().clone() {
+                return Ok(origin);
+            }
+        }
+        if self.mirrors.len() <= 1 {
+            return Ok(self.mirror_origin(&self.mirrors[0]));
+        }
+
+        let _resolve_guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(NetError::Cancelled),
+            g = self.resolve_mu.lock() => g,
+        };
+
+        if let Some(origin) = self.working_origin.read().clone() {
+            if exclude_origin != Some(origin.as_str()) {
+                return Ok(origin);
+            }
+        }
+
+        let mut candidates: Vec<SmolStr> = self
+            .mirrors
+            .iter()
+            .map(|h| self.mirror_origin(h))
+            .filter(|origin| exclude_origin != Some(origin.as_str()))
+            .collect();
+        if candidates.is_empty() {
+            candidates = self
+                .mirrors
+                .iter()
+                .map(|h| self.mirror_origin(h))
+                .collect();
+        }
+
+        let race_cancel = CancellationToken::new();
+        let mut join_set = tokio::task::JoinSet::new();
+        let scheme = self.scheme;
+        for origin in candidates {
+            let net = Arc::clone(&self.net);
+            let probe_cancel = race_cancel.clone();
+            join_set.spawn(async move {
+                let probe_url = format!("{origin}{SHIKI_PROBE_PATH}");
+                let resp = tokio::select! {
+                    biased;
+                    () = probe_cancel.cancelled() => return Err(NetError::Cancelled),
+                    r = net.http()
+                        .get(&probe_url)
+                        .timeout(SHIKI_PROBE_TIMEOUT)
+                        .header(reqwest::header::USER_AGENT, SHIKI_UA)
+                        .header(reqwest::header::ACCEPT, "application/json")
+                        .send() => r.map_err(NetError::from)?,
+                };
+
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(NetError::HttpStatus {
+                        status: status.as_u16(),
+                        message: status.canonical_reason().unwrap_or("HTTP error").into(),
+                    });
+                }
+                if scheme == "https" && resp.url().scheme() != "https" {
+                    return Err(NetError::InvalidUrl("shikimori mirror downgraded from https"));
+                }
+                let is_json = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+                if !is_json {
+                    return Err(NetError::Decode(SmolStr::new_static(
+                        "non-JSON response during mirror probe",
+                    )));
+                }
+                let final_origin = origin_from_url(resp.url()).unwrap_or(origin);
+                Ok(final_origin)
+            });
+        }
+
+        let mut fallback_excluded: Option<SmolStr> = None;
+        let mut last_err: Option<NetError> = None;
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    race_cancel.cancel();
+                    join_set.abort_all();
+                    return Err(NetError::Cancelled);
+                }
+                res = join_set.join_next() => res,
+            };
+
+            let Some(joined) = next else {
+                break;
+            };
+            match joined {
+                Ok(Ok(resolved)) => {
+                    if exclude_origin == Some(resolved.as_str()) {
+                        fallback_excluded = Some(resolved);
+                        continue;
+                    }
+                    race_cancel.cancel();
+                    join_set.abort_all();
+                    *self.working_origin.write() = Some(resolved.clone());
+                    tracing::info!(mirror = %resolved, "resolved fastest shikimori mirror");
+                    return Ok(resolved);
+                }
+                Ok(Err(err)) => {
+                    if !matches!(err, NetError::Cancelled) {
+                        last_err = Some(err);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        if let Some(fallback) = fallback_excluded {
+            *self.working_origin.write() = Some(fallback.clone());
+            return Ok(fallback);
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            NetError::Transport(SmolStr::new_static("all shikimori mirrors unreachable"))
+        }))
+    }
+
+    async fn fetch_from_origin(
+        &self,
+        origin: &str,
         path: &str,
         cancel: &CancellationToken,
-    ) -> Result<(String, Bytes), NetError> {
-        let count = self.mirrors.len();
-        let start = self.active_idx.load(Ordering::Relaxed) % count;
-        let mut last_err = NetError::Transport(SmolStr::new_static("no shikimori mirrors"));
+    ) -> Result<(SmolStr, Bytes), NetError> {
+        let url = format!("{origin}{path}");
+        let mut retried_stale = false;
 
-        for offset in 0..count {
-            if cancel.is_cancelled() {
-                return Err(NetError::Cancelled);
-            }
-            let idx = (start + offset) % count;
-            let origin = self.active_origin(idx);
-            let url = format!("{origin}{path}");
-
+        loop {
+            let started = std::time::Instant::now();
             let attempt = self
                 .net
                 .scheduler()
                 .run(RequestLane::ApiCritical, cancel, || async {
-                    let mut resp = self
+                    let resp = self
                         .net
                         .http()
                         .get(&url)
@@ -115,23 +288,8 @@ impl ShikimoriClient {
 
                     let status = resp.status();
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        let retry_after_secs = resp
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .unwrap_or(5)
-                            .max(1);
+                        let retry_after_secs = parse_retry_after_secs(resp.headers(), 5);
                         return Err(NetError::RateLimited { retry_after_secs });
-                    }
-                    if status.as_u16() == 403
-                        || status.as_u16() == 451
-                        || status.is_server_error()
-                    {
-                        return Err(NetError::HttpStatus {
-                            status: status.as_u16(),
-                            message: status.canonical_reason().unwrap_or("HTTP error").into(),
-                        });
                     }
                     if !status.is_success() {
                         return Err(NetError::HttpStatus {
@@ -139,51 +297,114 @@ impl ShikimoriClient {
                             message: status.canonical_reason().unwrap_or("HTTP error").into(),
                         });
                     }
-
-                    let mut buf = BytesMut::with_capacity(8192);
-                    while let Some(chunk) = resp.chunk().await? {
-                        if buf.len().saturating_add(chunk.len()) > MAX_SHIKI_JSON_BYTES {
-                            return Err(NetError::ResponseTooLarge {
-                                limit: MAX_SHIKI_JSON_BYTES,
-                            });
-                        }
-                        buf.extend_from_slice(&chunk);
+                    if self.scheme == "https" && resp.url().scheme() != "https" {
+                        return Err(NetError::InvalidUrl("shikimori mirror downgraded from https"));
                     }
-                    Ok(buf.freeze())
+                    let is_json = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+                    if !is_json {
+                        return Err(NetError::Transport(SmolStr::new_static(
+                            "non-JSON response from shikimori mirror",
+                        )));
+                    }
+
+                    let final_origin =
+                        origin_from_url(resp.url()).unwrap_or_else(|| SmolStr::from(origin));
+                    let bytes = NetClient::read_response_limited(resp, MAX_SHIKI_JSON_BYTES).await?;
+                    Ok((final_origin, bytes))
                 })
                 .await;
 
             match attempt {
-                Ok(bytes) => {
-                    self.active_idx.store(idx, Ordering::Relaxed);
-                    return Ok((origin, bytes));
-                }
+                Ok(res) => return Ok(res),
                 Err(NetError::Cancelled) => return Err(NetError::Cancelled),
                 Err(err) => {
-                    let should_rotate = err.is_blocking_or_transport()
-                        || matches!(err, NetError::RateLimited { .. })
-                        || matches!(err, NetError::HttpStatus { status, .. } if status >= 500);
-                    last_err = err;
-                    if !should_rotate {
-                        return Err(last_err);
+                    if !retried_stale
+                        && matches!(err, NetError::Transport(_))
+                        && started.elapsed() < Duration::from_secs(1)
+                        && !cancel.is_cancelled()
+                    {
+                        retried_stale = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn get_json(
+        &self,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(SmolStr, Bytes), NetError> {
+        let origin = self.resolve_origin(None, cancel).await?;
+        match self.fetch_from_origin(&origin, path, cancel).await {
+            Ok((final_origin, bytes)) => {
+                if final_origin != origin && self.mirrors.len() > 1 {
+                    *self.working_origin.write() = Some(final_origin.clone());
+                }
+                Ok((final_origin, bytes))
+            }
+            Err(NetError::Cancelled) => Err(NetError::Cancelled),
+            Err(err) => {
+                if !is_rotatable_error(&err) || self.mirrors.len() <= 1 {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    mirror = %origin,
+                    path,
+                    %err,
+                    "shikimori mirror failed, invalidating and racing mirrors"
+                );
+                self.invalidate_origin(&origin);
+
+                let next_origin = match self.resolve_origin(Some(&origin), cancel).await {
+                    Ok(next) => next,
+                    Err(NetError::Cancelled) => return Err(NetError::Cancelled),
+                    Err(_) => return Err(err),
+                };
+
+                match self.fetch_from_origin(&next_origin, path, cancel).await {
+                    Ok((final_origin, bytes)) => {
+                        if final_origin != next_origin {
+                            *self.working_origin.write() = Some(final_origin.clone());
+                        }
+                        Ok((final_origin, bytes))
+                    }
+                    Err(err2) => {
+                        if is_rotatable_error(&err2) {
+                            self.invalidate_origin(&next_origin);
+                        }
+                        Err(err2)
                     }
                 }
             }
         }
-
-        Err(last_err)
     }
 
     /// Fetches 3 home shelves (`Сейчас выходит`, `Популярное`, `Топ по оценке`) concurrently.
     pub async fn fetch_home_shelves(
         &self,
         per_page: u8,
+        censored: bool,
         cancel: &CancellationToken,
     ) -> Result<Box<[ShelfSnapshot]>, NetError> {
         let limit = per_page.clamp(1, 50);
-        let p_ongoing = format!("/api/animes?order=popularity&status=ongoing&limit={limit}&censored=true");
-        let p_popular = format!("/api/animes?order=popularity&limit={limit}&censored=true");
-        let p_ranked = format!("/api/animes?order=ranked&limit={limit}&censored=true");
+        let fetch_limit = limit.saturating_add(16).min(50);
+        let censored_flag = if censored { "true" } else { "false" };
+        let p_ongoing = format!(
+            "/api/animes?order=popularity&status=ongoing&kind=tv,movie,ova,ona,special&limit={fetch_limit}&censored={censored_flag}"
+        );
+        let p_popular = format!(
+            "/api/animes?order=popularity&kind=tv,movie,ova,ona,special&score=1&limit={fetch_limit}&censored={censored_flag}"
+        );
+        let p_ranked = format!(
+            "/api/animes?order=ranked&kind=tv,movie,ova,ona,special&score=1&limit={fetch_limit}&censored={censored_flag}"
+        );
 
         let ((origin_a, bytes_a), (origin_b, bytes_b), (origin_c, bytes_c)) = tokio::try_join!(
             self.get_json(&p_ongoing, cancel),
@@ -191,43 +412,46 @@ impl ShikimoriClient {
             self.get_json(&p_ranked, cancel),
         )?;
 
-        let ongoing = decode_shiki_cards(&bytes_a, &origin_a)?;
-        let popular = decode_shiki_cards(&bytes_b, &origin_b)?;
-        let ranked = decode_shiki_cards(&bytes_c, &origin_c)?;
+        let max_items = usize::from(limit);
+        let ongoing = decode_shiki_cards_filtered(&bytes_a, &origin_a, true, max_items)?;
+        let popular = decode_shiki_cards_filtered(&bytes_b, &origin_b, true, max_items)?;
+        let ranked = decode_shiki_cards_filtered(&bytes_c, &origin_c, true, max_items)?;
 
         Ok(vec![
             ShelfSnapshot {
                 kind: ShelfKind::Airing,
                 title: SmolStr::new_static("Сейчас выходит"),
-                has_more: ongoing.len() >= usize::from(limit),
+                has_more: ongoing.len() >= max_items,
                 cards: ongoing,
             },
             ShelfSnapshot {
                 kind: ShelfKind::Trending,
                 title: SmolStr::new_static("Популярное"),
-                has_more: popular.len() >= usize::from(limit),
+                has_more: popular.len() >= max_items,
                 cards: popular,
             },
             ShelfSnapshot {
                 kind: ShelfKind::Top,
                 title: SmolStr::new_static("Топ по оценке"),
-                has_more: ranked.len() >= usize::from(limit),
+                has_more: ranked.len() >= max_items,
                 cards: ranked,
             },
         ]
         .into_boxed_slice())
     }
 
-    /// Searches Shikimori anime catalog by query and optional format/page.
+    /// Searches Shikimori anime catalog by query, format, and genre IDs.
     pub async fn search(
         &self,
         filter: &SearchFilter,
         per_page: u8,
+        censored: bool,
         cancel: &CancellationToken,
     ) -> Result<SearchResults, NetError> {
         let limit = per_page.clamp(1, 50);
         let page = filter.page.max(1);
-        let mut path = format!("/api/animes?limit={limit}&page={page}&censored=true");
+        let censored_flag = if censored { "true" } else { "false" };
+        let mut path = format!("/api/animes?limit={limit}&page={page}&censored={censored_flag}");
         let trimmed = filter.query.trim();
         if !trimmed.is_empty() {
             path.push_str("&search=");
@@ -238,19 +462,50 @@ impl ShikimoriClient {
                 path.push_str("&kind=");
                 path.push_str(kind);
             }
+        } else {
+            path.push_str("&kind=tv,movie,ova,ona,special");
         }
-        if !filter.genres.is_empty() {
-            path.push_str("&order=popularity");
+        if let Some(year) = filter.year {
+            if let Some(season) = filter.season {
+                let s_str = match season {
+                    MediaSeason::Winter => "winter",
+                    MediaSeason::Spring => "spring",
+                    MediaSeason::Summer => "summer",
+                    MediaSeason::Fall => "fall",
+                };
+                path.push_str(&format!("&season={s_str}_{year}"));
+            } else {
+                path.push_str(&format!("&season={year}"));
+            }
+        }
+        let genre_ids: Vec<&'static str> = filter
+            .genres
+            .iter()
+            .filter_map(|g| shiki_genre_id(g.as_str()))
+            .collect();
+        if !genre_ids.is_empty() {
+            path.push_str("&genre=");
+            path.push_str(&genre_ids.join(","));
+        }
+        let order = match filter.sort {
+            CatalogSort::Popularity | CatalogSort::Trending => "popularity",
+            CatalogSort::Score => "ranked",
+            CatalogSort::Newest => "aired_on",
+        };
+        if trimmed.is_empty() || !genre_ids.is_empty() || filter.sort != CatalogSort::Popularity {
+            path.push_str("&order=");
+            path.push_str(order);
         }
 
         let (origin, bytes) = self.get_json(&path, cancel).await?;
-        let cards = decode_shiki_cards(&bytes, &origin)?;
+        let cards = decode_shiki_cards_filtered(&bytes, &origin, false, usize::from(limit))?;
         let has_more = cards.len() >= usize::from(limit);
 
         Ok(SearchResults {
             query: filter.query.clone(),
             cards,
             has_more,
+            page,
         })
     }
 
@@ -268,10 +523,51 @@ impl ShikimoriClient {
     /// Fetches airing calendar from `/api/calendar` into an [`AiringTable`].
     pub async fn fetch_airing_schedule(
         &self,
+        censored: bool,
         cancel: &CancellationToken,
     ) -> Result<AiringTable, NetError> {
-        let (origin, bytes) = self.get_json("/api/calendar", cancel).await?;
+        let path = if censored {
+            "/api/calendar?censored=true"
+        } else {
+            "/api/calendar?censored=false"
+        };
+        let (origin, bytes) = self.get_json(path, cancel).await?;
         decode_shiki_calendar(&bytes, &origin)
+    }
+
+    /// Fetches the discussion `topic_id` for a Shikimori anime by MAL/Shikimori ID.
+    pub async fn fetch_anime_topic_id(
+        &self,
+        mal_id: MalId,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u32>, NetError> {
+        let path = format!("/api/animes/{}", mal_id.get());
+        let bytes = match self.get_json(&path, cancel).await {
+            Ok((_, b)) => b,
+            Err(NetError::HttpStatus { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let raw: RawShikiTopicOnly = sonic_rs::from_slice(&bytes)?;
+        Ok(raw.topic_id.filter(|&id| id > 0))
+    }
+
+    /// Fetches a page of user comments for a Shikimori discussion `topic_id`.
+    pub async fn fetch_topic_comments(
+        &self,
+        topic_id: u32,
+        page: u16,
+        limit: u8,
+        desc: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(Box<[ShikimoriComment]>, bool), NetError> {
+        let limit = limit.clamp(1, 30);
+        let page = page.max(1);
+        let desc_flag = u8::from(desc);
+        let path = format!(
+            "/api/comments?commentable_id={topic_id}&commentable_type=Topic&limit={limit}&page={page}&desc={desc_flag}"
+        );
+        let (origin, bytes) = self.get_json(&path, cancel).await?;
+        decode_shiki_comments(&bytes, &origin, usize::from(limit))
     }
 }
 
@@ -301,6 +597,7 @@ struct RawShikiAnime<'a> {
     #[serde(borrow)]
     score: Option<Cow<'a, str>>,
     episodes: Option<u16>,
+    episodes_aired: Option<u16>,
     #[serde(borrow)]
     aired_on: Option<Cow<'a, str>>,
 }
@@ -320,6 +617,14 @@ struct RawShikiStudio<'a> {
 }
 
 #[derive(Deserialize)]
+struct RawShikiScreenshot<'a> {
+    #[serde(borrow)]
+    original: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    preview: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
 struct RawShikiDetail<'a> {
     id: u32,
     #[serde(borrow)]
@@ -333,15 +638,20 @@ struct RawShikiDetail<'a> {
     #[serde(borrow)]
     score: Option<Cow<'a, str>>,
     episodes: Option<u16>,
+    episodes_aired: Option<u16>,
     duration: Option<u16>,
     #[serde(borrow)]
     aired_on: Option<Cow<'a, str>>,
     #[serde(borrow)]
     description: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    rating: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     genres: Vec<RawShikiGenre<'a>>,
     #[serde(default, borrow)]
     studios: Vec<RawShikiStudio<'a>>,
+    #[serde(default, borrow)]
+    screenshots: Vec<RawShikiScreenshot<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -353,13 +663,57 @@ struct RawShikiCalendarItem<'a> {
     anime: Option<RawShikiAnime<'a>>,
 }
 
+#[derive(Deserialize)]
+struct RawShikiTopicOnly {
+    topic_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiUserImage<'a> {
+    #[serde(borrow)]
+    x80: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    x64: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    x48: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiUser<'a> {
+    #[serde(borrow)]
+    nickname: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    avatar: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    image: Option<RawShikiUserImage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiComment<'a> {
+    id: u64,
+    #[serde(borrow)]
+    body: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    html_body: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    created_at: Option<Cow<'a, str>>,
+    #[serde(default)]
+    is_offtopic: bool,
+    #[serde(default)]
+    is_summary: bool,
+    #[serde(borrow)]
+    user: Option<RawShikiUser<'a>>,
+}
+
 fn resolve_shiki_image(origin: &str, path: Option<&str>) -> Option<SafeImageUrl> {
     let raw = path?.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.contains("missing_") || raw.contains("/assets/globals/") {
         return None;
     }
     let full = if raw.starts_with("https://") {
         raw.to_owned()
+    } else if raw.starts_with("//") {
+        format!("https:{raw}")
     } else if raw.starts_with('/') {
         format!("{}{raw}", origin.trim_end_matches('/'))
     } else {
@@ -368,10 +722,39 @@ fn resolve_shiki_image(origin: &str, path: Option<&str>) -> Option<SafeImageUrl>
     SafeImageUrl::try_from(full).ok()
 }
 
+/// Maps canonical AniList English genre names to Shikimori/MAL numeric genre IDs.
+#[must_use]
+pub const fn shiki_genre_id(name: &str) -> Option<&'static str> {
+    const HENTAI_RU: &[u8] = "Хентай".as_bytes();
+    let b = name.as_bytes();
+    match b {
+        b"Action" => Some("1"),
+        b"Adventure" => Some("2"),
+        b"Comedy" => Some("4"),
+        b"Mystery" => Some("7"),
+        b"Drama" => Some("8"),
+        b"Ecchi" => Some("9"),
+        b"Fantasy" => Some("10"),
+        b"Hentai" | HENTAI_RU => Some("12"),
+        b"Horror" => Some("14"),
+        b"Mecha" => Some("18"),
+        b"Music" => Some("19"),
+        b"Romance" => Some("22"),
+        b"Sci-Fi" => Some("24"),
+        b"Sports" => Some("30"),
+        b"Slice of Life" => Some("36"),
+        b"Supernatural" => Some("37"),
+        b"Psychological" => Some("40"),
+        b"Thriller" => Some("41"),
+        b"Mahou Shoujo" => Some("66"),
+        _ => None,
+    }
+}
+
 fn parse_shiki_score(raw: Option<&str>) -> Option<Score100> {
     let s = raw?.trim();
     let val: f64 = s.parse().ok()?;
-    if val <= 0.0 {
+    if !val.is_finite() || val <= 0.0 {
         return None;
     }
     let scaled = (val * 10.0).round().clamp(0.0, 100.0) as u8;
@@ -413,10 +796,23 @@ const fn format_to_shiki_kind(format: MediaFormat) -> Option<&'static str> {
 
 /// Decodes a Shikimori `/api/animes` JSON array into a [`MediaCardTable`].
 pub fn decode_shiki_cards(json_bytes: &[u8], origin: &str) -> Result<MediaCardTable, NetError> {
-    let rows: Vec<RawShikiAnime<'_>> = serde_json::from_slice(json_bytes)?;
-    let mut table = MediaCardTable::with_capacity(rows.len());
+    decode_shiki_cards_filtered(json_bytes, origin, false, usize::MAX)
+}
+
+/// Decodes Shikimori `/api/animes` cards, optionally skipping items without real posters.
+pub fn decode_shiki_cards_filtered(
+    json_bytes: &[u8],
+    origin: &str,
+    require_poster: bool,
+    max_items: usize,
+) -> Result<MediaCardTable, NetError> {
+    let rows: Vec<RawShikiAnime<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let mut table = MediaCardTable::with_capacity(rows.len().min(max_items));
 
     for row in rows {
+        if table.len() >= max_items {
+            break;
+        }
         let Ok(id) = MediaId::try_from(row.id) else {
             continue;
         };
@@ -445,6 +841,15 @@ pub fn decode_shiki_cards(json_bytes: &[u8], origin: &str) -> Result<MediaCardTa
                 .and_then(|img| img.original.as_deref().or(img.preview.as_deref())),
         );
 
+        if require_poster && thumb_url.is_none() && cover_url.is_none() {
+            continue;
+        }
+
+        let episodes = row
+            .episodes
+            .filter(|&e| e > 0)
+            .or_else(|| row.episodes_aired.filter(|&e| e > 0));
+
         let card = MediaCard {
             id,
             mal_id,
@@ -452,7 +857,7 @@ pub fn decode_shiki_cards(json_bytes: &[u8], origin: &str) -> Result<MediaCardTa
             thumb_url,
             cover_url,
             genres: Arc::from([]),
-            episodes: row.episodes.filter(|&e| e > 0),
+            episodes,
             year: parse_shiki_year(row.aired_on.as_deref()),
             score: parse_shiki_score(row.score.as_deref()),
             format: parse_shiki_kind(row.kind.as_deref()),
@@ -466,7 +871,7 @@ pub fn decode_shiki_cards(json_bytes: &[u8], origin: &str) -> Result<MediaCardTa
 
 /// Decodes a Shikimori `/api/animes/:id` JSON response into a [`MediaDetail`].
 pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetail, NetError> {
-    let raw: RawShikiDetail<'_> = serde_json::from_slice(json_bytes)?;
+    let raw: RawShikiDetail<'_> = sonic_rs::from_slice(json_bytes)?;
     let id = MediaId::try_from(raw.id)
         .map_err(|_| NetError::Decode(SmolStr::new_static("invalid shikimori anime id")))?;
     let mal_id = MalId::try_from(raw.id).ok();
@@ -523,7 +928,10 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         thumb_url,
         cover_url,
         genres,
-        episodes: raw.episodes.filter(|&e| e > 0),
+        episodes: raw
+            .episodes
+            .filter(|&e| e > 0)
+            .or_else(|| raw.episodes_aired.filter(|&e| e > 0)),
         year: parse_shiki_year(raw.aired_on.as_deref()),
         score: shiki_score,
         format: parse_shiki_kind(raw.kind.as_deref()),
@@ -537,17 +945,21 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         .unwrap_or_default()
         .into_boxed_str();
 
+    let banner_url = raw.screenshots.iter().find_map(|s| {
+        resolve_shiki_image(origin, s.original.as_deref().or(s.preview.as_deref()))
+    });
+
     Ok(MediaDetail {
         card,
         native_title: None,
         russian_title,
-        banner_url: None,
+        banner_url,
         description,
         studios,
         tags: Box::new([]),
         duration_mins: raw.duration.filter(|&d| d > 0),
         season: None,
-        is_adult: false,
+        is_adult: raw.rating.as_deref() == Some("rx"),
         shiki_score,
         related: Box::new([]),
         characters: Box::new([]),
@@ -556,7 +968,7 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
 
 /// Decodes a Shikimori `/api/calendar` JSON array into an [`AiringTable`].
 pub fn decode_shiki_calendar(json_bytes: &[u8], origin: &str) -> Result<AiringTable, NetError> {
-    let rows: Vec<RawShikiCalendarItem<'_>> = serde_json::from_slice(json_bytes)?;
+    let rows: Vec<RawShikiCalendarItem<'_>> = sonic_rs::from_slice(json_bytes)?;
     let mut table = AiringTable::with_capacity(rows.len());
 
     for row in rows {
@@ -608,72 +1020,320 @@ pub fn decode_shiki_calendar(json_bytes: &[u8], origin: &str) -> Result<AiringTa
     Ok(table)
 }
 
+/// Decodes a Shikimori `/api/comments` JSON array into `(comments, has_more)`.
+///
+/// Shikimori returns up to `limit + 1` rows when additional pages exist.
+pub fn decode_shiki_comments(
+    json_bytes: &[u8],
+    origin: &str,
+    limit: usize,
+) -> Result<(Box<[ShikimoriComment]>, bool), NetError> {
+    let rows: Vec<RawShikiComment<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let has_more = rows.len() > limit;
+    let mut out = Vec::with_capacity(rows.len().min(limit));
+
+    for row in rows.into_iter().take(limit) {
+        let html_ref = row.html_body.as_deref();
+        let body_ref = row.body.as_deref();
+        let cleaned = clean_shikimori_comment_text(html_ref, body_ref);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let author = row
+            .user
+            .as_ref()
+            .and_then(|u| u.nickname.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| SmolStr::new_static("Аноним"), SmolStr::from);
+        let avatar_url = row.user.as_ref().and_then(|u| {
+            let img_path = u
+                .image
+                .as_ref()
+                .and_then(|img| {
+                    img.x80
+                        .as_deref()
+                        .or(img.x64.as_deref())
+                        .or(img.x48.as_deref())
+                })
+                .or(u.avatar.as_deref());
+            resolve_shiki_image(origin, img_path)
+        });
+        let has_spoiler = detect_comment_spoiler(html_ref, body_ref);
+        let created_at_sec = row
+            .created_at
+            .as_deref()
+            .and_then(parse_iso8601_unix_secs)
+            .unwrap_or(0);
+
+        out.push(ShikimoriComment {
+            id: row.id,
+            author,
+            avatar_url,
+            body: cleaned.into_boxed_str(),
+            created_at_sec,
+            is_offtopic: row.is_offtopic,
+            is_summary: row.is_summary,
+            has_spoiler,
+        });
+    }
+
+    Ok((out.into_boxed_slice(), has_more))
+}
+
+fn detect_comment_spoiler(html_body: Option<&str>, body: Option<&str>) -> bool {
+    if html_body.is_some_and(|h| h.contains("b-spoiler")) {
+        return true;
+    }
+    body.is_some_and(|b| {
+        b.contains("[spoiler")
+            || b.match_indices("||").take(2).count() >= 2
+    })
+}
+
+fn clean_shikimori_comment_text(html_body: Option<&str>, body: Option<&str>) -> String {
+    if let Some(html) = html_body.map(str::trim).filter(|s| !s.is_empty()) {
+        let without_replies = strip_shiki_replies_blocks(html);
+        let plain = html_to_plain_text(&without_replies);
+        let normalized = normalize_comment_whitespace(&plain);
+        if !normalized.is_empty() {
+            return normalized;
+        }
+    }
+    if let Some(raw) = body {
+        let stripped = strip_shikimori_bbcode(raw);
+        return normalize_comment_whitespace(&stripped);
+    }
+    String::new()
+}
+
+fn strip_shiki_replies_blocks(html: &str) -> Cow<'_, str> {
+    if !html.contains("b-replies") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        if let Some(rel_start) = rest.find("<div") {
+            out.push_str(&rest[..rel_start]);
+            let tag_slice = &rest[rel_start..];
+            let Some(tag_end) = tag_slice.find('>') else {
+                out.push_str(tag_slice);
+                break;
+            };
+            let open_tag = &tag_slice[..=tag_end];
+            if open_tag.contains("b-replies") {
+                let mut depth = 1usize;
+                let mut cursor = rel_start + tag_end + 1;
+                while cursor < rest.len() && depth > 0 {
+                    let tail = &rest[cursor..];
+                    let next_open = tail.find("<div");
+                    let next_close = tail.find("</div>");
+                    match (next_open, next_close) {
+                        (Some(o), Some(c)) if o < c => {
+                            depth += 1;
+                            cursor += o + 4;
+                        }
+                        (_, Some(c)) => {
+                            depth -= 1;
+                            cursor += c + 6;
+                        }
+                        (Some(_), None) | (None, None) => {
+                            cursor = rest.len();
+                            break;
+                        }
+                    }
+                }
+                i += cursor;
+            } else {
+                out.push_str(open_tag);
+                i += rel_start + tag_end + 1;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn html_to_plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with('<') {
+            let is_tag_start = rest
+                .as_bytes()
+                .get(1)
+                .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'/' || b == b'!' || b == b'?');
+            if is_tag_start {
+                if let Some(end) = rest.find('>') {
+                    let inner = &rest[1..end];
+                    if !inner.contains('<') {
+                        let tag = inner.trim();
+                        let is_break = tag.eq_ignore_ascii_case("br")
+                            || tag.eq_ignore_ascii_case("br/")
+                            || tag.eq_ignore_ascii_case("br /")
+                            || tag.eq_ignore_ascii_case("/p")
+                            || tag.eq_ignore_ascii_case("/div")
+                            || tag.eq_ignore_ascii_case("/blockquote");
+                        if is_break {
+                            out.push('\n');
+                        }
+                        i += end + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        if rest.starts_with('&') {
+            let bytes = rest.as_bytes();
+            let scan_len = bytes.len().min(12);
+            if let Some(semi) = bytes[..scan_len].iter().position(|&b| b == b';') {
+                let entity = &rest[1..semi];
+                if let Some(decoded) = decode_html_entity(entity) {
+                    out.push(decoded);
+                    i += semi + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn decode_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" | "#39" | "#x27" => Some('\''),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "nbsp" => Some(' '),
+        "laquo" => Some('«'),
+        "raquo" => Some('»'),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        _ => {
+            if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn normalize_comment_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut blank_run = 0usize;
+    for raw_line in input.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                out.push('\n');
+                blank_run = 1;
+            }
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            blank_run = 0;
+        }
+    }
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let leading_ws = out.len() - out.trim_start().len();
+    if leading_ws > 0 {
+        out.drain(..leading_ws);
+    }
+    out
+}
+
 /// Strips Shikimori BBCode tags such as `[character=123]Name[/character]` while keeping inner text.
 #[must_use]
 pub fn strip_shikimori_bbcode(input: &str) -> String {
+    if !input.contains('[') {
+        return input.trim().to_owned();
+    }
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
-        if ch == '[' {
-            let mut found_close = false;
-            for (_, inner) in chars.by_ref() {
-                if inner == ']' {
-                    found_close = true;
-                    break;
-                }
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = input[i + 1..].find(']') {
+                i += rel_close + 2;
+                continue;
             }
-            if !found_close {
-                break;
-            }
-        } else {
+            out.push('[');
+            i += 1;
+        } else if let Some(ch) = input[i..].chars().next() {
             out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
         }
     }
-    out.trim().to_owned()
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let leading_ws = out.len() - out.trim_start().len();
+    if leading_ws > 0 {
+        out.drain(..leading_ws);
+    }
+    out
 }
 
-/// Parses an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS...`) into approximate UTC Unix seconds.
-fn parse_iso8601_unix_secs(iso: &str) -> Option<i64> {
-    let s = iso.trim();
-    if s.len() < 19 {
+#[cfg(test)]
+fn parse_iso8601_unix_secs_test_only(iso: &str) -> Option<i64> {
+    parse_iso8601_unix_secs(iso)
+}
+
+fn normalize_mirror_host(raw: &str) -> Option<&str> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains(char::is_whitespace)
+    {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    Some(trimmed)
+}
 
-    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = month;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+fn origin_from_url(url: &reqwest::Url) -> Option<SmolStr> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => SmolStr::from(format!("{}://{host}:{port}", url.scheme())),
+        None => SmolStr::from(format!("{}://{host}", url.scheme())),
+    })
+}
 
-    let mut total = days * 86_400 + hour * 3600 + min * 60 + sec;
-    // Handle trailing +HH:MM or -HH:MM offset if present.
-    if let Some(tz) = s.get(19..) {
-        if let Some(rest) = tz.strip_prefix('+') {
-            if let (Some(oh), Some(om)) = (
-                rest.get(0..2).and_then(|v| v.parse::<i64>().ok()),
-                rest.get(3..5).and_then(|v| v.parse::<i64>().ok()),
-            ) {
-                total -= oh * 3600 + om * 60;
-            }
-        } else if let Some(rest) = tz.strip_prefix('-') {
-            if let (Some(oh), Some(om)) = (
-                rest.get(0..2).and_then(|v| v.parse::<i64>().ok()),
-                rest.get(3..5).and_then(|v| v.parse::<i64>().ok()),
-            ) {
-                total += oh * 3600 + om * 60;
-            }
-        }
-    }
-    Some(total)
+fn is_rotatable_error(err: &NetError) -> bool {
+    err.is_blocking_or_transport()
+        || matches!(err, NetError::RateLimited { .. })
+        || matches!(err, NetError::HttpStatus { status, .. } if *status >= 500)
 }
 
 #[cfg(test)]
@@ -713,7 +1373,13 @@ mod tests {
       "aired_on": "2023-09-29",
       "description": "История [character=188176]Фрирен[/character] после победы над [b]Королём демонов[/b].",
       "genres": [{"id": 2, "name": "Adventure", "russian": "Приключения"}],
-      "studios": [{"id": 11, "name": "Madhouse"}]
+      "studios": [{"id": 11, "name": "Madhouse"}],
+      "screenshots": [
+        {
+          "original": "/uploads/screenshot/animes/52991/original-hero.jpg",
+          "preview": "/uploads/screenshot/animes/52991/x332-hero.jpg"
+        }
+      ]
     }"#
     .as_bytes();
 
@@ -755,6 +1421,10 @@ mod tests {
             "История Фрирен после победы над Королём демонов."
         );
         assert_eq!(detail.studios.as_slice(), &[SmolStr::new_static("Madhouse")]);
+        assert_eq!(
+            detail.banner_url.as_ref().map(|u| u.as_str()),
+            Some("https://shikimori.one/uploads/screenshot/animes/52991/original-hero.jpg")
+        );
 
         let cal = decode_shiki_calendar(SHIKI_CALENDAR_FIXTURE, "https://shikimori.one")
             .expect("decode calendar");
@@ -763,5 +1433,421 @@ mod tests {
         assert_eq!(a.media_id.get(), 52991);
         assert_eq!(a.episode.get(), 12);
         assert_eq!(a.russian_title, Some("Фрирен"));
+    }
+
+    #[test]
+    fn filters_missing_covers_and_uses_episodes_aired() {
+        let json = r#"[
+          {
+            "id": 100,
+            "name": "Stub Without Cover",
+            "image": {
+              "original": "/assets/globals/missing_original.jpg",
+              "preview": "/assets/globals/missing_preview.jpg"
+            },
+            "kind": "tv",
+            "episodes": 0,
+            "episodes_aired": 0
+          },
+          {
+            "id": 101,
+            "name": "Ongoing With Aired Count",
+            "image": {
+              "original": "/system/animes/original/101.jpg",
+              "preview": "/system/animes/preview/101.jpg"
+            },
+            "kind": "tv",
+            "episodes": 0,
+            "episodes_aired": 7
+          }
+        ]"#
+        .as_bytes();
+
+        let filtered = decode_shiki_cards_filtered(json, "https://shikimori.io", true, 20)
+            .expect("decode filtered");
+        assert_eq!(filtered.len(), 1);
+        let row = filtered.get(0).unwrap();
+        assert_eq!(row.id.get(), 101);
+        assert_eq!(row.episodes, Some(7));
+
+        let unfiltered = decode_shiki_cards(json, "https://shikimori.io").expect("decode all");
+        assert_eq!(unfiltered.len(), 2);
+        assert!(unfiltered.get(0).unwrap().thumb_url.is_none());
+        assert!(unfiltered.get(0).unwrap().cover_url.is_none());
+
+        assert_eq!(shiki_genre_id("Action"), Some("1"));
+        assert_eq!(shiki_genre_id("Slice of Life"), Some("36"));
+        assert_eq!(shiki_genre_id("Hentai"), Some("12"));
+        assert_eq!(shiki_genre_id("Хентай"), Some("12"));
+        assert_eq!(shiki_genre_id("NonExistent"), None);
+
+        let rx_json = br#"{"id": 999, "name": "Adult OVA", "rating": "rx"}"#;
+        let rx_detail = decode_shiki_detail(rx_json, "https://shikimori.io").expect("decode rx");
+        assert!(rx_detail.is_adult);
+    }
+
+    #[test]
+    fn decodes_shikimori_comments_with_mentions_spoilers_and_pagination() {
+        let json = r#"[
+          {
+            "id": 14294202,
+            "body": "[comment=14152082;1818773], &quot;мы?&quot;",
+            "html_body": "<a href=\"/comments/14152082\" class=\"b-mention bubbled\"><s>@</s><span>Mizuhara</span></a>, &laquo;мы&raquo;?<br>Вторая строка <span class='b-spoiler_inline'>секрет</span><div class=\"b-replies\">Ответы: 1</div>",
+            "created_at": "2026-12-12T09:21:36.411+03:00",
+            "is_offtopic": false,
+            "is_summary": true,
+            "user": {
+              "nickname": "Интересный ник",
+              "avatar": "/system/users/x48/1317693.png",
+              "image": { "x80": "https://shikimori.io/system/users/x80/1317693.png" }
+            }
+          },
+          {
+            "id": 14294200,
+            "body": "Просто оффтоп",
+            "html_body": "",
+            "created_at": "2026-12-12T06:21:36Z",
+            "is_offtopic": true,
+            "is_summary": false,
+            "user": null
+          },
+          {
+            "id": 14294199,
+            "body": "Третий для пагинации",
+            "html_body": "Третий для пагинации",
+            "created_at": "2026-12-12T05:00:00Z",
+            "is_offtopic": false,
+            "is_summary": false,
+            "user": { "nickname": "User3" }
+          }
+        ]"#
+        .as_bytes();
+
+        let (comments, has_more) =
+            decode_shiki_comments(json, "https://shikimori.io", 2).expect("decode comments");
+        assert!(has_more);
+        assert_eq!(comments.len(), 2);
+
+        let first = &comments[0];
+        assert_eq!(first.id, 14_294_202);
+        assert_eq!(first.author.as_str(), "Интересный ник");
+        assert_eq!(
+            first.avatar_url.as_ref().map(|u| u.as_str()),
+            Some("https://shikimori.io/system/users/x80/1317693.png")
+        );
+        assert_eq!(first.body.as_ref(), "@Mizuhara, «мы»?\nВторая строка секрет");
+        assert!(first.has_spoiler);
+        assert!(first.is_summary);
+        assert!(!first.is_offtopic);
+
+        let second = &comments[1];
+        assert_eq!(second.author.as_str(), "Аноним");
+        assert!(second.is_offtopic);
+        assert_eq!(second.body.as_ref(), "Просто оффтоп");
+        // 2026-12-12T09:21:36.411+03:00 == 2026-12-12T06:21:36Z
+        assert_eq!(first.created_at_sec, second.created_at_sec);
+    }
+
+    #[tokio::test]
+    async fn retries_mirror_once_when_first_connection_drops_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Drop the first connection immediately without writing a response.
+                    drop(socket);
+                    continue;
+                }
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"id":61987,"topic_id":12345}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_base_url(net, &format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+        let mal_id = MalId::new(std::num::NonZeroU32::new(61987).unwrap());
+        let topic_id = client
+            .fetch_anime_topic_id(mal_id, &cancel)
+            .await
+            .expect("expected retry to succeed");
+        assert_eq!(topic_id, Some(12345));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    async fn spawn_test_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+        extra_headers: &'static str,
+        delay: Duration,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_req = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (addr, hits)
+    }
+
+    #[tokio::test]
+    async fn parallel_race_picks_fastest_working_mirror() {
+        use std::sync::atomic::Ordering;
+
+        let (blocked_addr, blocked_hits) =
+            spawn_test_server("403 Forbidden", "text/html", "blocked", "", Duration::ZERO).await;
+        let (slow_addr, slow_hits) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":101}"#,
+            "",
+            Duration::from_millis(400),
+        )
+        .await;
+        let (fast_addr, fast_hits) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":202}"#,
+            "",
+            Duration::ZERO,
+        )
+        .await;
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_mirrors(
+            net,
+            "http",
+            vec![
+                Box::from(blocked_addr.to_string()),
+                Box::from(slow_addr.to_string()),
+                Box::from(fast_addr.to_string()),
+            ],
+        );
+        let cancel = CancellationToken::new();
+
+        let started = std::time::Instant::now();
+        let topic_id = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(1).unwrap()), &cancel)
+            .await
+            .expect("fast mirror should win");
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "expected race to finish before slow mirror (elapsed: {:?})",
+            started.elapsed()
+        );
+        assert_eq!(topic_id, Some(202));
+        assert_eq!(client.active_mirror().as_str(), fast_addr.to_string());
+
+        let hits_before = (
+            blocked_hits.load(Ordering::SeqCst),
+            slow_hits.load(Ordering::SeqCst),
+            fast_hits.load(Ordering::SeqCst),
+        );
+        let topic_id2 = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(1).unwrap()), &cancel)
+            .await
+            .expect("cached mirror should serve second request");
+        assert_eq!(topic_id2, Some(202));
+        assert_eq!(blocked_hits.load(Ordering::SeqCst), hits_before.0);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), hits_before.1);
+        assert_eq!(fast_hits.load(Ordering::SeqCst), hits_before.2 + 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_race_follows_redirect_and_caches_final_origin() {
+        let (target_addr, _) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":777}"#,
+            "",
+            Duration::ZERO,
+        )
+        .await;
+        let loc_header: &'static str =
+            Box::leak(format!("Location: http://{target_addr}/api/animes/1\r\n").into_boxed_str());
+        let (redir_addr, _) =
+            spawn_test_server("302 Found", "text/html", "", loc_header, Duration::ZERO).await;
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_mirrors(
+            net,
+            "http",
+            vec![
+                Box::from(dead_addr.to_string()),
+                Box::from(redir_addr.to_string()),
+            ],
+        );
+        let cancel = CancellationToken::new();
+
+        let topic_id = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(1).unwrap()), &cancel)
+            .await
+            .expect("redirected mirror should succeed");
+        assert_eq!(topic_id, Some(777));
+        assert_eq!(client.active_mirror().as_str(), target_addr.to_string());
+    }
+
+    #[tokio::test]
+    async fn parallel_race_rejects_html_200_captive_page() {
+        let (html_addr, _) = spawn_test_server(
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<html>captive</html>",
+            "",
+            Duration::ZERO,
+        )
+        .await;
+        let (json_addr, _) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":303}"#,
+            "",
+            Duration::from_millis(25),
+        )
+        .await;
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_mirrors(
+            net,
+            "http",
+            vec![
+                Box::from(html_addr.to_string()),
+                Box::from(json_addr.to_string()),
+            ],
+        );
+        let cancel = CancellationToken::new();
+
+        let topic_id = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(1).unwrap()), &cancel)
+            .await
+            .expect("JSON mirror should win over HTML 200");
+        assert_eq!(topic_id, Some(303));
+        assert_eq!(client.active_mirror().as_str(), json_addr.to_string());
+    }
+
+    #[tokio::test]
+    async fn invalidates_failed_mirror_and_fails_over_via_race() {
+        let (bad_addr, _) = spawn_test_server(
+            "503 Service Unavailable",
+            "text/plain",
+            "down",
+            "",
+            Duration::ZERO,
+        )
+        .await;
+        let (good_addr, _) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":505}"#,
+            "",
+            Duration::ZERO,
+        )
+        .await;
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient {
+            net,
+            mirrors: vec![
+                Box::from(bad_addr.to_string()),
+                Box::from(good_addr.to_string()),
+            ],
+            scheme: "http",
+            working_origin: parking_lot::RwLock::new(Some(SmolStr::from(format!(
+                "http://{bad_addr}"
+            )))),
+            resolve_mu: tokio::sync::Mutex::new(()),
+        };
+        let cancel = CancellationToken::new();
+
+        let topic_id = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(1).unwrap()), &cancel)
+            .await
+            .expect("failover race should recover");
+        assert_eq!(topic_id, Some(505));
+        assert_eq!(client.active_mirror().as_str(), good_addr.to_string());
+    }
+
+    #[test]
+    fn html_entities_and_unclosed_brackets_with_russian_text_are_preserved() {
+        let html = "<p>&laquo;Привет&raquo; &mdash; 2 < 3 &amp; &quot;конец&quot;</p>";
+        let cleaned = clean_shikimori_comment_text(Some(html), None);
+        assert_eq!(cleaned, "«Привет» — 2 < 3 & \"конец\"");
+
+        assert_eq!(
+            strip_shikimori_bbcode("[b]Жирный[/b] текст [незакрытый"),
+            "Жирный текст [незакрытый"
+        );
+        assert!(parse_shiki_score(Some("NaN")).is_none());
+        assert!(parse_shiki_score(Some("inf")).is_none());
+        assert!(parse_iso8601_unix_secs_test_only("2026-02-28T12:00:00+03:00").is_some());
     }
 }

@@ -1,13 +1,17 @@
+use std::sync::Arc;
+
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
 use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
 use aniwatch_types::video::{
-    ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
+    AnimeThemesList, ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind,
+    WatchHistoryEntry,
 };
 use aniwatch_types::{
-    AppSettings, CollectionEntry, EpisodeNumber, HomeSnapshot, ImageKey, MalId, MediaDetail,
-    MediaId, NetHealth, ProxyDiagnostics, SafeImageUrl, SearchFilter, SearchResults, UiCommand,
-    ViewportRange, WatchStatus,
+    AccountSyncSummary, AppSettings, AuthStatus, CollectionEntry, ConnectAccountRequest,
+    DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, HomeFeedPage, HomeSnapshot, ImageKey,
+    MalId, MediaDetail, MediaId, NetHealth, OAuthProvider, ProxyDiagnostics, SafeImageUrl,
+    SearchFilter, SearchResults, ShikimoriCommentsPage, UiCommand, ViewportRange, WatchStatus,
 };
 use smol_str::SmolStr;
 
@@ -52,6 +56,7 @@ pub enum CoreCommand {
     UpdateSettings(Box<AppSettings>),
     UpdateProxy(Box<ProxySettings>),
     LoadAiringSchedule,
+    RefreshAiringSchedule,
     LoadVideoSources {
         media_id: MediaId,
         mal_id: Option<MalId>,
@@ -88,6 +93,39 @@ pub enum CoreCommand {
     TestProxy,
     ResetAniListCircuitBreaker,
     LoadWatchHistory,
+    ConnectAccount(Box<ConnectAccountRequest>),
+    DisconnectAccount(OAuthProvider),
+    SyncAccount(OAuthProvider),
+    LoadThemes {
+        media_id: MediaId,
+        mal_id: MalId,
+    },
+    LoadHomeFeedPage {
+        page: u16,
+    },
+    LoadSpotlight(MediaId),
+    PrefetchSpotlight(Box<[MediaId]>),
+    LoadDownloads,
+    DownloadEpisode(Box<DownloadEpisodeRequest>),
+    DownloadSeason(Box<[DownloadEpisodeRequest]>),
+    CancelDownload {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    },
+    DeleteDownload {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    },
+    RetryDownload {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    },
+    LoadComments {
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        page: u16,
+        desc: bool,
+    },
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -102,7 +140,7 @@ impl From<UiCommand> for CoreCommand {
             },
             UiCommand::Search(filter) => Self::Search(filter),
             UiCommand::OpenMedia(id) => Self::LoadDetail(id),
-            UiCommand::LoadMore { .. } => Self::RefreshHome,
+            UiCommand::LoadMore { page, .. } => Self::LoadHomeFeedPage { page },
             UiCommand::SetWatchStatus {
                 media_id,
                 status,
@@ -120,11 +158,11 @@ impl From<UiCommand> for CoreCommand {
 /// Events emitted by [`crate::AppCore`] over a bounded `broadcast` channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
-    HomeUpdated(Box<HomeSnapshot>),
-    MediaLoaded(Box<MediaDetail>),
-    SearchLoaded(Box<SearchResults>),
-    CollectionUpdated(Box<CollectionTable>),
-    AiringLoaded(Box<AiringTable>),
+    HomeUpdated(Arc<HomeSnapshot>),
+    MediaLoaded(Arc<MediaDetail>),
+    SearchLoaded(Arc<SearchResults>),
+    CollectionUpdated(Arc<CollectionTable>),
+    AiringLoaded(Arc<AiringTable>),
     ImageReady { key: ImageKey, path: Box<str> },
     CacheCleared(BlobStats),
     SettingsUpdated(Box<AppSettings>),
@@ -132,7 +170,7 @@ pub enum CoreEvent {
     VideoSourcesLoaded {
         media_id: MediaId,
         translations: Box<[TranslationOption]>,
-        episodes: Box<EpisodeTable>,
+        episodes: Arc<EpisodeTable>,
     },
     StreamResolved {
         media_id: MediaId,
@@ -145,6 +183,20 @@ pub enum CoreEvent {
     },
     ProxyDiagnostics(Box<ProxyDiagnostics>),
     WatchHistoryLoaded(Box<[WatchHistoryEntry]>),
+    AuthStatusChanged(Box<AuthStatus>),
+    AccountSynced(Box<AccountSyncSummary>),
+    ThemesLoaded {
+        media_id: MediaId,
+        themes: Box<AnimeThemesList>,
+    },
+    HomeFeedPageLoaded(Arc<HomeFeedPage>),
+    SpotlightLoaded(Arc<MediaDetail>),
+    DownloadsUpdated(Box<[DownloadedEpisode]>),
+    CommentsLoaded(Arc<ShikimoriCommentsPage>),
+    CommentsFailed {
+        media_id: MediaId,
+        message: SmolStr,
+    },
     Error(SmolStr),
 }
 

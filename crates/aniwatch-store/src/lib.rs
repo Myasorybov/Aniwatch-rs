@@ -3,7 +3,12 @@
 pub mod blob;
 pub mod error;
 pub mod sqlite;
+pub mod vault;
 
 pub use blob::{BlobStats, BlobStore, DEFAULT_BLOB_BUDGET_BYTES, MAX_SINGLE_BLOB_BYTES};
 pub use error::StoreError;
-pub use sqlite::{CacheLookup, SqliteStore, StoredProxyConfig, StoredProxyMode};
+pub use sqlite::{
+    CacheLookup, DatasetStats, SqliteStore, StoredMediaTranslation, StoredPlayerState,
+    StoredProxyConfig, StoredProxyMode,
+};
+pub use vault::TokenVault;

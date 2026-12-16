@@ -1,0 +1,660 @@
+use std::collections::HashSet;
+
+use aniwatch_core::CoreCommand;
+use aniwatch_types::{MediaId, NetHealth, ThemeSkin, WatchStatus};
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
+
+use crate::image_cache::L1ImageCache;
+use crate::player::PlayerState;
+use crate::runtime::CoreBridge;
+use crate::theme::{apply_skin, ApplePalette, AppleType};
+use crate::views::calendar::CalendarView;
+use crate::views::catalog::CatalogView;
+use crate::views::detail::{DetailAction, DetailView};
+use crate::views::home::{HomeAction, HomeView};
+use crate::views::library::{LibraryAction, LibraryView};
+use crate::views::player::PlayerView;
+use crate::views::settings::SettingsView;
+
+mod events;
+mod now_playing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NavSection {
+    Home = 0,
+    Catalog = 1,
+    Library = 2,
+    Calendar = 3,
+    Settings = 4,
+    Detail = 5,
+    Player = 6,
+}
+
+impl NavSection {
+    #[must_use]
+    pub const fn title_ru(self) -> &'static str {
+        match self {
+            Self::Home => "Главная",
+            Self::Catalog => "Каталог",
+            Self::Library => "Библиотека",
+            Self::Calendar => "Календарь",
+            Self::Settings => "Настройки",
+            Self::Detail => "О тайтле",
+            Self::Player => "Плеер",
+        }
+    }
+}
+
+const HEADER_HEIGHT: f32 = 68.0;
+const PRIMARY_TABS: [NavSection; 5] = [
+    NavSection::Home,
+    NavSection::Catalog,
+    NavSection::Library,
+    NavSection::Calendar,
+    NavSection::Settings,
+];
+
+/// The player overlays either a tab or its open anime detail page.
+struct Navigation {
+    tab: NavSection,
+    detail_open: bool,
+    player_open: bool,
+}
+
+impl Navigation {
+    fn new() -> Self {
+        Self {
+            tab: NavSection::Home,
+            detail_open: false,
+            player_open: false,
+        }
+    }
+
+    fn active(&self) -> NavSection {
+        if self.player_open {
+            NavSection::Player
+        } else if self.detail_open {
+            NavSection::Detail
+        } else {
+            self.tab
+        }
+    }
+
+    fn open(&mut self, section: NavSection) {
+        self.player_open = section == NavSection::Player;
+        match section {
+            NavSection::Player => {}
+            NavSection::Detail => self.detail_open = true,
+            tab => {
+                self.tab = tab;
+                self.detail_open = false;
+            }
+        }
+    }
+
+    fn back(&mut self) {
+        if self.player_open {
+            self.player_open = false;
+        } else {
+            self.detail_open = false;
+        }
+    }
+}
+
+pub struct AniwatchApp {
+    pub(super) bridge: CoreBridge,
+    pub(super) cache: L1ImageCache,
+    nav: Navigation,
+    pub(super) theme_skin: ThemeSkin,
+    pub(super) enable_ncnn_upscale: bool,
+    pub(super) censorship_enabled: bool,
+    pub(super) net_health: NetHealth,
+    pub(super) active_downloads: usize,
+    pub(super) player_state: PlayerState,
+
+    pub(super) home: HomeView,
+    pub(super) catalog: CatalogView,
+    pub(super) library: LibraryView,
+    pub(super) calendar: CalendarView,
+    pub(super) detail: DetailView,
+    pub(super) player: PlayerView,
+    pub(super) settings: SettingsView,
+}
+
+impl Default for AniwatchApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AniwatchApp {
+    #[must_use]
+    pub fn new() -> Self {
+        let bridge = CoreBridge::start().expect("start aniwatch-core bridge");
+        let saved_settings = bridge.core().get_settings().unwrap_or_default();
+        let theme_skin = saved_settings.theme_skin;
+        let prefer_ru = saved_settings.prefer_russian_titles;
+        let censorship_enabled = saved_settings.censorship_enabled;
+
+        let completed_ids: HashSet<MediaId> = bridge
+            .core()
+            .list_collection()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|e| e.status == WatchStatus::Completed)
+                    .map(|e| e.media_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let home = HomeView::new(prefer_ru);
+        let catalog = CatalogView::new(&bridge, completed_ids, prefer_ru, censorship_enabled);
+        let library = LibraryView::new(prefer_ru);
+        let calendar = CalendarView::new(prefer_ru);
+        let detail = DetailView::new(prefer_ru);
+        let player = PlayerView::new(&bridge);
+        let settings = SettingsView::new(&bridge, saved_settings);
+        let player_state = bridge.latest_player_state();
+        let net_health = bridge.core().net_health();
+
+        Self {
+            bridge,
+            cache: L1ImageCache::with_defaults(),
+            nav: Navigation::new(),
+            theme_skin,
+            enable_ncnn_upscale: saved_settings.enable_ncnn_upscale,
+            censorship_enabled,
+            net_health,
+            active_downloads: 0,
+            player_state,
+            home,
+            catalog,
+            library,
+            calendar,
+            detail,
+            player,
+            settings,
+        }
+    }
+
+    pub(super) fn open_detail(&mut self, id: MediaId) {
+        self.nav.open(NavSection::Detail);
+        self.detail
+            .open(id, &self.bridge, &mut self.cache, self.enable_ncnn_upscale);
+    }
+
+    fn cycle_theme(&mut self, ctx: &mut Context) {
+        let next = match self.theme_skin {
+            ThemeSkin::Light => ThemeSkin::Amoled,
+            ThemeSkin::Amoled => ThemeSkin::Dark,
+            ThemeSkin::Dark => ThemeSkin::Light,
+        };
+        self.theme_skin = next;
+        apply_skin(
+            next,
+            self.settings.glass_tint,
+            self.settings.reduce_transparency,
+            ctx,
+        );
+        let mut settings = self.settings.settings;
+        settings.theme_skin = next;
+        self.bridge
+            .dispatch(CoreCommand::UpdateSettings(Box::new(settings)));
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &mut Context) {
+        if ctx.input.modifiers.command {
+            if ctx.input.take_key(Key::Char('k')) {
+                self.nav.open(NavSection::Catalog);
+                self.catalog.focus_search();
+            } else if ctx.input.take_key(Key::Char('1')) {
+                self.nav.open(NavSection::Home);
+            } else if ctx.input.take_key(Key::Char('2')) {
+                self.nav.open(NavSection::Catalog);
+            } else if ctx.input.take_key(Key::Char('3')) {
+                self.nav.open(NavSection::Library);
+            } else if ctx.input.take_key(Key::Char('4')) {
+                self.nav.open(NavSection::Calendar);
+            } else if ctx.input.take_key(Key::Char('5')) || ctx.input.take_key(Key::Char(',')) {
+                self.nav.open(NavSection::Settings);
+            }
+        } else if self.nav.active() == NavSection::Detail && ctx.input.take_key(Key::Escape) {
+            self.nav.back();
+        }
+    }
+
+    fn draw_header(&mut self, ctx: &mut Context, pal: ApplePalette) {
+        let bar = rect(0.0, 0.0, ctx.screen.width(), HEADER_HEIGHT);
+        let mut cycle_theme = false;
+        region(ctx, "desktop-header", bar, |ui| {
+            let compact = bar.width() < 1120.0;
+            let mid = bar.center().y;
+            let mut p = ui.painter();
+            p.fill(bar, 0.0, pal.canvas);
+            p.fill(
+                rect(0.0, bar.max.y - 1.0, bar.width(), 1.0),
+                0.0,
+                pal.divider_soft,
+            );
+
+            let left = rect(24.0, 0.0, 160.0, HEADER_HEIGHT);
+            if self.nav.detail_open {
+                ui.ctx.theme.accent = pal.link;
+                ui.row_in_rect("back", left, |ui| {
+                    if ui
+                        .add(Button::new("Назад").icon(Icon::ChevronLeft).plain())
+                        .clicked()
+                    {
+                        self.nav.back();
+                    }
+                });
+            } else {
+                let mark = rect(left.min.x, mid - 16.0, 32.0, 32.0);
+                let name = ui.layout_text("Aniwatch", &AppleType::tagline());
+                let mut p = ui.painter();
+                p.gradient(
+                    mark,
+                    10.0,
+                    Color::hex(0x899AFF),
+                    pal.accent,
+                    vec2(0.75, 1.0),
+                );
+                p.icon(mark.center(), 22.0, Icon::Play, Color::WHITE);
+                p.text(
+                    vec2(mark.max.x + 10.0, mid - name.size.y * 0.5),
+                    &name,
+                    pal.ink,
+                );
+            }
+
+            let tabs = rect(
+                if compact { 176.0 } else { 205.0 },
+                0.0,
+                560.0,
+                HEADER_HEIGHT,
+            );
+            ui.row_in_rect("tabs", tabs, |ui| {
+                ui.spacing = if compact { 0.0 } else { 6.0 };
+                for tab in PRIMARY_TABS {
+                    let active = self.nav.tab == tab;
+                    ui.ctx.theme.accent = if active { pal.link } else { pal.ink_secondary };
+                    let r = ui.add(Button::new(tab.title_ru()).plain().selected(active));
+                    if active {
+                        ui.painter().fill(
+                            rect(
+                                r.rect.min.x + 15.0,
+                                bar.max.y - 3.0,
+                                r.rect.width() - 30.0,
+                                3.0,
+                            ),
+                            Corner::Capsule,
+                            pal.link,
+                        );
+                    }
+                    if r.clicked() {
+                        self.nav.open(tab);
+                    }
+                }
+            });
+
+            ui.ctx.theme.accent = pal.ink_secondary;
+            let tools = rect(0.0, mid - 18.0, bar.width() - 24.0, 36.0);
+            ui.in_rect("tools", tools, |ui| {
+                ui.horizontal_right(|ui| {
+                    ui.spacing = 8.0;
+                    if !self.net_health.online {
+                        ui.styled_text("Офлайн", AppleType::caption_strong(), pal.red);
+                    } else if self.net_health.anilist_blocked {
+                        ui.styled_text("Shikimori", AppleType::caption_strong(), pal.orange);
+                    } else if self.net_health.anilist_rate_limited {
+                        ui.styled_text("Лимит API", AppleType::caption_strong(), pal.orange);
+                    }
+                    if self.active_downloads > 0 {
+                        let count = self.active_downloads.to_string();
+                        if ui
+                            .add(Button::new(&count).icon(Icon::Download).plain())
+                            .on_hover_text(ui, "Загрузки")
+                            .clicked()
+                        {
+                            self.library.show_downloads();
+                            self.nav.open(NavSection::Library);
+                        }
+                    }
+                    let search = if compact || self.nav.active() == NavSection::Catalog {
+                        Button::icon_only(Icon::Search).plain()
+                    } else {
+                        Button::new("Поиск").icon(Icon::Search).width(118.0)
+                    };
+                    if ui
+                        .add(search)
+                        .on_hover_text(ui, "Поиск аниме (Ctrl+K)")
+                        .clicked()
+                    {
+                        self.nav.open(NavSection::Catalog);
+                        self.catalog.focus_search();
+                    }
+                    let icon = if pal.is_dark { Icon::Moon } else { Icon::Sun };
+                    cycle_theme = ui
+                        .add(Button::icon_only(icon).plain())
+                        .on_hover_text(ui, "Сменить тему")
+                        .clicked();
+                });
+            });
+            ui.ctx.theme.accent = pal.accent;
+        });
+        if cycle_theme {
+            self.cycle_theme(ctx);
+        }
+    }
+}
+
+impl App for AniwatchApp {
+    fn setup(&mut self, ctx: &mut Context) {
+        self.bridge.attach_waker(ctx.waker());
+        apply_skin(
+            self.theme_skin,
+            self.settings.glass_tint,
+            self.settings.reduce_transparency,
+            ctx,
+        );
+        self.bridge.dispatch(CoreCommand::LoadHome);
+        self.bridge.dispatch(CoreCommand::LoadAiringSchedule);
+        self.bridge.dispatch(CoreCommand::LoadDownloads);
+        self.bridge.dispatch(CoreCommand::LoadWatchHistory);
+    }
+
+    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        for ev in self.bridge.drain_events() {
+            self.handle_core_event(ev, ctx);
+        }
+
+        let (decoded, has_more) = self.bridge.drain_decoded_images(12);
+        for (key, img) in decoded {
+            self.cache.insert(key, img, ctx);
+        }
+        if has_more {
+            ctx.request_repaint();
+        }
+
+        self.player_state = self.bridge.latest_player_state();
+        apply_skin(
+            self.theme_skin,
+            self.settings.glass_tint,
+            self.settings.reduce_transparency,
+            ctx,
+        );
+
+        let pal = ApplePalette::for_skin(self.theme_skin);
+        self.handle_shortcuts(ctx);
+
+        if self.nav.active() == NavSection::Player {
+            if self.player.show(ctx, &self.bridge, pal) {
+                self.nav.back();
+                ctx.request_repaint();
+                if self.nav.active() == NavSection::Detail {
+                    self.detail.refresh_episodes(&self.bridge);
+                    self.bridge.dispatch(CoreCommand::LoadWatchHistory);
+                }
+            }
+            return;
+        }
+
+        // Extend canvas fill by 64pt so edge Liquid Glass refracts cleanly.
+        let screen = ctx.screen;
+        ctx.background().fill(screen.expand(64.0), 0.0, pal.canvas);
+
+        let active = self.nav.active();
+        if !matches!(active, NavSection::Calendar | NavSection::Detail) {
+            self.calendar.cancel_active_requests();
+        }
+        let upscale = self.enable_ncnn_upscale;
+        let mut next_open_detail: Option<MediaId> = None;
+        let mut next_open_genre: Option<smol_str::SmolStr> = None;
+        let mut next_open_studio: Option<smol_str::SmolStr> = None;
+        let mut next_quick_nav = None;
+        let mut next_offline = None;
+        let mut next_player_meta = None;
+        let mut next_skin = None;
+
+        let content = Rect {
+            min: screen.min + vec2(0.0, HEADER_HEIGHT),
+            max: screen.max,
+        };
+        region(ctx, "main-content", content, |ui| {
+            ui.clip = content;
+            match active {
+                NavSection::Home => {
+                    match self
+                        .home
+                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
+                    {
+                        HomeAction::None => {}
+                        HomeAction::OpenDetail(id) => next_open_detail = Some(id),
+                        HomeAction::QuickNav(sort) => next_quick_nav = Some(sort),
+                    }
+                }
+                NavSection::Catalog => {
+                    next_open_detail =
+                        self.catalog
+                            .show(ui, &self.bridge, &mut self.cache, pal, upscale);
+                }
+                NavSection::Library => {
+                    match self
+                        .library
+                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
+                    {
+                        LibraryAction::None => {}
+                        LibraryAction::OpenCatalog => self.nav.open(NavSection::Catalog),
+                        LibraryAction::OpenDetail(id) => next_open_detail = Some(id),
+                        LibraryAction::PlayOffline(req) => next_offline = Some(req),
+                    }
+                }
+                NavSection::Calendar => {
+                    next_open_detail =
+                        self.calendar
+                            .show(ui, &self.bridge, &mut self.cache, pal, upscale);
+                }
+                NavSection::Detail => {
+                    match self
+                        .detail
+                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
+                    {
+                        DetailAction::None => {}
+                        DetailAction::OpenDetail(id) => next_open_detail = Some(id),
+                        DetailAction::OpenGenre(genre) => next_open_genre = Some(genre),
+                        DetailAction::OpenStudio(studio) => next_open_studio = Some(studio),
+                        DetailAction::OpenInPlayer(meta) => next_player_meta = Some(meta),
+                    }
+                }
+                NavSection::Settings => {
+                    next_skin = self.settings.show(ui, &self.bridge, &mut self.cache, pal);
+                }
+                NavSection::Player => {}
+            }
+        });
+
+        if let Some(id) = next_open_detail {
+            self.open_detail(id);
+        }
+        if let Some(sort) = next_quick_nav {
+            self.catalog.apply_sort(sort, &self.bridge);
+            self.nav.open(NavSection::Catalog);
+        }
+        if let Some(genre) = next_open_genre {
+            self.catalog.apply_genre(genre, &self.bridge);
+            self.nav.open(NavSection::Catalog);
+        }
+        if let Some(studio) = next_open_studio {
+            self.catalog.apply_query(&studio, &self.bridge);
+            self.nav.open(NavSection::Catalog);
+        }
+        if let Some(req) = next_offline {
+            self.nav.open(NavSection::Player);
+            self.player.open_offline(&req, &self.bridge);
+        }
+        if let Some(meta) = next_player_meta {
+            self.nav.open(NavSection::Player);
+            self.player.release_video_texture(ctx);
+            self.player.open_session(&meta, &self.bridge);
+        }
+        if let Some(skin) = next_skin {
+            self.theme_skin = skin;
+            apply_skin(
+                skin,
+                self.settings.glass_tint,
+                self.settings.reduce_transparency,
+                ctx,
+            );
+        }
+
+        self.draw_header(ctx, pal);
+        let np_center = vec2(screen.center().x, screen.max.y - 44.0);
+        if let now_playing::NowPlayingAction::OpenPlayer = now_playing::draw_now_playing_capsule(
+            &self.player_state,
+            ctx,
+            &self.bridge,
+            pal,
+            np_center,
+        ) {
+            self.nav.open(NavSection::Player);
+        }
+    }
+}
+
+impl AniwatchApp {
+    /// Renders key application screens offscreen via `rust_glass::headless::Headless` into PNGs.
+    pub fn capture_ui_screens(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        use std::thread::sleep;
+        use std::time::Duration;
+
+        use image::RgbaImage;
+        use rust_glass::headless::Headless;
+        use rust_glass::input::Event;
+
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+
+        let width = 1360u32;
+        let height = 860u32;
+        let mut h = Headless::new(width, height, 1.0)?;
+        self.setup(&mut h.ctx);
+
+        let pump = |h: &mut Headless, app: &mut Self, steps: usize, wait_ms: u64| {
+            for _ in 0..steps {
+                h.step(app, 1.0 / 60.0, &[]);
+                if wait_ms > 0 {
+                    sleep(Duration::from_millis(wait_ms));
+                }
+            }
+            h.settle(app, 1.0);
+        };
+
+        let save = |h: &Headless, name: &str| -> Result<(), String> {
+            let pixels = h.pixels();
+            let img = RgbaImage::from_raw(width, height, pixels)
+                .ok_or_else(|| format!("invalid pixel buffer for {name}"))?;
+            img.save(dir.join(name)).map_err(|e| e.to_string())
+        };
+
+        let orig_skin = self.theme_skin;
+        self.theme_skin = ThemeSkin::Dark;
+
+        // 1. Home (Dark)
+        pump(&mut h, self, 90, 50);
+        save(&h, "01_home_dark.png")?;
+
+        self.theme_skin = ThemeSkin::Light;
+        pump(&mut h, self, 6, 0);
+        save(&h, "08_home_light.png")?;
+        self.theme_skin = ThemeSkin::Dark;
+
+        // 2. Home scrolled under the fixed desktop header
+        h.step(
+            self,
+            1.0 / 60.0,
+            &[
+                Event::PointerMoved(vec2(680.0, 430.0)),
+                Event::Scroll(vec2(0.0, -480.0)),
+            ],
+        );
+        pump(&mut h, self, 20, 20);
+        save(&h, "02_home_scrolled.png")?;
+
+        // 3. Catalog
+        self.nav.open(NavSection::Catalog);
+        pump(&mut h, self, 45, 45);
+        save(&h, "03_catalog.png")?;
+
+        // 4. Library
+        self.nav.open(NavSection::Library);
+        pump(&mut h, self, 20, 20);
+        save(&h, "04_library.png")?;
+
+        // 5. Calendar
+        self.nav.open(NavSection::Calendar);
+        pump(&mut h, self, 25, 25);
+        save(&h, "05_calendar.png")?;
+
+        // 6. Settings
+        self.nav.open(NavSection::Settings);
+        pump(&mut h, self, 20, 20);
+        save(&h, "06_settings.png")?;
+
+        // 7. Detail (if any media loaded)
+        if let Some(id) = self.home.first_media_id() {
+            self.nav.open(NavSection::Home);
+            self.open_detail(id);
+            pump(&mut h, self, 55, 45);
+            save(&h, "07_detail.png")?;
+
+            if let Some((detail, eps)) = self.detail.detail_and_episodes() {
+                let detail_owned = detail.clone();
+                let eps_owned = eps.clone();
+                self.nav.open(NavSection::Player);
+                self.player.open_capture_preview(&detail_owned, eps_owned);
+                pump(&mut h, self, 35, 35);
+                save(&h, "09_player_minimal.png")?;
+            }
+        }
+
+        self.theme_skin = orig_skin;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NavSection, Navigation};
+
+    #[test]
+    fn player_returns_to_anime_then_original_tab() {
+        for tab in [
+            NavSection::Home,
+            NavSection::Catalog,
+            NavSection::Library,
+            NavSection::Calendar,
+        ] {
+            let mut nav = Navigation::new();
+            nav.open(tab);
+            nav.open(NavSection::Detail);
+            nav.open(NavSection::Player);
+            assert_eq!(nav.active(), NavSection::Player);
+            nav.back();
+            assert_eq!(nav.active(), NavSection::Detail);
+            nav.back();
+            assert_eq!(nav.active(), tab);
+        }
+    }
+
+    #[test]
+    fn direct_playback_returns_to_the_current_tab_even_after_viewing_details() {
+        let mut nav = Navigation::new();
+        nav.open(NavSection::Detail);
+        nav.open(NavSection::Library);
+        nav.open(NavSection::Player);
+        nav.back();
+        assert_eq!(nav.active(), NavSection::Library);
+    }
+}

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::SafeImageUrl;
-use bytes::BytesMut;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -13,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{validate_stream_url, NetClient};
 use crate::error::NetError;
 use crate::scheduler::RequestLane;
+use crate::util::{parse_retry_after_secs, url_encode_component};
 
 pub const ANILIBERTY_API_BASE: &str = "https://anilibria.top/api/v1";
 pub const ANILIBERTY_TRANSLATION_ID: &str = "aniliberty";
@@ -101,16 +101,10 @@ impl AnilibertyClient {
         self.net
             .scheduler()
             .run(RequestLane::ApiCritical, cancel, || async {
-                let mut resp = self.net.http().get(url).send().await?;
+                let resp = self.net.http().get(url).send().await?;
                 let status = resp.status();
                 if status == StatusCode::TOO_MANY_REQUESTS {
-                    let retry_after_secs = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(5)
-                        .max(1);
+                    let retry_after_secs = parse_retry_after_secs(resp.headers(), 5);
                     return Err(NetError::RateLimited { retry_after_secs });
                 }
                 if !status.is_success() {
@@ -120,16 +114,7 @@ impl AnilibertyClient {
                     });
                 }
 
-                let mut buf = BytesMut::with_capacity(8192);
-                while let Some(chunk) = resp.chunk().await? {
-                    if buf.len().saturating_add(chunk.len()) > MAX_ANILIBERTY_JSON_BYTES {
-                        return Err(NetError::ResponseTooLarge {
-                            limit: MAX_ANILIBERTY_JSON_BYTES,
-                        });
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Ok(buf.freeze())
+                NetClient::read_response_limited(resp, MAX_ANILIBERTY_JSON_BYTES).await
             })
             .await
     }
@@ -232,10 +217,17 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
 
     for (idx, maybe_ep) in raw_eps.into_iter().enumerate() {
         let Some(ep) = maybe_ep else { continue };
-        let number = ep
-            .ordinal
-            .and_then(|o| (o > 0.0).then_some(o.round() as u16))
-            .unwrap_or_else(|| u16::try_from(idx + 1).unwrap_or(u16::MAX));
+        let number = match ep.ordinal {
+            Some(o) if o.is_finite() && o > 0.0 => {
+                let rounded = o.round();
+                if (o - rounded).abs() > 1e-4 {
+                    continue;
+                }
+                rounded.min(f64::from(u16::MAX)) as u16
+            }
+            Some(_) => continue,
+            None => u16::try_from(idx + 1).unwrap_or(u16::MAX),
+        };
         if number == 0 {
             continue;
         }
@@ -263,15 +255,15 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
             .opening
             .as_ref()
             .and_then(|s| s.start)
-            .and_then(|v| (v >= 0.0).then_some(v as u32));
+            .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v.min(f64::from(u32::MAX)) as u32));
         let op_end = ep
             .opening
             .as_ref()
             .and_then(|s| s.stop)
-            .and_then(|v| (v >= 0.0).then_some(v as u32));
+            .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v.min(f64::from(u32::MAX)) as u32));
         let duration_sec = ep
             .duration
-            .and_then(|d| (d > 0.0).then_some(d as u32))
+            .and_then(|d| (d.is_finite() && d > 0.0).then_some(d.min(f64::from(u32::MAX)) as u32))
             .unwrap_or(0);
 
         episodes.push(
@@ -296,47 +288,32 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
     }
 }
 
-/// Decodes an Aniliberty search response (supports both `[...]` and `{ data: [...] }`).
+/// Decodes an Aniliberty search response (supports both `[...]` and `{ data: [...] }`)
+/// using zero-copy `sonic-rs` borrowing without `#[serde(untagged)]`.
 pub fn decode_search_response(json_bytes: &[u8]) -> Result<Vec<AnilibertyRelease>, NetError> {
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum SearchEnvelope<'a> {
-        Array(#[serde(borrow)] Vec<RawAniRelease<'a>>),
-        Wrapped {
-            #[serde(default, borrow)]
-            data: Option<Vec<RawAniRelease<'a>>>,
-        },
+    struct Wrapped<'a> {
+        #[serde(default, borrow)]
+        data: Option<Vec<RawAniRelease<'a>>>,
     }
 
-    let env: SearchEnvelope<'_> = serde_json::from_slice(json_bytes)?;
-    let list = match env {
-        SearchEnvelope::Array(items) => items,
-        SearchEnvelope::Wrapped { data } => data.unwrap_or_default(),
+    let first_non_ws = json_bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let list = if first_non_ws == Some(b'[') {
+        sonic_rs::from_slice::<Vec<RawAniRelease<'_>>>(json_bytes)?
+    } else {
+        let wrapped: Wrapped<'_> = sonic_rs::from_slice(json_bytes)?;
+        wrapped.data.unwrap_or_default()
     };
     Ok(list.into_iter().map(convert_release).collect())
 }
 
 /// Decodes a single Aniliberty release JSON response.
 pub fn decode_release_json(json_bytes: &[u8]) -> Result<AnilibertyRelease, NetError> {
-    let raw: RawAniRelease<'_> = serde_json::from_slice(json_bytes)?;
+    let raw: RawAniRelease<'_> = sonic_rs::from_slice(json_bytes)?;
     Ok(convert_release(raw))
-}
-
-pub(crate) fn url_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "%{byte:02X}");
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

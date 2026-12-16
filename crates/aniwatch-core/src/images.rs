@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_net::{select_smallest_variant, NetClient};
 use aniwatch_store::BlobStore;
@@ -12,14 +13,29 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::core::now_unix_ms;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, ImageTarget};
+
+/// Derives a collision-free synthetic `MediaId` (with top bit set) for arbitrary image URLs
+/// (banners, portraits, screenshots) so L1/L2 blob caching never collides with anime cover/thumb IDs.
+#[must_use]
+pub fn synthetic_image_media_id(url: &str) -> MediaId {
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in url.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let raw = hash | 0x8000_0000;
+    MediaId::try_from(raw).unwrap_or_else(|_| MediaId::try_from(0x8000_0001u32).expect("non-zero"))
+}
 
 /// L2 disk (`BlobStore`) -> L3 network (`Singleflight` + `PriorityScheduler`) image pipeline.
 pub struct ImagePipeline {
     blobs: Arc<BlobStore>,
     net: Arc<NetClient>,
-    active: Mutex<HashMap<(MediaId, ImageVariant), CancellationToken>>,
+    next_gen: AtomicU64,
+    active: Mutex<HashMap<(MediaId, ImageVariant), (u64, CancellationToken)>>,
 }
 
 impl ImagePipeline {
@@ -28,6 +44,7 @@ impl ImagePipeline {
         Self {
             blobs,
             net,
+            next_gen: AtomicU64::new(1),
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -39,7 +56,7 @@ impl ImagePipeline {
 
     pub fn cancel_all(&self) {
         let mut active = self.active.lock();
-        for (_, token) in active.drain() {
+        for (_, (_, token)) in active.drain() {
             token.cancel();
         }
     }
@@ -60,9 +77,17 @@ impl ImagePipeline {
 
         let blobs = Arc::clone(&self.blobs);
         let now_ms = now_unix_ms();
-        let disk_hit =
-            tokio::task::spawn_blocking(move || blobs.get_bytes(media_id, variant, now_ms))
-                .await??;
+        let disk_hit = tokio::task::spawn_blocking(move || {
+            if let Some(bytes) = blobs.get_bytes(media_id, variant, now_ms)? {
+                return Ok::<_, aniwatch_store::StoreError>(Some(bytes));
+            }
+            // Reuse an already-cached Cover poster for Thumb requests so Calendar/Lists skip network.
+            if variant == ImageVariant::Thumb {
+                return blobs.get_bytes(media_id, ImageVariant::Cover, now_ms);
+            }
+            Ok(None)
+        })
+        .await??;
 
         if let Some(bytes) = disk_hit {
             return Ok(bytes);
@@ -89,6 +114,54 @@ impl ImagePipeline {
         }
 
         Ok(bytes)
+    }
+
+    /// Ensures an image is cached on disk and returns its `PathBuf` without reading
+    /// the cached file back into RAM on hit or re-hashing on miss.
+    pub async fn ensure_image_path(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+        url: &SafeImageUrl,
+        priority: LoadPriority,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let blobs = Arc::clone(&self.blobs);
+        let now_ms = now_unix_ms();
+        if let Some(path) = tokio::task::spawn_blocking(move || {
+            if let Some(path) = blobs.get_path(media_id, variant, now_ms)? {
+                return Ok::<_, aniwatch_store::StoreError>(Some(path));
+            }
+            if variant == ImageVariant::Thumb {
+                return blobs.get_path(media_id, ImageVariant::Cover, now_ms);
+            }
+            Ok(None)
+        })
+        .await??
+        {
+            return Ok(path);
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let bytes = self
+            .net
+            .fetch_image_bytes(url, priority, cancel)
+            .await?;
+
+        let blobs = Arc::clone(&self.blobs);
+        let path = tokio::task::spawn_blocking(move || {
+            blobs.put(media_id, variant, &bytes, now_unix_ms())
+        })
+        .await??;
+
+        Ok(path)
     }
 
     /// Cancels obsolete in-flight image tokens scrolled out of view and schedules
@@ -133,7 +206,7 @@ impl ImagePipeline {
 
         let to_spawn = {
             let mut active = self.active.lock();
-            active.retain(|key, token| {
+            active.retain(|key, (_, token)| {
                 if desired_keys.contains(key) {
                     true
                 } else {
@@ -146,38 +219,37 @@ impl ImagePipeline {
             for (media_id, variant, url, priority) in desired {
                 let key = (media_id, variant);
                 if let std::collections::hash_map::Entry::Vacant(entry) = active.entry(key) {
+                    let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
                     let token = CancellationToken::new();
-                    entry.insert(token.clone());
-                    spawn_list.push((media_id, variant, url, priority, token));
+                    entry.insert((gen, token.clone()));
+                    spawn_list.push((media_id, variant, url, priority, gen, token));
                 }
             }
             spawn_list
         };
 
-        for (media_id, variant, url, priority, token) in to_spawn {
+        for (media_id, variant, url, priority, gen, token) in to_spawn {
             let pipeline = Arc::clone(self);
             let tx = event_tx.clone();
             tokio::spawn(async move {
                 let res = pipeline
-                    .request_image(media_id, variant, &url, priority, &token)
+                    .ensure_image_path(media_id, variant, &url, priority, &token)
                     .await;
-                pipeline.active.lock().remove(&(media_id, variant));
-
-                if res.is_ok() {
-                    let blobs = Arc::clone(&pipeline.blobs);
-                    if let Ok(Ok(Some(path))) = tokio::task::spawn_blocking(move || {
-                        blobs.get_path(media_id, variant, now_unix_ms())
-                    })
-                    .await
-                    {
-                        let _ = tx.send(CoreEvent::ImageReady {
-                            key: ImageKey {
-                                id: ImageId::new(media_id.as_nonzero()),
-                                variant,
-                            },
-                            path: path.to_string_lossy().into_owned().into_boxed_str(),
-                        });
+                {
+                    let mut active = pipeline.active.lock();
+                    if active.get(&(media_id, variant)).is_some_and(|(g, _)| *g == gen) {
+                        active.remove(&(media_id, variant));
                     }
+                }
+
+                if let Ok(path) = res {
+                    let _ = tx.send(CoreEvent::ImageReady {
+                        key: ImageKey {
+                            id: ImageId::new(media_id.as_nonzero()),
+                            variant,
+                        },
+                        path: path.to_string_lossy().into_owned().into_boxed_str(),
+                    });
                 }
             });
         }
@@ -191,12 +263,7 @@ impl ImagePipeline {
         variant: ImageVariant,
         token: CancellationToken,
     ) {
-        self.active.lock().insert((media_id, variant), token);
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        self.active.lock().insert((media_id, variant), (gen, token));
     }
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use aniwatch_store::{BlobStore, CacheLookup, SqliteStore, MAX_SINGLE_BLOB_BYTES};
+use aniwatch_store::{BlobStore, CacheLookup, SqliteStore, TokenVault, MAX_SINGLE_BLOB_BYTES};
 use aniwatch_types::{
-    AppSettings, CollectionEntry, ImageVariant, MalId, MediaCard, MediaDetail, MediaFormat,
-    MediaId, MediaSeason, SafeImageUrl, Score100, WatchStatus,
+    AccountProfile, AppSettings, CollectionEntry, ImageVariant, MalId, MediaCard, MediaDetail,
+    MediaFormat, MediaId, MediaSeason, OAuthProvider, OAuthToken, SafeImageUrl, Score100,
+    WatchStatus,
 };
 use tempfile::tempdir;
 
@@ -123,14 +124,50 @@ fn settings_and_rate_limit_persistence() {
     let custom = AppSettings {
         prefer_russian_titles: false,
         enable_ncnn_upscale: true,
+        auto_skip_opening: true,
+        auto_next_episode: false,
         cover_cache_budget_mib: 512,
         max_concurrent_images: 6,
         preferred_quality: 720,
         catalog_source: aniwatch_types::CatalogSource::Shikimori,
         theme_skin: aniwatch_types::ThemeSkin::Amoled,
+        player_upscale: aniwatch_types::PlayerUpscaleMode::Anime4kQuality,
+        censorship_enabled: false,
     };
     store.set_app_settings(&custom, 1_000).unwrap();
     assert_eq!(store.get_app_settings().unwrap(), custom);
+
+    // Legacy 10-field postcard blob migrates with censorship_enabled = true.
+    #[derive(serde::Serialize)]
+    struct LegacySettingsV1 {
+        prefer_russian_titles: bool,
+        enable_ncnn_upscale: bool,
+        auto_skip_opening: bool,
+        auto_next_episode: bool,
+        cover_cache_budget_mib: u16,
+        max_concurrent_images: u8,
+        preferred_quality: u16,
+        catalog_source: aniwatch_types::CatalogSource,
+        theme_skin: aniwatch_types::ThemeSkin,
+        player_upscale: aniwatch_types::PlayerUpscaleMode,
+    }
+    let legacy = LegacySettingsV1 {
+        prefer_russian_titles: false,
+        enable_ncnn_upscale: false,
+        auto_skip_opening: true,
+        auto_next_episode: false,
+        cover_cache_budget_mib: 128,
+        max_concurrent_images: 2,
+        preferred_quality: 480,
+        catalog_source: aniwatch_types::CatalogSource::AniList,
+        theme_skin: aniwatch_types::ThemeSkin::Light,
+        player_upscale: aniwatch_types::PlayerUpscaleMode::Off,
+    };
+    store.set_setting("app_settings", &legacy, 2_000).unwrap();
+    let migrated = store.get_app_settings().unwrap();
+    assert!(!migrated.prefer_russian_titles);
+    assert_eq!(migrated.preferred_quality, 480);
+    assert!(migrated.censorship_enabled);
 
     assert_eq!(store.get_rate_limit("anilist").unwrap(), None);
     store.set_rate_limit("anilist", 99_000, 2).unwrap();
@@ -313,4 +350,284 @@ fn proxy_config_shiki_mirror_and_watch_history() {
     assert_eq!(history[0].episode.get(), 3);
     assert_eq!(history[0].title, "Anime #10");
     assert_eq!(history[0].russian_title.as_deref(), Some("Аниме #10"));
+}
+
+#[test]
+fn player_state_and_media_translation_roundtrip() {
+    use aniwatch_store::{StoredMediaTranslation, StoredPlayerState};
+    use aniwatch_types::video::VideoSourceKind;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert_eq!(store.get_player_state().unwrap(), StoredPlayerState::default());
+
+    let p_state = StoredPlayerState {
+        volume: 65,
+        muted: true,
+        speed_x100: 150,
+    };
+    store.set_player_state(&p_state, 1000).unwrap();
+    assert_eq!(store.get_player_state().unwrap(), p_state);
+
+    let media_id = MediaId::try_from(42u32).unwrap();
+    assert_eq!(store.get_media_translation(media_id).unwrap(), None);
+
+    let tr = StoredMediaTranslation {
+        source: VideoSourceKind::Kodik,
+        translation_id: "610".into(),
+    };
+    store.set_media_translation(media_id, &tr, 2000).unwrap();
+    assert_eq!(store.get_media_translation(media_id).unwrap(), Some(tr));
+}
+
+#[test]
+fn token_vault_and_oauth_accounts_and_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("aniwatch.db");
+    let vault = TokenVault::open_for_db(&db_path).unwrap();
+
+    let secret = b"my-secret-oauth-token-12345";
+    let mut enc = vault.encrypt(secret);
+    assert_eq!(vault.decrypt(&enc).unwrap(), secret);
+    enc[20] ^= 0x01; // tamper ciphertext
+    assert!(vault.decrypt(&enc).is_err());
+
+    let store = SqliteStore::open(&db_path).unwrap();
+    let profile = AccountProfile {
+        provider: OAuthProvider::AniList,
+        user_id: 999,
+        username: "ivan_test".into(),
+        avatar_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/avatar/1.png").unwrap()),
+        synced_at_ms: None,
+    };
+    let tok = OAuthToken::try_from("anilist-bearer-xyz").unwrap();
+    store
+        .save_oauth_account(&profile, Some(&tok), None, Some(2_000_000), 1000)
+        .unwrap();
+
+    let status = store.auth_status().unwrap();
+    assert_eq!(status.anilist.as_ref().unwrap().username, "ivan_test");
+    assert!(status.shikimori.is_none());
+
+    let (loaded_prof, loaded_tok, loaded_ref, exp) = store
+        .load_oauth_token(OAuthProvider::AniList)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_prof.user_id, 999);
+    assert_eq!(loaded_tok.unwrap().expose_secret(), "anilist-bearer-xyz");
+    assert!(loaded_ref.is_none());
+    assert_eq!(exp, Some(2_000_000));
+
+    store
+        .update_account_synced_at(OAuthProvider::AniList, 5555)
+        .unwrap();
+    assert_eq!(
+        store
+            .auth_status()
+            .unwrap()
+            .anilist
+            .unwrap()
+            .synced_at_ms,
+        Some(5555)
+    );
+
+    // Reverse dataset lookup
+    store
+        .bulk_replace_dataset(&[(1535, "Тетрадь смерти")], &[(1535, 1535)], "v1", None)
+        .unwrap();
+    assert_eq!(
+        store
+            .lookup_anilist_by_mal(MalId::try_from(1535u32).unwrap())
+            .unwrap(),
+        Some(MediaId::try_from(1535u32).unwrap())
+    );
+
+    // Collection merge: last-write-wins by updated_at_ms
+    let local_newer = CollectionEntry {
+        media_id: MediaId::try_from(1u32).unwrap(),
+        mal_id: Some(MalId::try_from(1u32).unwrap()),
+        status: WatchStatus::Completed,
+        progress: 26,
+        score: Some(Score100::try_from(90u8).unwrap()),
+        updated_at_ms: 5000,
+    };
+    store.upsert_collection(&local_newer).unwrap();
+
+    let remote_older = CollectionEntry {
+        media_id: MediaId::try_from(1u32).unwrap(),
+        mal_id: Some(MalId::try_from(1u32).unwrap()),
+        status: WatchStatus::Watching,
+        progress: 5,
+        score: None,
+        updated_at_ms: 3000,
+    };
+    let remote_new = CollectionEntry {
+        media_id: MediaId::try_from(2u32).unwrap(),
+        mal_id: None,
+        status: WatchStatus::Planning,
+        progress: 0,
+        score: None,
+        updated_at_ms: 4000,
+    };
+    let (imported, skipped) = store
+        .merge_collection_entries(&[remote_older, remote_new])
+        .unwrap();
+    assert_eq!(imported, 1);
+    assert_eq!(skipped, 1);
+    assert_eq!(store.list_collection().unwrap().len(), 2);
+
+    store.delete_oauth_account(OAuthProvider::AniList).unwrap();
+    assert!(store.auth_status().unwrap().anilist.is_none());
+}
+
+#[test]
+fn bulk_replace_dataset_deduplicates_conflicting_ids() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert_eq!(
+        store.dataset_stats().unwrap(),
+        aniwatch_store::DatasetStats::default()
+    );
+
+    // Duplicate mal_id in titles and duplicate anilist_id in mal_map (as in animori-data 2026.12.14-2124).
+    store
+        .bulk_replace_dataset(
+            &[
+                (120, "Первое название"),
+                (120, "Обновлённое название"),
+                (500, "Вторичный МАЛ"),
+            ],
+            &[(500, 42), (120, 42), (501, 43)],
+            "2026-12-14T21:24:21.420Z",
+            Some("\"etag-2026\""),
+        )
+        .unwrap();
+
+    let id42 = MediaId::try_from(42u32).unwrap();
+    let mal120 = MalId::try_from(120u32).unwrap();
+    assert_eq!(store.lookup_mal_id(id42).unwrap(), Some(mal120));
+    assert_eq!(
+        store.lookup_russian_title_by_anilist(id42).unwrap().as_deref(),
+        Some("Обновлённое название")
+    );
+
+    let stats = store.dataset_stats().unwrap();
+    assert_eq!(stats.titles_count, 2);
+    assert_eq!(stats.pairs_count, 2);
+    assert_eq!(
+        stats.built_at.as_deref(),
+        Some("2026-12-14T21:24:21.420Z")
+    );
+}
+
+#[test]
+fn proxy_password_is_encrypted_at_rest_and_redacted_in_debug() {
+    use aniwatch_store::{StoredProxyConfig, StoredProxyMode};
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let cfg = StoredProxyConfig {
+        mode: StoredProxyMode::Http,
+        url: "http://127.0.0.1:8080".into(),
+        username: Some("alice".into()),
+        password: Some("super-secret-proxy-pass".into()),
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret-proxy-pass"));
+    assert!(dbg.contains("REDACTED"));
+
+    store.set_proxy_config(&cfg, 1000).unwrap();
+    let raw_blob = store.get_setting_raw("proxy_config").unwrap().unwrap();
+    assert!(
+        !raw_blob
+            .windows(b"super-secret-proxy-pass".len())
+            .any(|w| w == b"super-secret-proxy-pass"),
+        "plaintext password must not be stored in proxy_config blob"
+    );
+
+    let loaded = store.get_proxy_config().unwrap();
+    assert_eq!(loaded, cfg);
+}
+
+#[test]
+fn oauth_user_switch_clears_previous_tokens() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let p1 = AccountProfile {
+        provider: OAuthProvider::Shikimori,
+        user_id: 100,
+        username: "user_one".into(),
+        avatar_url: None,
+        synced_at_ms: Some(1000),
+    };
+    let tok1 = OAuthToken::try_from("token-user-one").unwrap();
+    store
+        .save_oauth_account(&p1, Some(&tok1), None, Some(999_999), 1000)
+        .unwrap();
+
+    // Switching to a different user_id without tokens (nickname connect) must NOT inherit user 100's token.
+    let p2 = AccountProfile {
+        provider: OAuthProvider::Shikimori,
+        user_id: 200,
+        username: "user_two".into(),
+        avatar_url: None,
+        synced_at_ms: None,
+    };
+    store
+        .save_oauth_account(&p2, None, None, None, 2000)
+        .unwrap();
+
+    let (loaded_profile, access, refresh, expires) =
+        store.load_oauth_token(OAuthProvider::Shikimori).unwrap().unwrap();
+    assert_eq!(loaded_profile.user_id, 200);
+    assert!(access.is_none());
+    assert!(refresh.is_none());
+    assert!(expires.is_none());
+}
+
+#[test]
+fn upsert_media_card_table_matches_single_card_wire_format() {
+    use aniwatch_types::MediaCardTable;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let card = sample_card(77);
+    let mut table = MediaCardTable::new();
+    table.push(card.clone(), Some("Тест".into()));
+
+    store.upsert_media_card_table(&table, 1000).unwrap();
+    let loaded = store.get_media_card(card.id).unwrap().unwrap();
+    assert_eq!(loaded, card);
+}
+
+#[test]
+fn get_collection_entry_and_prune_expired_swr() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id1 = MediaId::try_from(11u32).unwrap();
+    let entry = CollectionEntry {
+        media_id: id1,
+        mal_id: None,
+        status: WatchStatus::Watching,
+        progress: 3,
+        score: None,
+        updated_at_ms: 500,
+    };
+    store.upsert_collection(&entry).unwrap();
+    assert_eq!(store.get_collection_entry(id1).unwrap(), Some(entry));
+    assert_eq!(
+        store
+            .get_collection_entry(MediaId::try_from(999u32).unwrap())
+            .unwrap(),
+        None
+    );
+
+    store.swr_set("expired_1", &1u32, 1_000, 10, None).unwrap();
+    store
+        .swr_set("permanent_1", &2u32, 1_000, u64::MAX, None)
+        .unwrap();
+    let removed = store.prune_expired_swr(100_000, 10).unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(
+        store.swr_get::<u32>("expired_1", 100_000).unwrap(),
+        CacheLookup::Miss
+    );
+    assert_eq!(
+        store.swr_get::<u32>("permanent_1", 100_000).unwrap(),
+        CacheLookup::Fresh(2)
+    );
 }

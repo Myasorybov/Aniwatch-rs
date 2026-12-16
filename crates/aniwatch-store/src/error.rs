@@ -15,4 +15,6 @@ pub enum StoreError {
     InvalidKey(&'static str),
     #[error("asset size {size} bytes exceeds limit {max} bytes")]
     AssetTooLarge { size: usize, max: usize },
+    #[error("token vault error: {0}")]
+    Vault(&'static str),
 }

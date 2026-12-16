@@ -1,424 +1,642 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aniwatch_core::{CoreCommand, PrefetchTarget};
 use aniwatch_types::soa::AiringTable;
-use aniwatch_types::{ImageId, ImageKey, ImageVariant, LoadPriority, MediaId};
-use gpui::{
-    Context, EventEmitter, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task,
-    UniformListScrollHandle, Window, div, img, px, uniform_list,
-};
+use aniwatch_types::{ImageKey, ImageVariant, LoadPriority, MediaId};
+use rust_glass::context::Cursor;
+use rust_glass::prelude::*;
+use rust_glass::widgets::scroll::set_scroll_offset;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
-use crate::image_cache::DecodedImageKey;
+use crate::image_cache::{DecodedImageKey, L1ImageCache};
 use crate::runtime::{CoreBridge, ImageDecodeRequest};
-use crate::theme::Theme;
-use crate::views::card::CardSelected;
+use crate::theme::{
+    cover_uv, draw_utility_card_bg, ApplePalette, AppleType, RADIUS_LG, RADIUS_SM, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XS,
+};
+use crate::views::card::title_layout;
 
-const CALENDAR_THUMB_W: u16 = 96;
-const CALENDAR_THUMB_H: u16 = 136;
+const DAYS_RU: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+const THUMB_DECODE_W: u16 = 112;
+const THUMB_DECODE_H: u16 = 156;
+const CALENDAR_ROW_HEIGHT: f32 = 86.0;
+const INITIAL_WARM_COUNT: usize = 16;
 
-enum CalendarRow {
-    DayHeader(SharedString),
-    Entry(usize),
+#[must_use]
+pub fn weekday_index_from_unix_secs(unix_secs: i64) -> usize {
+    // 1970-01-01 was a Thursday (index 3 in Mon=0..Sun=6).
+    let days = unix_secs.div_euclid(86_400);
+    ((days + 3).rem_euclid(7)) as usize
 }
 
-/// Virtualized Airing Calendar grouped by day with off-thread poster thumbnails.
-pub struct CalendarView {
-    bridge: CoreBridge,
-    theme: Theme,
-    table: AiringTable,
-    prefer_russian: bool,
-    rows: Vec<CalendarRow>,
-    thumbs: HashMap<MediaId, Arc<RenderImage>>,
-    inflight: HashMap<MediaId, (CancellationToken, Task<()>)>,
-    scroll_handle: UniformListScrollHandle,
-}
-
-impl EventEmitter<CardSelected> for CalendarView {}
-
-impl CalendarView {
-    pub fn new(bridge: CoreBridge, theme: Theme, prefer_russian: bool, _cx: &mut Context<Self>) -> Self {
-        Self {
-            bridge,
-            theme,
-            table: AiringTable::new(),
-            prefer_russian,
-            rows: Vec::new(),
-            thumbs: HashMap::new(),
-            inflight: HashMap::new(),
-            scroll_handle: UniformListScrollHandle::default(),
-        }
+#[must_use]
+pub fn format_countdown(airing_at_secs: i64, now_secs: i64) -> SmolStr {
+    let diff = airing_at_secs - now_secs;
+    if diff <= 0 {
+        return SmolStr::new_static("Вышло");
     }
-
-    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        self.theme = theme;
-        cx.notify();
-    }
-
-    pub fn set_prefer_russian(&mut self, prefer_russian: bool, cx: &mut Context<Self>) {
-        if self.prefer_russian != prefer_russian {
-            self.prefer_russian = prefer_russian;
-            cx.notify();
-        }
-    }
-
-    pub fn set_airing(&mut self, mut table: AiringTable, prefer_russian: bool, cx: &mut Context<Self>) {
-        table.sort_by_airing_at();
-        self.prefer_russian = prefer_russian;
-        self.table = table;
-        self.rebuild_rows();
-        self.cancel_all_thumbs();
-        cx.notify();
-    }
-
-    fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        let now_sec = current_unix_sec();
-        let today_day = now_sec.div_euclid(86_400);
-        let mut last_bucket: Option<i64> = None;
-
-        for idx in 0..self.table.len() {
-            let airing_sec = self.table.airing_at_secs[idx];
-            let day_idx = airing_sec.div_euclid(86_400);
-            if last_bucket != Some(day_idx) {
-                last_bucket = Some(day_idx);
-                self.rows
-                    .push(CalendarRow::DayHeader(day_label(day_idx - today_day, airing_sec)));
-            }
-            self.rows.push(CalendarRow::Entry(idx));
-        }
-    }
-
-    fn ensure_thumb(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.table.get(idx) else {
-            return;
-        };
-        let media_id = row.media_id;
-        if self.thumbs.contains_key(&media_id) || self.inflight.contains_key(&media_id) {
-            return;
-        }
-        let Some(url) = row.thumb_url.cloned() else {
-            return;
-        };
-
-        let key = DecodedImageKey {
-            key: ImageKey {
-                id: ImageId::new(media_id.as_nonzero()),
-                variant: ImageVariant::Thumb,
-            },
-            target_width: CALENDAR_THUMB_W,
-            target_height: CALENDAR_THUMB_H,
-            upscaled: false,
-        };
-        let cache = self.bridge.image_cache().clone();
-        if let Some(hit) = cache.update(cx, |c, _| c.get(&key)) {
-            self.thumbs.insert(media_id, hit);
-            return;
-        }
-
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let bridge = self.bridge.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let decoded = bridge
-                .fetch_and_decode_image(ImageDecodeRequest {
-                    media_id,
-                    variant: ImageVariant::Thumb,
-                    url,
-                    priority: LoadPriority::Visible,
-                    target_width: CALENDAR_THUMB_W,
-                    target_height: CALENDAR_THUMB_H,
-                    upscale: false,
-                    cancel: cancel_clone,
-                })
-                .await;
-
-            if let Some((decoded_key, render_img)) = decoded {
-                let _ = cache.update(cx, |c, cx| {
-                    c.insert(decoded_key, Arc::clone(&render_img), None, cx);
-                });
-                let _ = this.update(cx, |view, cx| {
-                    view.inflight.remove(&media_id);
-                    view.thumbs.insert(media_id, render_img);
-                    cx.notify();
-                });
-            } else {
-                let _ = this.update(cx, |view, _cx| {
-                    view.inflight.remove(&media_id);
-                });
-            }
-        });
-        self.inflight.insert(media_id, (cancel, task));
-    }
-
-    fn cancel_all_thumbs(&mut self) {
-        for (_, (cancel, _)) in self.inflight.drain() {
-            cancel.cancel();
-        }
-    }
-}
-
-impl Drop for CalendarView {
-    fn drop(&mut self) {
-        self.cancel_all_thumbs();
-    }
-}
-
-impl Render for CalendarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        if self.rows.is_empty() {
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.faint)
-                .child("Нет данных о расписании выхода.");
-        }
-
-        let now_sec = current_unix_sec();
-        let count = self.rows.len();
-        let scroll_handle = self.scroll_handle.clone();
-
-        div()
-            .size_full()
-            .min_h_0()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .overflow_hidden()
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(theme.text)
-                    .child("Календарь выхода"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                        uniform_list(
-                            "calendar-rows",
-                            count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _win, cx| {
-                                let to_fetch: Vec<usize> = range
-                                    .clone()
-                                    .filter_map(|r| match this.rows.get(r)? {
-                                        CalendarRow::Entry(idx) => Some(*idx),
-                                        CalendarRow::DayHeader(_) => None,
-                                    })
-                                    .collect();
-                                if !to_fetch.is_empty() {
-                                    let weak = cx.weak_entity();
-                                    cx.defer(move |cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            for idx in to_fetch {
-                                                this.ensure_thumb(idx, cx);
-                                            }
-                                        });
-                                    });
-                                }
-                                range
-                                    .filter_map(|row_idx| match this.rows.get(row_idx)? {
-                                        CalendarRow::DayHeader(label) => Some(
-                                            div()
-                                                .w_full()
-                                                .h(px(84.0))
-                                                .flex()
-                                                .items_end()
-                                                .pb(px(6.0))
-                                                .text_xs()
-                                                .text_color(theme.accent)
-                                                .child(label.clone())
-                                                .into_any_element(),
-                                        ),
-                                        CalendarRow::Entry(idx) => {
-                                            let idx = *idx;
-                                            let entry = this.table.get(idx)?;
-                                    let media_id = entry.media_id;
-                                    let id_usize = usize::try_from(media_id.get()).unwrap_or(0);
-                                    let title = entry.display_title(this.prefer_russian);
-                                    let title_label = if title.is_empty() {
-                                        SharedString::from(format!("Media #{media_id}"))
-                                    } else {
-                                        SharedString::from(title.to_owned())
-                                    };
-                                    let rel = relative_airing_time(entry.airing_at_sec, now_sec);
-                                    let thumb = this.thumbs.get(&media_id).cloned();
-
-                                    let thumb_el = if let Some(poster) = thumb {
-                                        div()
-                                            .w(px(44.0))
-                                            .h(px(62.0))
-                                            .rounded(px(4.0))
-                                            .overflow_hidden()
-                                            .child(
-                                                img(ImageSource::Render(poster))
-                                                    .w_full()
-                                                    .h_full()
-                                                    .object_fit(ObjectFit::Cover),
-                                            )
-                                    } else {
-                                        div()
-                                            .w(px(44.0))
-                                            .h(px(62.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.panel_2)
-                                    };
-
-                                    Some(
-                                        div()
-                                            .id(("cal-entry", id_usize))
-                                            .w_full()
-                                            .h(px(84.0))
-                                            .pb(px(6.0))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener({
-                                                let raw_title = SmolStr::new(entry.title);
-                                                move |_this, _ev, _win, cx| {
-                                                    cx.emit(CardSelected {
-                                                        media_id,
-                                                        mal_id: None,
-                                                        title: raw_title.clone(),
-                                                        cover_url: None,
-                                                    });
-                                                }
-                                            }))
-                                            .child(
-                                                div()
-                                                    .px(px(10.0))
-                                                    .py(px(8.0))
-                                                    .rounded(px(12.0))
-                                                    .bg(theme.panel)
-                                                    .border_1()
-                                                    .border_color(theme.line_soft)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(12.0))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(10.0))
-                                                            .child(thumb_el)
-                                                            .child(
-                                                                div()
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap(px(4.0))
-                                                                    .child(
-                                                                        div()
-                                                                            .text_sm()
-                                                                            .text_color(
-                                                                                theme.text,
-                                                                            )
-                                                                            .truncate()
-                                                                            .child(title_label),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .px(px(6.0))
-                                                                            .py(px(2.0))
-                                                                            .rounded(px(4.0))
-                                                                            .bg(theme.panel_2)
-                                                                            .text_xs()
-                                                                            .text_color(
-                                                                                theme.dim,
-                                                                            )
-                                                                            .child(format!(
-                                                                                "Серия {}",
-                                                                                entry.episode.get()
-                                                                            )),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.dim)
-                                                            .child(rel),
-                                                    ),
-                                            )
-                                            .into_any_element(),
-                                    )
-                                }
-                            })
-                            .collect()
-                    }),
-                )
-                .track_scroll(scroll_handle)
-                .size_full(),
-                    ),
-            )
-    }
-}
-
-fn current_unix_sec() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn day_label(delta_days: i64, unix_sec: i64) -> SharedString {
-    match delta_days {
-        d if d < 0 => SharedString::new_static("Earlier"),
-        0 => SharedString::new_static("Today"),
-        1 => SharedString::new_static("Tomorrow"),
-        _ => {
-            // Unix epoch 1970-01-01 was a Thursday (index 3 in Mon=0..Sun=6).
-            let weekday = (unix_sec.div_euclid(86_400) + 3).rem_euclid(7);
-            match weekday {
-                0 => SharedString::new_static("Monday"),
-                1 => SharedString::new_static("Tuesday"),
-                2 => SharedString::new_static("Wednesday"),
-                3 => SharedString::new_static("Thursday"),
-                4 => SharedString::new_static("Friday"),
-                5 => SharedString::new_static("Saturday"),
-                _ => SharedString::new_static("Sunday"),
-            }
-        }
+    let hours = diff / 3600;
+    let mins = (diff % 3600) / 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        SmolStr::from(format!("Через {days} дн."))
+    } else if hours > 0 {
+        SmolStr::from(format!("Через {hours} ч {mins} м"))
+    } else {
+        SmolStr::from(format!("Через {mins} мин"))
     }
 }
 
 #[must_use]
-pub fn relative_airing_time(airing_at_sec: i64, now_sec: i64) -> SharedString {
-    let diff = airing_at_sec - now_sec;
-    if diff <= 0 {
-        return SharedString::new_static("вышла");
+pub fn format_day_count(count: usize) -> SmolStr {
+    let mod100 = count % 100;
+    let mod10 = count % 10;
+    let word = if (11..=14).contains(&mod100) {
+        "серий"
+    } else if mod10 == 1 {
+        "серия"
+    } else if (2..=4).contains(&mod10) {
+        "серии"
+    } else {
+        "серий"
+    };
+    SmolStr::from(format!("{count} {word}"))
+}
+
+fn thumb_key(media_id: MediaId, upscaled: bool) -> DecodedImageKey {
+    DecodedImageKey {
+        key: ImageKey {
+            id: aniwatch_types::ImageId::new(media_id.as_nonzero()),
+            variant: ImageVariant::Thumb,
+        },
+        target_width: THUMB_DECODE_W,
+        target_height: THUMB_DECODE_H,
+        upscaled,
     }
-    let mins = diff / 60;
-    if mins < 60 {
-        return SharedString::from(format!("через {} мин", mins.max(1)));
+}
+
+fn cached_thumb(
+    cache: &mut L1ImageCache,
+    media_id: MediaId,
+    upscale: bool,
+) -> Option<(ImageId, u32, u32)> {
+    if let Some(hit) = cache.get(&thumb_key(media_id, false)) {
+        return Some(hit);
     }
-    let hours = mins / 60;
-    if hours < 48 {
-        return SharedString::from(format!("через {hours} ч"));
+    if upscale {
+        return cache.get(&thumb_key(media_id, true));
     }
-    let days = hours / 24;
-    SharedString::from(format!("через {days} д"))
+    None
+}
+
+pub struct CalendarView {
+    prefer_russian: bool,
+    selected_day: usize,
+    airing: AiringTable,
+    day_buckets: [Vec<usize>; 7],
+    loading: bool,
+    error: Option<SmolStr>,
+    day_cancel: CancellationToken,
+    warm_cancel: CancellationToken,
+    warmed_days: [bool; 7],
+    active_requests_pending: bool,
+    prefetched: HashSet<MediaId>,
+}
+
+impl CalendarView {
+    #[must_use]
+    pub fn new(prefer_russian: bool) -> Self {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self {
+            prefer_russian,
+            selected_day: weekday_index_from_unix_secs(now_secs),
+            airing: AiringTable::new(),
+            day_buckets: std::array::from_fn(|_| Vec::new()),
+            loading: true,
+            error: None,
+            day_cancel: CancellationToken::new(),
+            warm_cancel: CancellationToken::new(),
+            warmed_days: [false; 7],
+            active_requests_pending: false,
+            prefetched: HashSet::new(),
+        }
+    }
+
+    pub fn set_prefer_russian(&mut self, prefer: bool) {
+        self.prefer_russian = prefer;
+    }
+
+    pub fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+        if loading {
+            self.error = None;
+        }
+    }
+
+    pub fn apply_error(&mut self, message: SmolStr) {
+        self.loading = false;
+        if self.airing.is_empty() {
+            self.error = Some(message);
+        }
+    }
+
+    pub fn cancel_active_requests(&mut self) {
+        if self.active_requests_pending {
+            self.day_cancel.cancel();
+            self.day_cancel = CancellationToken::new();
+            self.active_requests_pending = false;
+        }
+    }
+
+    pub fn apply_airing(
+        &mut self,
+        table: AiringTable,
+        bridge: &CoreBridge,
+        cache: &mut L1ImageCache,
+        upscale: bool,
+    ) {
+        self.day_cancel.cancel();
+        self.day_cancel = CancellationToken::new();
+        self.warm_cancel.cancel();
+        self.warm_cancel = CancellationToken::new();
+        self.active_requests_pending = false;
+        self.loading = false;
+        self.error = None;
+        self.warmed_days = [false; 7];
+
+        for bucket in &mut self.day_buckets {
+            bucket.clear();
+        }
+        for (idx, &airing_at) in table.airing_at_secs.iter().enumerate() {
+            let day = weekday_index_from_unix_secs(airing_at);
+            self.day_buckets[day].push(idx);
+        }
+        self.airing = table;
+
+        self.warm_day(self.selected_day, INITIAL_WARM_COUNT, bridge, cache, upscale);
+    }
+
+    fn trigger_refresh(&mut self, bridge: &CoreBridge) {
+        self.loading = true;
+        self.error = None;
+        bridge.clear_image_cooldowns();
+        bridge.dispatch(CoreCommand::RefreshAiringSchedule);
+    }
+
+    fn request_thumb(
+        &self,
+        idx: usize,
+        priority: LoadPriority,
+        cancel: CancellationToken,
+        bridge: &CoreBridge,
+    ) {
+        let Some(ref url) = self.airing.thumb_urls[idx] else {
+            return;
+        };
+        bridge.request_image(ImageDecodeRequest {
+            media_id: self.airing.media_ids[idx],
+            variant: ImageVariant::Thumb,
+            url: url.clone(),
+            priority,
+            target_width: THUMB_DECODE_W,
+            target_height: THUMB_DECODE_H,
+            upscale: false,
+            cancel,
+        });
+    }
+
+    fn warm_day(
+        &self,
+        day: usize,
+        limit: usize,
+        bridge: &CoreBridge,
+        cache: &mut L1ImageCache,
+        upscale: bool,
+    ) {
+        for &idx in self.day_buckets[day].iter().take(limit) {
+            let media_id = self.airing.media_ids[idx];
+            if cached_thumb(cache, media_id, upscale).is_none() {
+                self.request_thumb(
+                    idx,
+                    LoadPriority::Background,
+                    self.warm_cancel.child_token(),
+                    bridge,
+                );
+            }
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        bridge: &CoreBridge,
+        cache: &mut L1ImageCache,
+        pal: ApplePalette,
+        upscale: bool,
+    ) -> Option<MediaId> {
+        let mut clicked_id = None;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        ui.padded(vec2(SPACE_LG, 0.0), |ui| {
+            ui.space(SPACE_LG);
+            ui.with_max_width(1020.0, |ui| {
+                ui.horizontal(|ui| {
+                    let left_w = (ui.available_width() - 140.0).max(200.0);
+                    ui.vertical(left_w, |ui| {
+                        ui.styled_text("Календарь выхода серий", AppleType::display_md(), pal.ink);
+                        ui.space(SPACE_XS);
+                        ui.styled_text(
+                            "Расписание онгоингов по дням недели",
+                            AppleType::caption(),
+                            pal.ink_muted,
+                        );
+                    });
+                    ui.horizontal_right(|ui| {
+                        if self.loading {
+                            ui.spinner();
+                            ui.space(SPACE_XS);
+                        }
+                        if ui
+                            .add_enabled(!self.loading, |ui| ui.add(Button::new("Обновить").small()))
+                            .clicked()
+                        {
+                            self.trigger_refresh(bridge);
+                        }
+                    });
+                });
+                ui.space(SPACE_SM);
+
+                let prev_day = self.selected_day;
+                ui.horizontal(|ui| {
+                    ui.spacing = SPACE_MD;
+                    ui.add(pal.segmented(&mut self.selected_day, &DAYS_RU).width(420.0));
+                    if !self.airing.is_empty() {
+                        let count_text = format_day_count(self.day_buckets[self.selected_day].len());
+                        ui.styled_text(&count_text, AppleType::caption(), pal.ink_muted);
+                    }
+                });
+                if self.selected_day != prev_day {
+                    self.cancel_active_requests();
+                    set_scroll_offset(ui, "calendar-scroll", Vec2::ZERO);
+                    ui.ctx.request_repaint();
+                }
+                ui.space(SPACE_MD);
+            });
+
+            let day_len = self.day_buckets[self.selected_day].len();
+
+            if self.loading && self.airing.is_empty() {
+                ui.with_max_width(1020.0, |ui| {
+                    ui.card(|ui| {
+                        ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.space(SPACE_SM);
+                                ui.styled_text(
+                                    "Загрузка расписания онгоингов…",
+                                    AppleType::body(),
+                                    pal.ink_muted,
+                                );
+                            });
+                        });
+                    });
+                });
+                return;
+            }
+
+            if let Some(ref err) = self.error {
+                if self.airing.is_empty() {
+                    let err_text = err.clone();
+                    let mut retry = false;
+                    ui.with_max_width(1020.0, |ui| {
+                        ui.card(|ui| {
+                            ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+                                ui.styled_text(
+                                    "Не удалось загрузить расписание",
+                                    AppleType::body_strong(),
+                                    pal.ink,
+                                );
+                                ui.space(4.0);
+                                ui.styled_text(
+                                    err_text.as_str(),
+                                    AppleType::caption(),
+                                    pal.ink_muted,
+                                );
+                                ui.space(SPACE_SM);
+                                if ui.add(Button::new("Повторить").small()).clicked() {
+                                    retry = true;
+                                }
+                            });
+                        });
+                    });
+                    if retry {
+                        self.trigger_refresh(bridge);
+                    }
+                    return;
+                }
+            }
+
+            if day_len == 0 {
+                let mut refresh = false;
+                ui.with_max_width(1020.0, |ui| {
+                    ui.card(|ui| {
+                        ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+                            ui.styled_text(
+                                "На этот день выходов не запланировано",
+                                AppleType::body_strong(),
+                                pal.ink,
+                            );
+                            ui.space(4.0);
+                            ui.styled_text(
+                                "Выберите другой день недели или обновите расписание.",
+                                AppleType::caption(),
+                                pal.ink_muted,
+                            );
+                            ui.space(SPACE_SM);
+                            if ui.add(Button::new("Обновить").small()).clicked() {
+                                refresh = true;
+                            }
+                        });
+                    });
+                });
+                if refresh {
+                    self.trigger_refresh(bridge);
+                }
+                return;
+            }
+
+            let prev_spacing = ui.spacing;
+            ui.spacing = SPACE_SM;
+            let mut all_visible_cached = true;
+            let mut requested_any = false;
+            let vis_range = ScrollArea::new()
+                .id("calendar-scroll")
+                .insets(0.0, 88.0)
+                .content_width(1020.0)
+                .show_rows(ui, CALENDAR_ROW_HEIGHT, day_len, |ui, range| {
+                    let row_w = ui.available_width();
+                    for pos in range.clone() {
+                        let idx = self.day_buckets[self.selected_day][pos];
+                        let media_id = self.airing.media_ids[idx];
+                        let title = if self.prefer_russian {
+                            self.airing.russian_titles[idx]
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(self.airing.titles[idx].as_str())
+                        } else {
+                            self.airing.titles[idx].as_str()
+                        };
+                        let episode = self.airing.episodes[idx];
+                        let airing_at = self.airing.airing_at_secs[idx];
+                        let countdown = format_countdown(airing_at, now_secs);
+
+                        let row_rect = ui.allocate(vec2(row_w, CALENDAR_ROW_HEIGHT));
+                        let resp = ui.interact(
+                            ui.make_id(("cal-row", media_id.get(), episode.get())),
+                            row_rect,
+                            Sense::Click,
+                        );
+                        if resp.hovered() {
+                            ui.ctx.cursor = Cursor::Pointer;
+                            if self.prefetched.insert(media_id) {
+                                let target = PrefetchTarget {
+                                    media_id,
+                                    mal_id: bridge.core().lookup_mal_id(media_id),
+                                    title: self.airing.titles[idx].clone(),
+                                    cover_url: self.airing.thumb_urls[idx].clone(),
+                                };
+                                bridge.dispatch(CoreCommand::PrefetchMedia(Box::new(target)));
+                            }
+                        }
+                        if resp.clicked() {
+                            clicked_id = Some(media_id);
+                        }
+
+                        let tex = cached_thumb(cache, media_id, upscale);
+                        if tex.is_none() && self.airing.thumb_urls[idx].is_some() {
+                            all_visible_cached = false;
+                            requested_any = true;
+                            self.request_thumb(
+                                idx,
+                                LoadPriority::Visible,
+                                self.day_cancel.clone(),
+                                bridge,
+                            );
+                        }
+
+                        let ep_s = format!("Серия {}", episode.get());
+                        let cd_layout =
+                            ui.layout_text(countdown.as_str(), &AppleType::caption_strong());
+                        let pill_w = cd_layout.size.x + 24.0;
+                        let thumb_rect = Rect::from_min_size(
+                            row_rect.min + vec2(12.0, 10.0),
+                            vec2(48.0, 66.0),
+                        );
+                        let text_x = thumb_rect.max.x + 14.0;
+                        let max_title_w = (row_rect.max.x - pill_w - 28.0 - text_x).max(120.0);
+                        let t_layout =
+                            title_layout(ui, title, AppleType::body_strong(), max_title_w, 1);
+                        let ep_layout = ui.layout_text(&ep_s, &AppleType::caption());
+
+                        let mut p = ui.painter();
+                        draw_utility_card_bg(&mut p, row_rect, pal);
+                        if resp.hovered() {
+                            p.stroke(row_rect, RADIUS_LG, 1.5, pal.accent);
+                        }
+
+                        if let Some((img_id, iw, ih)) = tex {
+                            p.image(
+                                thumb_rect,
+                                RADIUS_SM,
+                                img_id,
+                                cover_uv(iw, ih, thumb_rect),
+                                Color::WHITE,
+                            );
+                        } else {
+                            p.gradient(
+                                thumb_rect,
+                                RADIUS_SM,
+                                pal.tile_2,
+                                pal.surface_pearl,
+                                vec2(0.4, 1.0),
+                            );
+                            p.icon(
+                                thumb_rect.center(),
+                                18.0,
+                                Icon::Photo,
+                                pal.ink_muted.alpha(0.46),
+                            );
+                        }
+
+                        p.text(vec2(text_x, row_rect.min.y + 18.0), &t_layout, pal.ink);
+                        p.text(
+                            vec2(text_x, row_rect.min.y + 44.0),
+                            &ep_layout,
+                            pal.ink_muted,
+                        );
+
+                        let cd_color = if airing_at <= now_secs {
+                            pal.green
+                        } else {
+                            pal.accent
+                        };
+                        let pill = Rect::from_min_size(
+                            vec2(row_rect.max.x - pill_w - 16.0, row_rect.center().y - 15.0),
+                            vec2(pill_w, 30.0),
+                        );
+                        p.fill(pill, Corner::Capsule, cd_color.alpha(0.14));
+                        p.text_centered(pill, &cd_layout, cd_color, 1.0);
+                    }
+                    range
+                });
+            ui.spacing = prev_spacing;
+
+            // Preload adjacent off-screen rows of the selected day without blocking visible items.
+            let preload_end = (vis_range.end + 8).min(day_len);
+            for pos in vis_range.end..preload_end {
+                let idx = self.day_buckets[self.selected_day][pos];
+                if cached_thumb(cache, self.airing.media_ids[idx], upscale).is_none()
+                    && self.airing.thumb_urls[idx].is_some()
+                {
+                    requested_any = true;
+                    self.request_thumb(idx, LoadPriority::Preload, self.day_cancel.clone(), bridge);
+                }
+            }
+            let preload_back_start = vis_range.start.saturating_sub(4);
+            for pos in preload_back_start..vis_range.start {
+                let idx = self.day_buckets[self.selected_day][pos];
+                if cached_thumb(cache, self.airing.media_ids[idx], upscale).is_none()
+                    && self.airing.thumb_urls[idx].is_some()
+                {
+                    requested_any = true;
+                    self.request_thumb(idx, LoadPriority::Preload, self.day_cancel.clone(), bridge);
+                }
+            }
+            if requested_any {
+                self.active_requests_pending = true;
+            }
+
+            // Once all visible rows on screen are cached, silently pre-warm one other weekday per pass.
+            if all_visible_cached {
+                for offset in 1..7 {
+                    let day = (self.selected_day + offset) % 7;
+                    if !self.warmed_days[day] {
+                        self.warmed_days[day] = true;
+                        self.warm_day(day, usize::MAX, bridge, cache, upscale);
+                        break;
+                    }
+                }
+            }
+        });
+
+        clicked_id
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use aniwatch_types::{EpisodeNumber, SafeImageUrl, ThemeSkin};
+    use rust_glass::headless::Headless;
+
     use super::*;
+    use crate::image_cache::DecodedRgbaImage;
 
     #[test]
-    fn relative_time_formats_past_minutes_hours_days() {
-        assert_eq!(relative_airing_time(100, 200).as_ref(), "вышла");
-        assert_eq!(relative_airing_time(1000, 100).as_ref(), "через 15 мин");
-        assert_eq!(relative_airing_time(7300, 100).as_ref(), "через 2 ч");
-        assert_eq!(relative_airing_time(260_000, 100).as_ref(), "через 3 д");
+    fn weekday_mapping_matches_thursday_epoch() {
+        assert_eq!(weekday_index_from_unix_secs(0), 3);
+        assert_eq!(weekday_index_from_unix_secs(4 * 86_400), 0);
+    }
+
+    #[test]
+    fn countdown_formats_correctly() {
+        assert_eq!(format_countdown(100, 200), "Вышло");
+        assert_eq!(format_countdown(1000, 100), "Через 15 мин");
+        assert_eq!(format_countdown(7300, 100), "Через 2 ч 0 м");
+        assert_eq!(format_countdown(200_000, 0), "Через 2 дн.");
+    }
+
+    #[test]
+    fn format_day_count_pluralizes_russian_correctly() {
+        assert_eq!(format_day_count(0), "0 серий");
+        assert_eq!(format_day_count(1), "1 серия");
+        assert_eq!(format_day_count(2), "2 серии");
+        assert_eq!(format_day_count(5), "5 серий");
+        assert_eq!(format_day_count(11), "11 серий");
+        assert_eq!(format_day_count(21), "21 серия");
+        assert_eq!(format_day_count(24), "24 серии");
+    }
+
+    #[test]
+    fn calendar_view_buckets_days_and_renders_virtualized_rows() {
+        let dir = std::env::temp_dir().join(format!("aniwatch-cal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bridge = CoreBridge::start_for_test(&dir).unwrap();
+        let mut cache = L1ImageCache::with_defaults();
+
+        let mut table = AiringTable::new();
+        let id1 = MediaId::new(NonZeroU32::new(101).unwrap());
+        let id2 = MediaId::new(NonZeroU32::new(102).unwrap());
+        let ep1 = EpisodeNumber::new(NonZeroU16::new(1).unwrap());
+        // Day 0 (Monday = 4 * 86_400) and Day 1 (Tuesday = 5 * 86_400)
+        table.push(
+            id1,
+            ep1,
+            4 * 86_400 + 3600,
+            SmolStr::new_static("Monday Anime"),
+            Some(SmolStr::new_static("Аниме понедельника")),
+            Some(SafeImageUrl::try_from("https://s4.anilist.co/101.jpg").unwrap()),
+        );
+        table.push(
+            id2,
+            ep1,
+            5 * 86_400 + 3600,
+            SmolStr::new_static("Tuesday Anime"),
+            None,
+            None,
+        );
+
+        let mut view = CalendarView::new(true);
+        view.selected_day = 0;
+        view.apply_airing(table, &bridge, &mut cache, false);
+        assert_eq!(view.day_buckets[0], vec![0]);
+        assert_eq!(view.day_buckets[1], vec![1]);
+        assert!(!view.loading);
+
+        let mut h = Headless::new(1024, 700, 1.0).unwrap();
+        cache.insert(
+            thumb_key(id1, false),
+            DecodedRgbaImage {
+                width: 4,
+                height: 4,
+                rgba: vec![255; 4 * 4 * 4],
+            },
+            &mut h.ctx,
+        );
+        assert!(cached_thumb(&mut cache, id1, true).is_some());
+
+        let pal = ApplePalette::for_skin(ThemeSkin::Dark);
+        h.ctx.begin_frame(vec2(1024.0, 700.0), 1.0, 0.0, &[]);
+        let screen = h.ctx.screen;
+        region(&mut h.ctx, "cal-test", screen, |ui| {
+            ui.clip = screen;
+            let clicked = view.show(ui, &bridge, &mut cache, pal, true);
+            assert!(clicked.is_none());
+        });
+        h.ctx.end_frame();
+        // Tuesday (day 1) should be warmed as soon as Monday's visible item is cached.
+        assert!(view.warmed_days[1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

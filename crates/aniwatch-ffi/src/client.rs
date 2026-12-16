@@ -1,0 +1,755 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Once};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aniwatch_core::{CoreConfig, CoreEvent, CoreHandle, ImageTarget};
+use aniwatch_net::{ProxyMode, ProxySettings};
+use aniwatch_types::{
+    CollectionEntry, ConnectAccountRequest, DownloadEpisodeRequest, EpisodeNumber, ImageVariant,
+    MalId, MediaId, OAuthToken, SafeImageUrl, Score100, ViewportRange,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::{broadcast, Mutex};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::AniwatchFfiError;
+use crate::types::{
+    airing_from_soa, collection_from_soa, episodes_from_soa, probes_from_diagnostics,
+    FfiAccountProfile, FfiAccountSyncSummary, FfiAiringEntry, FfiAnimeThemesList, FfiAppSettings,
+    FfiAuthStatus, FfiBlobStats, FfiCollectionItem, FfiCommentsPage, FfiConnectAccountRequest,
+    FfiDatasetStats, FfiDownloadEpisodeRequest, FfiDownloadedEpisode, FfiEvent, FfiHomeFeedPage,
+    FfiHomeSnapshot, FfiImageTarget, FfiImageVariant, FfiLoadPriority, FfiMediaDetail,
+    FfiNetHealth, FfiOAuthProvider, FfiProxyConfig, FfiProxyMode, FfiResolvedStream,
+    FfiSearchFilter, FfiSearchResults, FfiTranslationPref, FfiVideoQuality, FfiVideoSourceKind,
+    FfiViewportRange, FfiWatchHistoryEntry, FfiWatchStatus,
+};
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Installs a one-time process-wide panic hook that logs panic location safely without leaking secrets.
+pub fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let loc = info
+                .location()
+                .map_or_else(|| "unknown".to_owned(), |l| format!("{}:{}", l.file(), l.line()));
+            tracing::error!(location = %loc, "aniwatch-ffi caught Rust panic");
+            eprintln!("aniwatch-ffi panic at {loc}");
+        }));
+    });
+}
+
+/// Async event stream wrapper for Kotlin `Flow` adaptation without `dyn Trait` callbacks.
+#[derive(uniffi::Object)]
+pub struct FfiEventStream {
+    rx: Mutex<broadcast::Receiver<CoreEvent>>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiEventStream {
+    /// Awaits the next event from `aniwatch-core`, skipping lagged events if the consumer falls behind.
+    pub async fn next_event(&self) -> Option<FfiEvent> {
+        let mut rx = self.rx.lock().await;
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(mapped) = map_core_event(ev) {
+                        return Some(mapped);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "aniwatch-ffi event stream lagged");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+/// Primary UniFFI entry point owning the Tokio runtime and `CoreHandle`.
+#[derive(uniffi::Object)]
+pub struct AniwatchClient {
+    runtime: Option<Runtime>,
+    core: CoreHandle,
+}
+
+impl Drop for AniwatchClient {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl AniwatchClient {
+    fn rt(&self) -> Result<&Runtime, AniwatchFfiError> {
+        self.runtime.as_ref().ok_or_else(|| AniwatchFfiError::Internal {
+            msg: "runtime shut down".to_owned(),
+        })
+    }
+}
+
+#[uniffi::export]
+impl AniwatchClient {
+    #[uniffi::constructor]
+    pub fn new(db_path: String, blob_dir: String) -> Result<Arc<Self>, AniwatchFfiError> {
+        install_panic_hook();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("aniwatch-ffi")
+            .build()
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
+
+        let cfg = CoreConfig::new(PathBuf::from(db_path), PathBuf::from(blob_dir));
+        let core = {
+            let _guard = runtime.enter();
+            CoreHandle::new(&cfg)?
+        };
+        core.attach_runtime(runtime.handle().clone());
+
+        Ok(Arc::new(Self {
+            runtime: Some(runtime),
+            core,
+        }))
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> Arc<FfiEventStream> {
+        Arc::new(FfiEventStream {
+            rx: Mutex::new(self.core.subscribe()),
+        })
+    }
+
+    pub fn get_settings(&self) -> Result<FfiAppSettings, AniwatchFfiError> {
+        Ok(self.core.get_settings()?.into())
+    }
+
+    pub fn list_collection(&self) -> Result<Vec<FfiCollectionItem>, AniwatchFfiError> {
+        let table = self.core.load_collection_table()?;
+        Ok(collection_from_soa(&table))
+    }
+
+    pub fn auth_status(&self) -> Result<FfiAuthStatus, AniwatchFfiError> {
+        let status = self.core.auth_status()?;
+        Ok((&status).into())
+    }
+
+    pub fn blob_stats(&self) -> Result<FfiBlobStats, AniwatchFfiError> {
+        Ok(self.core.blob_stats()?.into())
+    }
+
+    #[must_use]
+    pub fn net_health(&self) -> FfiNetHealth {
+        self.core.net_health().into()
+    }
+
+    #[must_use]
+    pub fn blob_path_if_cached(&self, media_id: u32, variant: FfiImageVariant) -> Option<String> {
+        let id = MediaId::try_from(media_id).ok()?;
+        let path = self
+            .core
+            .inner()
+            .blobs()
+            .get_path(id, variant.into(), now_unix_ms())
+            .ok()
+            .flatten()?;
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn update_viewport(
+        &self,
+        range: FfiViewportRange,
+        visible: Vec<FfiImageTarget>,
+        preload: Vec<FfiImageTarget>,
+    ) -> Result<(), AniwatchFfiError> {
+        let vr = ViewportRange::try_from(range)?;
+        let vis: Vec<ImageTarget> = visible.iter().filter_map(map_image_target).collect();
+        let pre: Vec<ImageTarget> = preload.iter().filter_map(map_image_target).collect();
+        let _guard = self.rt()?.enter();
+        self.core.update_viewport(vr, &vis, &pre);
+        Ok(())
+    }
+
+    pub fn update_settings(&self, settings: FfiAppSettings) -> Result<(), AniwatchFfiError> {
+        let base = self.core.get_settings()?;
+        self.core.update_settings(settings.apply_to(base))?;
+        Ok(())
+    }
+
+    pub fn clear_cache(&self) -> Result<FfiBlobStats, AniwatchFfiError> {
+        Ok(self.core.clear_cache()?.into())
+    }
+
+    pub fn set_watch_status(
+        &self,
+        media_id: u32,
+        status: FfiWatchStatus,
+        progress: u16,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let _guard = self.rt()?.enter();
+        self.core.set_watch_status(id, status.into(), progress)?;
+        Ok(())
+    }
+
+    pub fn upsert_collection(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+        status: FfiWatchStatus,
+        progress: u16,
+        score: Option<u8>,
+        updated_at_ms: u64,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        let sc = score.map(Score100::try_from).transpose()?;
+        let entry = CollectionEntry {
+            media_id: id,
+            mal_id: mal,
+            status: status.into(),
+            progress,
+            score: sc,
+            updated_at_ms,
+        };
+        let _guard = self.rt()?.enter();
+        self.core.upsert_collection(&entry)?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, media_id: u32) -> Result<bool, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        Ok(self.core.delete_collection(id)?)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn select_translation(
+        &self,
+        media_id: u32,
+        source: FfiVideoSourceKind,
+        translation_id: String,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        self.core
+            .select_translation(id, source.into(), &translation_id)?;
+        Ok(())
+    }
+
+    pub fn save_watch_position(
+        &self,
+        media_id: u32,
+        episode: u16,
+        position_sec: u32,
+        duration_sec: u32,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core
+            .save_watch_position(id, ep, position_sec, duration_sec)?;
+        Ok(())
+    }
+
+    pub fn disconnect_account(&self, provider: FfiOAuthProvider) -> Result<(), AniwatchFfiError> {
+        self.core.disconnect_account(provider.into())?;
+        Ok(())
+    }
+
+    pub fn dataset_stats(&self) -> Result<FfiDatasetStats, AniwatchFfiError> {
+        Ok(self.core.dataset_stats()?.into())
+    }
+
+    pub fn get_proxy_config(&self) -> Result<FfiProxyConfig, AniwatchFfiError> {
+        let cfg = self.core.get_proxy_config()?;
+        Ok((&cfg).into())
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn update_proxy(&self, mode: FfiProxyMode, url: String) -> Result<(), AniwatchFfiError> {
+        let trimmed = url.trim().to_owned();
+        let net_mode = match mode {
+            FfiProxyMode::None => ProxyMode::None,
+            FfiProxyMode::System => ProxyMode::System,
+            FfiProxyMode::Http => {
+                if trimmed.is_empty() {
+                    ProxyMode::None
+                } else {
+                    ProxyMode::Http(trimmed.into_boxed_str())
+                }
+            }
+            FfiProxyMode::Socks5 => {
+                if trimmed.is_empty() {
+                    ProxyMode::None
+                } else {
+                    ProxyMode::Socks5(trimmed.into_boxed_str())
+                }
+            }
+        };
+        let _guard = self.rt()?.enter();
+        self.core.update_proxy(ProxySettings {
+            mode: net_mode,
+            username: None,
+            password: None,
+        })?;
+        Ok(())
+    }
+
+    pub fn reset_anilist_circuit_breaker(&self) {
+        self.core.reset_anilist_circuit_breaker();
+    }
+
+    pub fn get_media_translation_pref(
+        &self,
+        media_id: u32,
+    ) -> Result<Option<FfiTranslationPref>, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let pref = self.core.get_media_translation_pref(id)?;
+        Ok(pref.as_ref().map(Into::into))
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<FfiDownloadedEpisode>, AniwatchFfiError> {
+        let list = self.core.list_downloads()?;
+        Ok(list.iter().map(Into::into).collect())
+    }
+
+    pub fn get_completed_download(
+        &self,
+        media_id: u32,
+        episode: u16,
+    ) -> Result<Option<FfiDownloadedEpisode>, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let found = self.core.get_completed_download(id, ep)?;
+        Ok(found.as_ref().map(Into::into))
+    }
+
+    pub fn enqueue_download(&self, req: FfiDownloadEpisodeRequest) -> Result<(), AniwatchFfiError> {
+        let mapped = DownloadEpisodeRequest::try_from(req)?;
+        let _guard = self.rt()?.enter();
+        self.core.enqueue_download(mapped)?;
+        Ok(())
+    }
+
+    pub fn enqueue_season_downloads(
+        &self,
+        requests: Vec<FfiDownloadEpisodeRequest>,
+    ) -> Result<(), AniwatchFfiError> {
+        let mapped: Vec<DownloadEpisodeRequest> = requests
+            .into_iter()
+            .map(DownloadEpisodeRequest::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let _guard = self.rt()?.enter();
+        self.core.enqueue_season_downloads(&mapped)?;
+        Ok(())
+    }
+
+    pub fn cancel_download(&self, media_id: u32, episode: u16) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core.cancel_download(id, ep)?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, media_id: u32, episode: u16) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core.delete_download(id, ep)?;
+        Ok(())
+    }
+
+    pub fn retry_download(&self, media_id: u32, episode: u16) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core.retry_download(id, ep)?;
+        Ok(())
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl AniwatchClient {
+    pub async fn load_home(&self) -> Result<FfiHomeSnapshot, AniwatchFfiError> {
+        let core = self.core.clone();
+        let snap = self
+            .rt()?
+            .spawn(async move { core.load_home(false).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&snap).into())
+    }
+
+    pub async fn refresh_home(&self) -> Result<FfiHomeSnapshot, AniwatchFfiError> {
+        let core = self.core.clone();
+        let snap = self
+            .rt()?
+            .spawn(async move { core.load_home(true).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&snap).into())
+    }
+
+    pub async fn search(
+        &self,
+        filter: FfiSearchFilter,
+    ) -> Result<FfiSearchResults, AniwatchFfiError> {
+        let core = self.core.clone();
+        let mapped = filter.into();
+        let res = self
+            .rt()?
+            .spawn(async move { core.search(mapped).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&res).into())
+    }
+
+    pub async fn load_detail(&self, media_id: u32) -> Result<FfiMediaDetail, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let core = self.core.clone();
+        let detail = self
+            .rt()?
+            .spawn(async move { core.load_detail(id).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&detail).into())
+    }
+
+    pub async fn load_watch_history(&self) -> Result<Vec<FfiWatchHistoryEntry>, AniwatchFfiError> {
+        let core = self.core.clone();
+        let entries = self
+            .rt()?
+            .spawn(async move {
+                tokio::task::spawn_blocking(move || core.inner().db().list_recent_watch_history(100))
+                    .await
+                    .map_err(|_| aniwatch_core::CoreError::Cancelled)?
+                    .map_err(aniwatch_core::CoreError::from)
+            })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(entries.iter().map(Into::into).collect())
+    }
+
+    /// Resolves an image into the local `BlobStore` and returns its file path (never base64).
+    pub async fn resolve_image_path(
+        &self,
+        media_id: u32,
+        variant: FfiImageVariant,
+        url: String,
+        priority: FfiLoadPriority,
+    ) -> Result<String, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let safe_url = SafeImageUrl::try_from(url)?;
+        let v: ImageVariant = variant.into();
+        let prio = priority.into();
+        let core = self.core.clone();
+        let path = self
+            .rt()?
+            .spawn(async move {
+                let cancel = CancellationToken::new();
+                core.inner()
+                    .images()
+                    .ensure_image_path(id, v, &safe_url, prio, &cancel)
+                    .await
+            })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    pub async fn load_video_sources(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+        title: String,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        let core = self.core.clone();
+        self.rt()?
+            .spawn(async move { core.load_video_sources(id, mal, &title).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(())
+    }
+
+    pub async fn resolve_stream(
+        &self,
+        media_id: u32,
+        source: FfiVideoSourceKind,
+        translation_id: String,
+        episode: u16,
+        quality: FfiVideoQuality,
+    ) -> Result<FfiResolvedStream, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let core = self.core.clone();
+        let stream = self
+            .rt()?
+            .spawn(async move {
+                core.resolve_stream(id, source.into(), &translation_id, ep, quality.into())
+                    .await
+            })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&stream).into())
+    }
+
+    pub async fn load_themes(
+        &self,
+        media_id: u32,
+        mal_id: u32,
+    ) -> Result<FfiAnimeThemesList, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = MalId::try_from(mal_id)?;
+        let core = self.core.clone();
+        let list = self
+            .rt()?
+            .spawn(async move { core.load_themes(id, mal).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&list).into())
+    }
+
+    pub async fn sync_dataset(&self) -> Result<(), AniwatchFfiError> {
+        let core = self.core.clone();
+        let _ = self
+            .rt()?
+            .spawn(async move { core.sync_dataset(true).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(())
+    }
+
+    pub async fn connect_account(
+        &self,
+        req: FfiConnectAccountRequest,
+    ) -> Result<FfiAccountProfile, AniwatchFfiError> {
+        let mapped = match req {
+            FfiConnectAccountRequest::AniListToken { token } => {
+                ConnectAccountRequest::AniListToken {
+                    token: OAuthToken::try_from(token)?,
+                }
+            }
+            FfiConnectAccountRequest::ShikimoriToken {
+                token,
+                refresh_token,
+                expires_at_ms,
+            } => ConnectAccountRequest::ShikimoriToken {
+                token: OAuthToken::try_from(token)?,
+                refresh_token: refresh_token.map(OAuthToken::try_from).transpose()?,
+                expires_at_ms,
+            },
+            FfiConnectAccountRequest::ShikimoriNickname { nickname } => {
+                ConnectAccountRequest::ShikimoriNickname {
+                    nickname: nickname.into(),
+                }
+            }
+        };
+        let core = self.core.clone();
+        let prof = self
+            .rt()?
+            .spawn(async move { core.connect_account(mapped).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&prof).into())
+    }
+
+    pub async fn sync_account(
+        &self,
+        provider: FfiOAuthProvider,
+    ) -> Result<FfiAccountSyncSummary, AniwatchFfiError> {
+        let core = self.core.clone();
+        let sum = self
+            .rt()?
+            .spawn(async move { core.sync_account(provider.into()).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(sum.into())
+    }
+
+    pub async fn load_home_feed_page(
+        &self,
+        page: u16,
+    ) -> Result<FfiHomeFeedPage, AniwatchFfiError> {
+        let core = self.core.clone();
+        let feed = self
+            .rt()?
+            .spawn(async move { core.load_home_feed_page(page).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&feed).into())
+    }
+
+    pub async fn load_spotlight(&self, media_id: u32) -> Result<FfiMediaDetail, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let core = self.core.clone();
+        let detail = self
+            .rt()?
+            .spawn(async move { core.load_spotlight(id).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&detail).into())
+    }
+
+    pub async fn load_airing_schedule(&self) -> Result<Vec<FfiAiringEntry>, AniwatchFfiError> {
+        let core = self.core.clone();
+        let table = self
+            .rt()?
+            .spawn(async move { core.load_airing_schedule().await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(airing_from_soa(&table))
+    }
+
+    pub async fn load_comments(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+        page: u16,
+        desc: bool,
+    ) -> Result<FfiCommentsPage, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        let core = self.core.clone();
+        let res = self
+            .rt()?
+            .spawn(async move { core.load_comments(id, mal, page, desc).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&res).into())
+    }
+
+    pub async fn test_proxy(&self) -> Result<(), AniwatchFfiError> {
+        let core = self.core.clone();
+        self.rt()?
+            .spawn(async move { core.test_proxy().await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
+        Ok(())
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn map_image_target(t: &FfiImageTarget) -> Option<ImageTarget> {
+    let media_id = MediaId::try_from(t.media_id).ok()?;
+    Some(ImageTarget {
+        media_id,
+        thumb_url: t
+            .thumb_url
+            .as_deref()
+            .and_then(|u| SafeImageUrl::try_from(u).ok()),
+        cover_url: t
+            .cover_url
+            .as_deref()
+            .and_then(|u| SafeImageUrl::try_from(u).ok()),
+        banner_url: t
+            .banner_url
+            .as_deref()
+            .and_then(|u| SafeImageUrl::try_from(u).ok()),
+    })
+}
+
+fn map_core_event(ev: CoreEvent) -> Option<FfiEvent> {
+    let mapped = match ev {
+        CoreEvent::HomeUpdated(snap) => FfiEvent::HomeUpdated {
+            snapshot: snap.as_ref().into(),
+        },
+        CoreEvent::MediaLoaded(detail) => FfiEvent::MediaLoaded {
+            detail: detail.as_ref().into(),
+        },
+        CoreEvent::SearchLoaded(res) => FfiEvent::SearchLoaded {
+            results: res.as_ref().into(),
+        },
+        CoreEvent::CollectionUpdated(table) => FfiEvent::CollectionUpdated {
+            items: collection_from_soa(&table),
+        },
+        CoreEvent::AiringLoaded(table) => FfiEvent::AiringLoaded {
+            entries: crate::types::airing_from_soa(&table),
+        },
+        CoreEvent::ImageReady { key, path } => FfiEvent::ImageReady {
+            media_id: key.id.get(),
+            variant: key.variant.into(),
+            path: path.into_string(),
+        },
+        CoreEvent::CacheCleared(stats) => FfiEvent::CacheCleared {
+            stats: stats.into(),
+        },
+        CoreEvent::SettingsUpdated(settings) => FfiEvent::SettingsUpdated {
+            settings: (*settings).into(),
+        },
+        CoreEvent::NetHealthChanged(health) => FfiEvent::NetHealthChanged {
+            health: health.into(),
+        },
+        CoreEvent::VideoSourcesLoaded {
+            media_id,
+            translations,
+            episodes,
+        } => FfiEvent::VideoSourcesLoaded {
+            media_id: media_id.get(),
+            translations: translations.iter().map(Into::into).collect(),
+            episodes: episodes_from_soa(&episodes),
+        },
+        CoreEvent::StreamResolved {
+            media_id,
+            episode,
+            stream,
+        } => FfiEvent::StreamResolved {
+            media_id: media_id.get(),
+            episode: episode.get(),
+            stream: stream.as_ref().into(),
+        },
+        CoreEvent::ThemesLoaded { media_id, themes } => FfiEvent::ThemesLoaded {
+            media_id: media_id.get(),
+            themes: themes.as_ref().into(),
+        },
+        CoreEvent::HomeFeedPageLoaded(page) => FfiEvent::HomeFeedPageLoaded {
+            page: page.as_ref().into(),
+        },
+        CoreEvent::SpotlightLoaded(detail) => FfiEvent::SpotlightLoaded {
+            detail: detail.as_ref().into(),
+        },
+        CoreEvent::DownloadsUpdated(items) => FfiEvent::DownloadsUpdated {
+            items: items.iter().map(Into::into).collect(),
+        },
+        CoreEvent::CommentsLoaded(page) => FfiEvent::CommentsLoaded {
+            media_id: page.media_id.get(),
+            page: page.as_ref().into(),
+        },
+        CoreEvent::CommentsFailed { media_id, message } => FfiEvent::CommentsFailed {
+            media_id: media_id.get(),
+            message: message.to_string(),
+        },
+        CoreEvent::ProxyDiagnostics(diag) => FfiEvent::ProxyDiagnostics {
+            probes: probes_from_diagnostics(&diag),
+        },
+        CoreEvent::AuthStatusChanged(status) => FfiEvent::AuthStatusChanged {
+            status: status.as_ref().into(),
+        },
+        CoreEvent::AccountSynced(summary) => FfiEvent::AccountSynced {
+            summary: (*summary).into(),
+        },
+        CoreEvent::DatasetSynced {
+            titles_count,
+            pairs_count,
+        } => FfiEvent::DatasetSynced {
+            titles_count,
+            pairs_count,
+        },
+        CoreEvent::WatchHistoryLoaded(entries) => FfiEvent::WatchHistoryLoaded {
+            entries: entries.iter().map(Into::into).collect(),
+        },
+        CoreEvent::Error(msg) => FfiEvent::Error {
+            message: msg.to_string(),
+        },
+    };
+    Some(mapped)
+}

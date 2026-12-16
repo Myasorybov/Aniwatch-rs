@@ -2,9 +2,8 @@
 Animori/
 
 # Rust build artifacts
-/target
+target/
 **/*.rs.bk
-Cargo.lock
 
 # Local databases & caches
 *.db
@@ -20,11 +19,27 @@ Cargo.lock
 *.swo
 *~
 
+# Environment, keys & logs
+.env
+.env.*
+*.apk
+*.aab
+*.jks
+*.keystore
+*.log
+dist/
+capture*/
+
 # Android local config
 android/local.properties
 android/.gradle/
+android/.kotlin/
 android/**/build/
+android/**/.cxx/
 
 # Converted NCNN upscale models (installed locally)
 assets/models/*.bin
 assets/models/*.param
+
+# Downloaded Anime4K shaders (installed locally)
+assets/shaders/*.glsl

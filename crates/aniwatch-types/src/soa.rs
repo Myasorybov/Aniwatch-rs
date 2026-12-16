@@ -1,11 +1,28 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::SmolStr;
 
 use crate::ids::{EpisodeNumber, MalId, MediaId, SafeImageUrl, Score100};
 use crate::media::{CollectionEntry, MediaCard, MediaFormat, WatchStatus};
+
+#[inline]
+fn pick_display_title<'a>(
+    title: &'a str,
+    russian_title: Option<&'a str>,
+    prefer_russian: bool,
+) -> &'a str {
+    if prefer_russian {
+        if let Some(ru) = russian_title {
+            if !ru.is_empty() {
+                return ru;
+            }
+        }
+    }
+    title
+}
 
 /// Borrowed zero-copy view of a single row in `MediaCardTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,19 +44,12 @@ pub struct MediaCardRef<'a> {
 impl<'a> MediaCardRef<'a> {
     #[inline]
     pub fn display_title(&self, prefer_russian: bool) -> &'a str {
-        if prefer_russian {
-            if let Some(ru) = self.russian_title {
-                if !ru.is_empty() {
-                    return ru;
-                }
-            }
-        }
-        self.title
+        pick_display_title(self.title, self.russian_title, prefer_russian)
     }
 }
 
 /// Struct-of-Arrays table for media cards: dense hot scalar columns separated from cold strings/URLs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MediaCardTable {
     // Hot scalar columns
     pub ids: Vec<MediaId>,
@@ -180,15 +190,16 @@ impl MediaCardTable {
         &self.ids[start..end]
     }
 
-    /// Filters row indices using only hot scalar columns.
-    pub fn filter_indices(
+    /// Filters row indices using only hot scalar columns into a caller-provided buffer.
+    pub fn filter_indices_into(
         &self,
         format: Option<MediaFormat>,
         min_score: Option<Score100>,
         status: Option<WatchStatus>,
-    ) -> Vec<usize> {
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
         let len = self.ids.len();
-        let mut out = Vec::with_capacity(len);
         for i in 0..len {
             if let Some(fmt) = format {
                 if self.formats[i] != fmt {
@@ -208,6 +219,17 @@ impl MediaCardTable {
             }
             out.push(i);
         }
+    }
+
+    /// Filters row indices using only hot scalar columns.
+    pub fn filter_indices(
+        &self,
+        format: Option<MediaFormat>,
+        min_score: Option<Score100>,
+        status: Option<WatchStatus>,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.filter_indices_into(format, min_score, status, &mut out);
         out
     }
 
@@ -248,6 +270,57 @@ impl MediaCardTable {
     }
 }
 
+impl<'de> Deserialize<'de> for MediaCardTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawMediaCardTable {
+            ids: Vec<MediaId>,
+            mal_ids: Vec<Option<MalId>>,
+            episodes: Vec<Option<u16>>,
+            years: Vec<Option<u16>>,
+            scores: Vec<Option<Score100>>,
+            formats: Vec<MediaFormat>,
+            watch_statuses: Vec<Option<WatchStatus>>,
+            titles: Vec<SmolStr>,
+            russian_titles: Vec<Option<SmolStr>>,
+            thumb_urls: Vec<Option<SafeImageUrl>>,
+            cover_urls: Vec<Option<SafeImageUrl>>,
+            genres: Vec<Arc<[SmolStr]>>,
+        }
+
+        let raw = RawMediaCardTable::deserialize(deserializer)?;
+        let n = raw.ids.len();
+        if raw.mal_ids.len() != n
+            || raw.episodes.len() != n
+            || raw.years.len() != n
+            || raw.scores.len() != n
+            || raw.formats.len() != n
+            || raw.watch_statuses.len() != n
+            || raw.titles.len() != n
+            || raw.russian_titles.len() != n
+            || raw.thumb_urls.len() != n
+            || raw.cover_urls.len() != n
+            || raw.genres.len() != n
+        {
+            return Err(de::Error::custom("mismatched MediaCardTable column lengths"));
+        }
+        Ok(Self {
+            ids: raw.ids,
+            mal_ids: raw.mal_ids,
+            episodes: raw.episodes,
+            years: raw.years,
+            scores: raw.scores,
+            formats: raw.formats,
+            watch_statuses: raw.watch_statuses,
+            titles: raw.titles,
+            russian_titles: raw.russian_titles,
+            thumb_urls: raw.thumb_urls,
+            cover_urls: raw.cover_urls,
+            genres: raw.genres,
+        })
+    }
+}
+
 /// Borrowed zero-copy view of a single row in `CollectionTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CollectionRef<'a> {
@@ -266,19 +339,12 @@ pub struct CollectionRef<'a> {
 impl<'a> CollectionRef<'a> {
     #[inline]
     pub fn display_title(&self, prefer_russian: bool) -> &'a str {
-        if prefer_russian {
-            if let Some(ru) = self.russian_title {
-                if !ru.is_empty() {
-                    return ru;
-                }
-            }
-        }
-        self.title
+        pick_display_title(self.title, self.russian_title, prefer_russian)
     }
 }
 
 /// Struct-of-Arrays table for user collection entries + joined display columns.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CollectionTable {
     // Hot scalar columns
     pub media_ids: Vec<MediaId>,
@@ -381,17 +447,26 @@ impl CollectionTable {
         })
     }
 
+    /// Filters row indices matching `status` into a caller-provided buffer.
+    pub fn filter_by_status_into(&self, status: Option<WatchStatus>, out: &mut Vec<usize>) {
+        out.clear();
+        match status {
+            None => out.extend(0..self.media_ids.len()),
+            Some(target) => {
+                for (i, &st) in self.statuses.iter().enumerate() {
+                    if st == target {
+                        out.push(i);
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns row indices matching `status` (or all indices if `None`) scanning only `statuses`.
     pub fn filter_by_status(&self, status: Option<WatchStatus>) -> Vec<usize> {
-        match status {
-            None => (0..self.media_ids.len()).collect(),
-            Some(target) => self
-                .statuses
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &st)| (st == target).then_some(i))
-                .collect(),
-        }
+        let mut out = Vec::new();
+        self.filter_by_status_into(status, &mut out);
+        out
     }
 
     #[inline]
@@ -413,6 +488,51 @@ impl CollectionTable {
     }
 }
 
+impl<'de> Deserialize<'de> for CollectionTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawCollectionTable {
+            media_ids: Vec<MediaId>,
+            mal_ids: Vec<Option<MalId>>,
+            statuses: Vec<WatchStatus>,
+            progress: Vec<u16>,
+            scores: Vec<Option<Score100>>,
+            updated_at_ms: Vec<u64>,
+            episodes: Vec<Option<u16>>,
+            titles: Vec<SmolStr>,
+            russian_titles: Vec<Option<SmolStr>>,
+            thumb_urls: Vec<Option<SafeImageUrl>>,
+        }
+
+        let raw = RawCollectionTable::deserialize(deserializer)?;
+        let n = raw.media_ids.len();
+        if raw.mal_ids.len() != n
+            || raw.statuses.len() != n
+            || raw.progress.len() != n
+            || raw.scores.len() != n
+            || raw.updated_at_ms.len() != n
+            || raw.episodes.len() != n
+            || raw.titles.len() != n
+            || raw.russian_titles.len() != n
+            || raw.thumb_urls.len() != n
+        {
+            return Err(de::Error::custom("mismatched CollectionTable column lengths"));
+        }
+        Ok(Self {
+            media_ids: raw.media_ids,
+            mal_ids: raw.mal_ids,
+            statuses: raw.statuses,
+            progress: raw.progress,
+            scores: raw.scores,
+            updated_at_ms: raw.updated_at_ms,
+            episodes: raw.episodes,
+            titles: raw.titles,
+            russian_titles: raw.russian_titles,
+            thumb_urls: raw.thumb_urls,
+        })
+    }
+}
+
 /// Borrowed zero-copy view of a single row in `AiringTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AiringRef<'a> {
@@ -427,19 +547,12 @@ pub struct AiringRef<'a> {
 impl<'a> AiringRef<'a> {
     #[inline]
     pub fn display_title(&self, prefer_russian: bool) -> &'a str {
-        if prefer_russian {
-            if let Some(ru) = self.russian_title {
-                if !ru.is_empty() {
-                    return ru;
-                }
-            }
-        }
-        self.title
+        pick_display_title(self.title, self.russian_title, prefer_russian)
     }
 }
 
 /// Struct-of-Arrays table for airing schedule entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AiringTable {
     pub media_ids: Vec<MediaId>,
     pub episodes: Vec<EpisodeNumber>,
@@ -509,7 +622,7 @@ impl AiringTable {
         })
     }
 
-    /// Sorts all columns in ascending order by `(airing_at_secs, media_ids)`.
+    /// Sorts all columns in ascending order by `(airing_at_secs, media_ids)` in place.
     pub fn sort_by_airing_at(&mut self) {
         let n = self.media_ids.len();
         if n <= 1 {
@@ -517,13 +630,15 @@ impl AiringTable {
         }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_unstable_by_key(|&i| (self.airing_at_secs[i], self.media_ids[i].get()));
-
-        self.media_ids = permute(&self.media_ids, &order);
-        self.episodes = permute(&self.episodes, &order);
-        self.airing_at_secs = permute(&self.airing_at_secs, &order);
-        self.titles = permute(&self.titles, &order);
-        self.russian_titles = permute(&self.russian_titles, &order);
-        self.thumb_urls = permute(&self.thumb_urls, &order);
+        apply_permutation_in_place(
+            &mut order,
+            &mut self.media_ids,
+            &mut self.episodes,
+            &mut self.airing_at_secs,
+            &mut self.titles,
+            &mut self.russian_titles,
+            &mut self.thumb_urls,
+        );
     }
 
     pub fn assert_invariants(&self) {
@@ -533,6 +648,39 @@ impl AiringTable {
         assert_eq!(self.titles.len(), n);
         assert_eq!(self.russian_titles.len(), n);
         assert_eq!(self.thumb_urls.len(), n);
+    }
+}
+
+impl<'de> Deserialize<'de> for AiringTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawAiringTable {
+            media_ids: Vec<MediaId>,
+            episodes: Vec<EpisodeNumber>,
+            airing_at_secs: Vec<i64>,
+            titles: Vec<SmolStr>,
+            russian_titles: Vec<Option<SmolStr>>,
+            thumb_urls: Vec<Option<SafeImageUrl>>,
+        }
+
+        let raw = RawAiringTable::deserialize(deserializer)?;
+        let n = raw.media_ids.len();
+        if raw.episodes.len() != n
+            || raw.airing_at_secs.len() != n
+            || raw.titles.len() != n
+            || raw.russian_titles.len() != n
+            || raw.thumb_urls.len() != n
+        {
+            return Err(de::Error::custom("mismatched AiringTable column lengths"));
+        }
+        Ok(Self {
+            media_ids: raw.media_ids,
+            episodes: raw.episodes,
+            airing_at_secs: raw.airing_at_secs,
+            titles: raw.titles,
+            russian_titles: raw.russian_titles,
+            thumb_urls: raw.thumb_urls,
+        })
     }
 }
 
@@ -552,7 +700,7 @@ pub struct EpisodeRef<'a> {
 }
 
 /// Struct-of-Arrays table for episodes, stream URLs, OP skip markers, and watch progress.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct EpisodeTable {
     // Hot scalar columns
     pub numbers: Vec<u16>,
@@ -665,6 +813,78 @@ impl EpisodeTable {
     }
 }
 
-fn permute<T: Clone>(slice: &[T], order: &[usize]) -> Vec<T> {
-    order.iter().map(|&idx| slice[idx].clone()).collect()
+impl<'de> Deserialize<'de> for EpisodeTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawEpisodeTable {
+            numbers: Vec<u16>,
+            opening_start_sec: Vec<Option<u32>>,
+            opening_end_sec: Vec<Option<u32>>,
+            watched: Vec<bool>,
+            position_sec: Vec<u32>,
+            duration_sec: Vec<u32>,
+            titles: Vec<SmolStr>,
+            hls_1080: Vec<Option<SafeImageUrl>>,
+            hls_720: Vec<Option<SafeImageUrl>>,
+            hls_480: Vec<Option<SafeImageUrl>>,
+        }
+
+        let raw = RawEpisodeTable::deserialize(deserializer)?;
+        let n = raw.numbers.len();
+        if raw.opening_start_sec.len() != n
+            || raw.opening_end_sec.len() != n
+            || raw.watched.len() != n
+            || raw.position_sec.len() != n
+            || raw.duration_sec.len() != n
+            || raw.titles.len() != n
+            || raw.hls_1080.len() != n
+            || raw.hls_720.len() != n
+            || raw.hls_480.len() != n
+        {
+            return Err(de::Error::custom("mismatched EpisodeTable column lengths"));
+        }
+        Ok(Self {
+            numbers: raw.numbers,
+            opening_start_sec: raw.opening_start_sec,
+            opening_end_sec: raw.opening_end_sec,
+            watched: raw.watched,
+            position_sec: raw.position_sec,
+            duration_sec: raw.duration_sec,
+            titles: raw.titles,
+            hls_1080: raw.hls_1080,
+            hls_720: raw.hls_720,
+            hls_480: raw.hls_480,
+        })
+    }
+}
+
+fn apply_permutation_in_place<T0, T1, T2, T3, T4, T5>(
+    order: &mut [usize],
+    c0: &mut [T0],
+    c1: &mut [T1],
+    c2: &mut [T2],
+    c3: &mut [T3],
+    c4: &mut [T4],
+    c5: &mut [T5],
+) {
+    for i in 0..order.len() {
+        if order[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let next = order[cur];
+            order[cur] = cur;
+            if next == i {
+                break;
+            }
+            c0.swap(cur, next);
+            c1.swap(cur, next);
+            c2.swap(cur, next);
+            c3.swap(cur, next);
+            c4.swap(cur, next);
+            c5.swap(cur, next);
+            cur = next;
+        }
+    }
 }

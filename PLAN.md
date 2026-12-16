@@ -1,8 +1,18 @@
 # PLAN — План разработки Aniwatch-rs
 
 ## Resume Header
-- **Current Phase:** Phase 4 — Video Sources & Desktop UI complete (Phases 0–4 + SoA + Animori Desktop UI + Shikimori Fallback complete)
-- **Next Step:** Phase 5 (Performance Hardening: `criterion` benchmarks, `dhat` allocation gates, slow-network & frame-budget profiling) and Phase 6 (Android Thin UI)
+- **Current Phase:** Phases 0–7 complete (`rust-glass = "0.4.0"` Apple `DESIGN.md` + Liquid Glass Desktop Rewrite, Full SQLite+Blob Cache Clearing, Unified Library, Infinite Scroll Home & Catalog, Offline Episode Downloads, Cinema Player HUD, Tokio Thread-Safe Core)
+- **Next Step:** End-to-end QA on physical Android device / desktop release packaging
+
+---
+
+## Общий интерфейс Android и десктопа
+
+- [x] Согласовать палитры AMOLED, тёмной и светлой тем, подписи карточек, расположение рейтинга и статуса, прогресс просмотра и действия в карусели.
+- [x] Использовать одну виртуализированную сетку на главной и в каталоге десктопа. Проверить видимый диапазон и предзагрузку на 10 000 карточках.
+- [x] Убрать разбиение всей ленты на строки в Compose, синхронное чтение путей обложек и повторное хранение путей без учёта варианта изображения.
+- [x] Согласовать фильтры по году и 18 основным жанрам и время ожидания при вводе поискового запроса.
+- [ ] Проверить холодный запуск, прокрутку и переходы на физическом Android-устройстве и сравнить с десктопом на одинаковом наборе данных.
 
 ---
 
@@ -56,7 +66,7 @@
 - [x] Implement Settings screen: 3-column Animori layout, Dark/Light/AMOLED skins, catalog source (`Auto`/`Shikimori`/`AniList`), disk cache stats + Clear Cache, live proxy hot-reload + `ProxyDiagnostics`, live `NetHealth` + circuit-breaker reset
 - [x] Implement Shikimori API mirror rotation (`shikimori.{one,io,rip}`) + 5-min AniList circuit-breaker automatic regional failover
 - [x] Russian title dataset (`animori-data`) integration across Home, Catalog, Calendar, Lists, History, and Details (with `prefer_russian_titles` toggle)
-- [ ] Add AniList/Shikimori OAuth account sync
+- [x] Add AniList/Shikimori OAuth account sync
 
 ---
 
@@ -64,23 +74,24 @@
 - [x] Implement Aniliberty API client & release matcher in `aniwatch-net` / `aniwatch-core`
 - [x] Implement Kodik client with safe HTTPS/SSRF-guarded stream URL resolution and translation selection
 - [x] Implement progressive video sources (`tokio::select!`), strict empty-source hiding, TTL stream cache + `PrefetchStream`, and speculative hover (`120ms`) / idle (`1000ms`) preloading
-- [ ] Implement AnimeThemes client (OP/ED video themes)
+- [x] Implement AnimeThemes client (OP/ED video themes)
 - [x] Implement Desktop playback integration (`MpvController` UNIX socket JSON IPC with 2s position polling & status bar)
 - [x] Implement watch progress & episode tracking in SQLite (`watch_positions`, auto-mark watched at >=85% and advance `CollectionEntry.progress`)
 
 ---
 
 ## Phase 5: Performance Hardening & Verification
-- [ ] Add `criterion` benchmarks for hot paths (GraphQL response parsing with `sonic-rs`, SWR lookup, dataset lookup, `ViewportRange` diffing)
-- [ ] Add `dhat` heap allocation tests for hot paths (zero-copy parsing & image key lookup)
-- [ ] Verify slow-network behavior (simulated 3G/high-latency throttling): `<50ms` local-first boot, zero duplicate in-flight requests, scroll-away cancellation
-- [ ] Profile GPUI frame times (60/120fps budget) and memory footprint under heavy scrolling
+- [x] Add `criterion` benchmarks for hot paths (GraphQL response parsing with `sonic-rs`, SWR lookup, dataset lookup, `ViewportRange` diffing)
+- [x] Add `dhat` heap allocation tests for hot paths (zero-copy parsing & image key lookup)
+- [x] Verify slow-network behavior (simulated 3G/high-latency throttling): `<50ms` local-first boot, zero duplicate in-flight requests, scroll-away cancellation
+- [x] Profile GPUI frame times (60/120fps budget) and memory footprint under heavy scrolling
 
 ---
 
 ## Phase 6: Android Thin UI (UniFFI + Jetpack Compose)
-- [ ] Create `crates/aniwatch-ffi` with UniFFI proc-macros (`Flow`/`StateFlow` snapshots, `suspend` commands, `BlobId`/URI media boundary, `panic_hook`)
-- [ ] Set up `android/` Gradle project (Kotlin + Jetpack Compose) with `cargo-ndk` build (`arm64-v8a`, `x86_64`)
-- [ ] Implement thin Compose screens (Home, Search, Details, Lists, Settings) consuming `aniwatch-ffi`
-- [ ] Implement native `Media3` (ExoPlayer) video slot with PiP, subtitles, audio tracks, and throttled progress reporting
-- [ ] Verify `.so` size budget and end-to-end Android performance
+- [x] Create `crates/aniwatch-ffi` with UniFFI proc-macros (`Flow`/`StateFlow` snapshots, `suspend` commands, `BlobId`/URI media boundary, `panic_hook`, feed/spotlight/airing/comments/downloads/proxy/dataset APIs)
+- [x] Set up `android/` Gradle project (Kotlin + Jetpack Compose) with `cargo-ndk` build (`arm64-v8a`, `x86_64`)
+- [x] Настроить Gradle на JDK 21 и автоматическую сборку Rust и UniFFI при запуске из Android Studio. Проверить чистую и повторную сборки APK.
+- [x] Implement mobile-adapted Compose screens with full desktop parity (`Home`, `Catalog`, `Library` [Lists/History/Downloads/Stats], `Calendar`, `Detail`, `Settings`), edge-to-edge painted system bars (AMOLED/Dark/Light + transparent hero + immersive player), and soft keyboard (`IME`) adaptation
+- [x] Implement native `Media3` (ExoPlayer) video slot with PiP, mini-player (`NowPlayingBar`), episodes sheet, subtitles/audio tracks, OP skip, gestures, offline file playback, and throttled progress reporting
+- [x] Verify `.so` size budget (`arm64-v8a` 6.65 MiB <= 10 MiB) and Android Gradle + unit test builds

@@ -1,0 +1,1235 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aniwatch_net::{NetError, ProxySettings, ANILIBERTY_TRANSLATION_ID};
+use aniwatch_store::StoredProxyMode;
+use aniwatch_types::soa::MediaCardTable;
+use aniwatch_types::video::{VideoQuality, VideoSourceKind};
+use aniwatch_types::{
+    CatalogSort, CatalogSource, CollectionEntry, EpisodeNumber, ImageVariant, LoadPriority,
+    MediaFormat, MediaId, SafeImageUrl, Score100, SearchFilter, ShelfKind, ShelfSnapshot,
+    ViewportRange, WatchStatus,
+};
+use smol_str::SmolStr;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CoreError;
+use crate::events::{CoreCommand, CoreEvent, ImageTarget, PrefetchTarget};
+
+use super::{airing_swr_key, now_unix_ms, recv_event_timeout, CoreConfig, CoreHandle, HOME_SWR_KEY};
+
+fn sample_shelf() -> ShelfSnapshot {
+    let id = MediaId::try_from(154587u32).unwrap();
+    let card = aniwatch_types::MediaCard {
+        id,
+        mal_id: None,
+        title: SmolStr::new_static("Frieren"),
+        thumb_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/thumb.jpg").unwrap()),
+        cover_url: None,
+        genres: Arc::from([SmolStr::new_static("Fantasy")]),
+        episodes: Some(28),
+        year: Some(2023),
+        score: Some(Score100::try_from(91u8).unwrap()),
+        format: MediaFormat::Tv,
+        watch_status: None,
+    };
+    let mut cards = MediaCardTable::with_capacity(1);
+    cards.push(card, None);
+    ShelfSnapshot {
+        kind: ShelfKind::Trending,
+        title: SmolStr::new_static("Trending Now"),
+        cards,
+        has_more: true,
+    }
+}
+
+async fn spawn_mock_anilist_server(hits: Arc<AtomicUsize>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = r#"{"data":{"trending":{"pageInfo":{"hasNextPage":false},"media":[{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/t.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"}]},"seasonal":{"pageInfo":{"hasNextPage":false},"media":[]},"popular":{"pageInfo":{"hasNextPage":false},"media":[]}}}"#;
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn instant_sqlite_cache_hit_and_collection_status_overlay() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+    let media_id = MediaId::try_from(154587u32).unwrap();
+    handle
+        .upsert_collection(&CollectionEntry {
+            media_id,
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 10,
+            score: None,
+            updated_at_ms: 1000,
+        })
+        .unwrap();
+
+    let now = now_unix_ms();
+    handle
+        .inner()
+        .db()
+        .swr_set(HOME_SWR_KEY, &vec![sample_shelf()], now, 900, None)
+        .unwrap();
+
+    let mut rx = handle.subscribe();
+    let snap = handle.load_home(false).await.unwrap();
+    assert!(snap.from_cache);
+    assert_eq!(snap.shelves.len(), 1);
+    assert_eq!(
+        snap.shelves[0].cards.watch_statuses[0],
+        Some(WatchStatus::Watching)
+    );
+
+    let ev1 = rx.recv().await.unwrap();
+    assert!(matches!(ev1, CoreEvent::CollectionUpdated(_)));
+    let ev2 = rx.recv().await.unwrap();
+    assert!(matches!(ev2, CoreEvent::HomeUpdated(s) if s.from_cache));
+}
+
+#[tokio::test]
+async fn stale_cache_emits_immediately_and_triggers_swr_background_refresh() {
+    let dir = tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_mock_anilist_server(Arc::clone(&hits)).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(endpoint.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    // Seed expired SWR entry (fetched_at = 0, ttl = 1s -> definitely stale).
+    handle
+        .inner()
+        .db()
+        .swr_set(HOME_SWR_KEY, &vec![sample_shelf()], 0, 1, None)
+        .unwrap();
+
+    let mut rx = handle.subscribe();
+    let snap = handle.load_home(false).await.unwrap();
+    assert!(snap.from_cache);
+
+    // Wait for background SWR HomeUpdated { from_cache: false }.
+    let mut got_fresh = false;
+    for _ in 0..10 {
+        if let Some(CoreEvent::HomeUpdated(fresh)) =
+            recv_event_timeout(&mut rx, Duration::from_secs(2)).await
+        {
+            if !fresh.from_cache {
+                got_fresh = true;
+                assert_eq!(fresh.shelves.len(), 3);
+                assert_eq!(fresh.shelves[0].cards.titles[0], "Frieren");
+                break;
+            }
+        }
+    }
+    assert!(got_fresh, "expected background SWR refresh event");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn viewport_update_cancels_scrolled_out_tokens() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+    let old_id = MediaId::try_from(100u32).unwrap();
+    let keep_id = MediaId::try_from(200u32).unwrap();
+    let old_token = CancellationToken::new();
+    let keep_token = CancellationToken::new();
+
+    handle
+        .inner()
+        .images()
+        .track_token_for_test(old_id, ImageVariant::Thumb, old_token.clone());
+    handle
+        .inner()
+        .images()
+        .track_token_for_test(keep_id, ImageVariant::Thumb, keep_token.clone());
+
+    let range = ViewportRange::new(0, 1, 2, 2, 3).unwrap();
+    let visible = vec![ImageTarget {
+        media_id: keep_id,
+        thumb_url: Some(SafeImageUrl::try_from("https://s4.anilist.co/keep.jpg").unwrap()),
+        cover_url: None,
+        banner_url: None,
+    }];
+    handle.update_viewport(range, &visible, &[]);
+
+    assert!(old_token.is_cancelled());
+    assert!(!keep_token.is_cancelled());
+}
+
+#[tokio::test]
+async fn offline_collection_crud_persists_and_emits_events() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    let mut rx = handle.subscribe();
+
+    let id = MediaId::try_from(42u32).unwrap();
+    handle
+        .set_watch_status(id, WatchStatus::Planning, 0)
+        .unwrap();
+    assert_eq!(handle.list_collection().unwrap().len(), 1);
+    assert!(matches!(
+        rx.recv().await.unwrap(),
+        CoreEvent::CollectionUpdated(table) if table.len() == 1 && table.statuses[0] == WatchStatus::Planning
+    ));
+
+    handle
+        .set_watch_status(id, WatchStatus::Watching, 5)
+        .unwrap();
+    let list = handle.list_collection().unwrap();
+    assert_eq!(list[0].progress, 5);
+    assert_eq!(list[0].status, WatchStatus::Watching);
+
+    assert!(handle.delete_collection(id).unwrap());
+    assert!(handle.list_collection().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn image_pipeline_serves_l2_blob_cache_without_network() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    let id = MediaId::try_from(77u32).unwrap();
+    let payload = b"fake-webp-bytes";
+    handle
+        .inner()
+        .blobs()
+        .put(id, ImageVariant::Thumb, payload, 1000)
+        .unwrap();
+
+    let url = SafeImageUrl::try_from("https://s4.anilist.co/unreachable.jpg").unwrap();
+    let bytes = handle
+        .request_image(
+            id,
+            ImageVariant::Thumb,
+            url,
+            LoadPriority::Visible,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), payload);
+}
+
+#[tokio::test]
+async fn image_pipeline_thumb_falls_back_to_cached_cover() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    let id = MediaId::try_from(88u32).unwrap();
+    let cover_payload = b"cached-cover-jpeg";
+    handle
+        .inner()
+        .blobs()
+        .put(id, ImageVariant::Cover, cover_payload, 1000)
+        .unwrap();
+
+    let url = SafeImageUrl::try_from("https://s4.anilist.co/unreachable-thumb.jpg").unwrap();
+    let bytes = handle
+        .request_image(
+            id,
+            ImageVariant::Thumb,
+            url,
+            LoadPriority::Visible,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), cover_payload);
+}
+
+#[tokio::test]
+async fn stale_airing_cache_emits_immediately_and_refreshes_in_background() {
+    let dir = tempdir().unwrap();
+    let body = r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"airingSchedules":[{"episode":5,"airingAt":1733688000,"media":{"id":154587,"isAdult":false,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/t.jpg"}}}]}}}"#;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_http_json_mock(body, Arc::clone(&hits)).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(endpoint.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let mut stale_table = aniwatch_types::soa::AiringTable::new();
+    stale_table.push(
+        MediaId::try_from(99u32).unwrap(),
+        EpisodeNumber::try_from(1u16).unwrap(),
+        1_733_600_000,
+        SmolStr::new_static("Cached Entry"),
+        None,
+        None,
+    );
+    let key = airing_swr_key(CatalogSource::Auto, true);
+    handle.inner().db().swr_set(key, &stale_table, 0, 1, None).unwrap();
+
+    let mut rx = handle.subscribe();
+    let initial = handle.load_airing_schedule().await.unwrap();
+    assert_eq!(initial.titles[0], "Cached Entry");
+
+    let ev1 = recv_event_timeout(&mut rx, Duration::from_secs(1))
+        .await
+        .expect("immediate stale airing emit");
+    assert!(matches!(ev1, CoreEvent::AiringLoaded(t) if t.titles[0] == "Cached Entry"));
+
+    let ev2 = recv_event_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("background fresh airing emit");
+    assert!(matches!(ev2, CoreEvent::AiringLoaded(t) if t.media_ids[0].get() == 154587));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn save_watch_position_auto_advances_collection_at_85_percent() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    let id = MediaId::try_from(154587u32).unwrap();
+    let ep1 = EpisodeNumber::try_from(1u16).unwrap();
+    let ep2 = EpisodeNumber::try_from(2u16).unwrap();
+
+    // Short duration (<= 60s) must NOT auto-advance.
+    handle.save_watch_position(id, ep1, 55, 60).unwrap();
+    assert!(handle.list_collection().unwrap().is_empty());
+
+    // < 85% must NOT auto-advance.
+    handle.save_watch_position(id, ep1, 800, 1000).unwrap();
+    assert!(handle.list_collection().unwrap().is_empty());
+
+    // >= 85% and > 60s MUST auto-advance collection progress.
+    handle.save_watch_position(id, ep2, 850, 1000).unwrap();
+    let col = handle.list_collection().unwrap();
+    assert_eq!(col.len(), 1);
+    assert_eq!(col[0].progress, 2);
+    assert_eq!(col[0].status, WatchStatus::Watching);
+}
+
+async fn spawn_http_json_mock(body: &'static str, hits: Arc<AtomicUsize>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn empty_video_sources_are_filtered_and_cache_hits_on_repeat() {
+    let dir = tempdir().unwrap();
+    let alib_hits = Arc::new(AtomicUsize::new(0));
+    let kodik_hits = Arc::new(AtomicUsize::new(0));
+
+    // Aniliberty returns empty episodes; Kodik returns 1 empty + 1 non-empty translation.
+    let alib_body = r#"[{"id":1,"alias":"empty","name":{"main":"Empty"},"episodes":[]}]"#;
+    let kodik_body = r#"{"results":[
+        {"translation":{"id":10,"title":"EmptyDub"},"episodes_count":0,"seasons":{}},
+        {"translation":{"id":20,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"https://kodik.info/s/1"}}}}
+    ]}"#;
+
+    let alib_base = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::clone(&kodik_hits)).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let mut rx = handle.subscribe();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+    let mut last_translations = None;
+    while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(100)).await {
+        if let CoreEvent::VideoSourcesLoaded { translations, .. } = ev {
+            last_translations = Some(translations);
+        }
+    }
+    let translations = last_translations.expect("expected VideoSourcesLoaded");
+    assert_eq!(translations.len(), 1);
+    assert_eq!(translations[0].id, "20");
+    assert_eq!(translations[0].title, "AniDUB");
+    assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(kodik_hits.load(Ordering::SeqCst), 1);
+
+    // Repeat call must serve from TTL cache without hitting HTTP servers again.
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+    assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(kodik_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn prefetch_stream_warms_cache_silently_for_resolve_stream() {
+    let dir = tempdir().unwrap();
+    let alib_hits = Arc::new(AtomicUsize::new(0));
+    let alib_body = r#"[{"id":1,"alias":"frieren","name":{"main":"Frieren"},"episodes":[{"ordinal":1,"name":"Ep 1","duration":1440,"hls_720":"https://cache.libria.fun/1/720.m3u8"}]}]"#;
+    let kodik_body = r#"{"results":[]}"#;
+
+    let alib_base = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let ep1 = EpisodeNumber::try_from(1u16).unwrap();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+    let mut rx = handle.subscribe();
+    // Drain VideoSourcesLoaded
+    while recv_event_timeout(&mut rx, Duration::from_millis(50))
+        .await
+        .is_some()
+    {}
+
+    // PrefetchStream must NOT emit StreamResolved.
+    handle
+        .execute(CoreCommand::PrefetchStream {
+            media_id: id,
+            source: VideoSourceKind::Aniliberty,
+            translation_id: SmolStr::new_static(ANILIBERTY_TRANSLATION_ID),
+            episode: ep1,
+            quality: VideoQuality::Q720,
+        })
+        .await
+        .unwrap();
+    assert!(recv_event_timeout(&mut rx, Duration::from_millis(50))
+        .await
+        .is_none());
+
+    // Subsequent resolve_stream hits cache and emits StreamResolved.
+    let stream = handle
+        .resolve_stream(
+            id,
+            VideoSourceKind::Aniliberty,
+            ANILIBERTY_TRANSLATION_ID,
+            ep1,
+            VideoQuality::Q720,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream.url.as_str(), "https://cache.libria.fun/1/720.m3u8");
+    assert!(matches!(
+        recv_event_timeout(&mut rx, Duration::from_millis(50)).await,
+        Some(CoreEvent::StreamResolved { .. })
+    ));
+}
+
+#[tokio::test]
+async fn prefetch_media_warms_silently_and_cancels_idle_prefetch() {
+    let dir = tempdir().unwrap();
+    let detail_body = r#"{"data":{"Media":{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/s.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV","bannerImage":null,"description":"Desc","studios":{"nodes":[{"name":"Madhouse"}]},"tags":[],"duration":24,"season":"FALL","isAdult":false}}}"#;
+    let anilist_hits = Arc::new(AtomicUsize::new(0));
+    let anilist_url = spawn_http_json_mock(detail_body, Arc::clone(&anilist_hits)).await;
+    let alib_base = spawn_http_json_mock(r#"[]"#, Arc::new(AtomicUsize::new(0))).await;
+    let kodik_base =
+        spawn_http_json_mock(r#"{"results":[]}"#, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(anilist_url.into_boxed_str());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let mut rx = handle.subscribe();
+
+    // Start IdlePrefetch, then immediately trigger PrefetchMedia which cancels idle_cancel.
+    let idle_target = PrefetchTarget {
+        media_id: MediaId::try_from(999u32).unwrap(),
+        mal_id: None,
+        title: SmolStr::new_static("Other"),
+        cover_url: None,
+    };
+    handle.dispatch(CoreCommand::IdlePrefetch(Box::new([idle_target])));
+    handle
+        .execute(CoreCommand::PrefetchMedia(Box::new(PrefetchTarget {
+            media_id: id,
+            mal_id: None,
+            title: SmolStr::new_static("Frieren"),
+            cover_url: None,
+        })))
+        .await
+        .unwrap();
+
+    // Detail must be warmed in SQLite, and NO MediaLoaded / VideoSourcesLoaded events emitted.
+    assert!(handle.inner().db().get_media_detail(id).unwrap().is_some());
+    assert!(recv_event_timeout(&mut rx, Duration::from_millis(50))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn anilist_circuit_breaker_fails_over_to_shikimori() {
+    let dir = tempdir().unwrap();
+    let shiki_hits = Arc::new(AtomicUsize::new(0));
+    let shiki_body = r#"[{"id":52991,"name":"Sousou no Frieren","russian":"Фрирен","image":{"preview":"https://shikimori.io/system/animes/preview/52991.jpg"},"kind":"tv","score":"9.3","episodes":28,"aired_on":"2023-09-29"}]"#;
+    let shiki_base = spawn_http_json_mock(shiki_body, Arc::clone(&shiki_hits)).await;
+
+    // Bind and immediately drop a listener to get a guaranteed refused port for AniList.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(format!("http://{dead_addr}/graphql").into_boxed_str());
+    cfg.shikimori_base = Some(shiki_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let snap = handle.load_home(true).await.unwrap();
+    assert_eq!(snap.shelves.len(), 3);
+    assert_eq!(snap.shelves[0].title, "Сейчас выходит");
+    assert_eq!(
+        snap.shelves[0].cards.get(0).unwrap().russian_title,
+        Some("Фрирен")
+    );
+    assert_eq!(shiki_hits.load(Ordering::SeqCst), 3);
+
+    let health = handle.net_health();
+    assert!(health.anilist_blocked);
+    assert_eq!(health.active_source, CatalogSource::Shikimori);
+}
+
+#[tokio::test]
+async fn update_proxy_persists_hot_reloads_and_resets_breaker() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+
+    handle.0.trip_anilist_breaker();
+    assert!(handle.net_health().anilist_blocked);
+
+    handle
+        .update_proxy(ProxySettings::socks5("socks5h://127.0.0.1:1080"))
+        .unwrap();
+
+    let stored = handle.get_proxy_config().unwrap();
+    assert_eq!(stored.mode, StoredProxyMode::Socks5);
+    assert_eq!(stored.url, "socks5h://127.0.0.1:1080");
+    assert!(!handle.net_health().anilist_blocked);
+    assert_eq!(handle.net_health().active_source, CatalogSource::AniList);
+}
+
+#[test]
+fn dispatch_from_std_thread_without_entered_reactor_uses_attached_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    handle.attach_runtime(rt.handle().clone());
+
+    let mut rx = handle.subscribe();
+    let h2 = handle.clone();
+    std::thread::spawn(move || {
+        h2.dispatch(CoreCommand::SaveWatchPosition {
+            media_id: MediaId::try_from(42u32).unwrap(),
+            episode: EpisodeNumber::try_from(1u16).unwrap(),
+            position_sec: 120,
+            duration_sec: 1440,
+        });
+    })
+    .join()
+    .expect("std thread must not panic");
+
+    let ev = rt.block_on(recv_event_timeout(&mut rx, Duration::from_secs(2)));
+    assert!(ev.is_none() || !matches!(ev, Some(CoreEvent::Error(_))));
+    let pos = handle
+        .inner()
+        .db()
+        .list_watch_positions(MediaId::try_from(42u32).unwrap())
+        .unwrap();
+    assert_eq!(pos.len(), 1);
+    assert_eq!(pos[0].position_sec, 120);
+}
+
+#[test]
+fn clear_cache_wipes_caches_but_preserves_user_data() {
+    let dir = tempdir().unwrap();
+    let handle = CoreHandle::new(&CoreConfig::in_memory(dir.path().to_path_buf())).unwrap();
+    let db = handle.inner().db();
+
+    let media_id = MediaId::try_from(154587u32).unwrap();
+    handle
+        .upsert_collection(&CollectionEntry {
+            media_id,
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 5,
+            score: Some(Score100::try_from(90u8).unwrap()),
+            updated_at_ms: now_unix_ms(),
+        })
+        .unwrap();
+
+    let mut settings = handle.get_settings().unwrap();
+    settings.prefer_russian_titles = false;
+    handle.update_settings(settings).unwrap();
+
+    handle
+        .inner()
+        .blobs()
+        .put(media_id, ImageVariant::Thumb, b"fake-jpeg", now_unix_ms())
+        .unwrap();
+    db.swr_set(HOME_SWR_KEY, &sample_shelf(), now_unix_ms(), 60, None)
+        .unwrap();
+
+    let stats = handle.clear_cache().unwrap();
+    assert_eq!(stats.count, 0);
+    assert_eq!(stats.total_bytes, 0);
+    assert!(matches!(
+        db.swr_get::<ShelfSnapshot>(HOME_SWR_KEY, now_unix_ms()).unwrap(),
+        aniwatch_store::CacheLookup::Miss
+    ));
+    assert_eq!(handle.list_collection().unwrap().len(), 1);
+    assert!(!handle.get_settings().unwrap().prefer_russian_titles);
+}
+
+async fn spawn_delayed_http_json_mock(body: &'static str, delay: Duration) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(delay).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+async fn spawn_kodik_player_mock() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let (content_type, body) = if first_line.starts_with("POST /ftor") {
+                (
+                    "application/json",
+                    r#"{"links":{"720":[{"src":"//cdn.example.com/hls/master.m3u8"}]}}"#,
+                )
+            } else {
+                (
+                    "text/html; charset=utf-8",
+                    r#"<script>
+                        var domain = "kodikplayer.com";
+                        var d_sign = "sig_d";
+                        var pd = "kodikplayer.com";
+                        var pd_sign = "sig_pd";
+                        var ref = "";
+                        var ref_sign = "sig_ref";
+                        videoInfo.type = "seria";
+                        videoInfo.id = "1001";
+                        videoInfo.hash = "deadbeef";
+                    </script>"#,
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn progressive_kodik_emit_populates_cache_and_resolves_before_aniliberty_finishes() {
+    let dir = tempdir().unwrap();
+    let alib_base = spawn_delayed_http_json_mock("[]", Duration::from_millis(250)).await;
+    let kodik_body = r#"{"results":[{"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"/seria/1001/deadbeef/720p"}}}}]}"#;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+    let player_base = spawn_kodik_player_mock().await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.kodik_player_base = Some(player_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let ep1 = EpisodeNumber::try_from(1u16).unwrap();
+    let mut rx = handle.subscribe();
+
+    let loader = handle.clone();
+    let load_task = tokio::spawn(async move { loader.load_video_sources(id, None, "Frieren").await });
+
+    // Receive partial VideoSourcesLoaded while AniLiberty is still sleeping.
+    let mut got_partial = false;
+    while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(150)).await {
+        if let CoreEvent::VideoSourcesLoaded { translations, episodes, .. } = ev {
+            assert_eq!(translations.len(), 1);
+            assert_eq!(translations[0].id, "610");
+            assert_eq!(episodes.len(), 1);
+            got_partial = true;
+            break;
+        }
+    }
+    assert!(got_partial, "expected partial VideoSourcesLoaded from Kodik");
+
+    // Immediately selecting and resolving must succeed from the partial cache.
+    handle
+        .select_translation(id, VideoSourceKind::Kodik, "610")
+        .unwrap();
+    let stream = handle
+        .resolve_stream(id, VideoSourceKind::Kodik, "610", ep1, VideoQuality::Q720)
+        .await
+        .expect("resolve_stream must succeed on partial cache");
+    assert_eq!(stream.url.as_str(), "https://cdn.example.com/hls/master.m3u8");
+
+    load_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_kodik_translation_ids_resolve_second_entry_episode() {
+    let dir = tempdir().unwrap();
+    let alib_base = spawn_http_json_mock("[]", Arc::new(AtomicUsize::new(0))).await;
+    let kodik_body = r#"{"results":[
+        {"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"/seria/1001/deadbeef/720p"}}}},
+        {"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"2":"/seria/1002/deadbeef/720p"}}}}
+    ]}"#;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+    let player_base = spawn_kodik_player_mock().await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.kodik_player_base = Some(player_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let ep2 = EpisodeNumber::try_from(2u16).unwrap();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+    let stream = handle
+        .resolve_stream(id, VideoSourceKind::Kodik, "610", ep2, VideoQuality::Q720)
+        .await
+        .expect("resolve_stream must find ep 2 from merged translation");
+    assert_eq!(stream.url.as_str(), "https://cdn.example.com/hls/master.m3u8");
+}
+
+#[tokio::test]
+async fn saved_aniliberty_pref_still_delivers_kodik_episodes_when_aniliberty_missing() {
+    let dir = tempdir().unwrap();
+    let alib_base = spawn_http_json_mock("[]", Arc::new(AtomicUsize::new(0))).await;
+    let kodik_body = r#"{"results":[{"translation":{"id":610,"title":"AniDUB"},"episodes_count":2,"seasons":{"1":{"episodes":{"1":"/seria/1/a/720p","2":"/seria/2/b/720p"}}}}]}"#;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    handle
+        .save_media_translation_pref(
+            id,
+            &aniwatch_store::StoredMediaTranslation {
+                source: VideoSourceKind::Aniliberty,
+                translation_id: SmolStr::new_static(ANILIBERTY_TRANSLATION_ID),
+            },
+        )
+        .unwrap();
+
+    let mut rx = handle.subscribe();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+
+    let mut last_event = None;
+    while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(100)).await {
+        if let CoreEvent::VideoSourcesLoaded {
+            translations,
+            episodes,
+            ..
+        } = ev
+        {
+            last_event = Some((translations, episodes));
+        }
+    }
+    let (translations, episodes) = last_event.expect("expected VideoSourcesLoaded");
+    assert_eq!(translations.len(), 1);
+    assert_eq!(episodes.len(), 2);
+}
+
+#[tokio::test]
+async fn load_comments_resolves_topic_fetches_comments_and_uses_swr_cache() {
+    use std::num::NonZeroU32;
+    use aniwatch_types::MalId;
+
+    let anime_hits = Arc::new(AtomicUsize::new(0));
+    let comments_hits = Arc::new(AtomicUsize::new(0));
+    let anime_hits_srv = Arc::clone(&anime_hits);
+    let comments_hits_srv = Arc::clone(&comments_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let body = if first_line.contains("/api/animes/52991") {
+                anime_hits_srv.fetch_add(1, Ordering::SeqCst);
+                r#"{"id":52991,"topic_id":477808}"#
+            } else if first_line.contains("/api/comments")
+                && first_line.contains("commentable_id=477808")
+                && first_line.contains("commentable_type=Topic")
+            {
+                comments_hits_srv.fetch_add(1, Ordering::SeqCst);
+                r#"[{"id":9001,"body":"Отличное аниме","html_body":"Отличное аниме","created_at":"2026-12-12T09:00:00+03:00","is_offtopic":false,"is_summary":false,"user":{"nickname":"FrierenFan"}}]"#
+            } else {
+                "[]"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut cfg = CoreConfig::in_memory(std::env::temp_dir().join("aniwatch_comments_test"));
+    cfg.https_only = false;
+    cfg.shikimori_base = Some(format!("http://{addr}").into_boxed_str());
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let media_id = MediaId::new(NonZeroU32::new(154587).unwrap());
+    let mal_id = MalId::new(NonZeroU32::new(52991).unwrap());
+    let mut rx = handle.subscribe();
+
+    handle
+        .execute(CoreCommand::LoadComments {
+            media_id,
+            mal_id: Some(mal_id),
+            page: 1,
+            desc: true,
+        })
+        .await
+        .unwrap();
+
+    let ev1 = recv_event_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected CommentsLoaded");
+    match ev1 {
+        CoreEvent::CommentsLoaded(page) => {
+            assert_eq!(page.media_id, media_id);
+            assert_eq!(page.topic_id, Some(477_808));
+            assert_eq!(page.comments.len(), 1);
+            assert_eq!(page.comments[0].author.as_str(), "FrierenFan");
+            assert_eq!(page.comments[0].body.as_ref(), "Отличное аниме");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert_eq!(anime_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(comments_hits.load(Ordering::SeqCst), 1);
+
+    // Repeat call should hit SQLite SWR cache without hitting mock HTTP server.
+    handle
+        .execute(CoreCommand::LoadComments {
+            media_id,
+            mal_id: Some(mal_id),
+            page: 1,
+            desc: true,
+        })
+        .await
+        .unwrap();
+    let ev2 = recv_event_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected cached CommentsLoaded");
+    assert!(matches!(ev2, CoreEvent::CommentsLoaded(p) if p.comments.len() == 1));
+    assert_eq!(anime_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(comments_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn net_cancelled_maps_to_core_cancelled() {
+    let err = CoreError::from(NetError::Cancelled);
+    assert!(matches!(err, CoreError::Cancelled));
+    assert!(err.is_cancelled());
+    assert!(CoreError::Net(NetError::Cancelled).is_cancelled());
+    assert!(!CoreError::Net(NetError::MissingImageUrl).is_cancelled());
+}
+
+#[tokio::test]
+async fn rapid_search_filter_switching_cancels_silently_without_error_event() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = req_count_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let id = if idx == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    111u32
+                } else {
+                    222u32
+                };
+                let body = format!(
+                    r#"{{"data":{{"Page":{{"pageInfo":{{"hasNextPage":false}},"media":[{{"id":{id},"idMal":null,"title":{{"romaji":"Title {id}","english":"Title {id}","native":null}},"coverImage":{{"medium":null,"large":null,"extraLarge":null}},"genres":["Action"],"episodes":12,"seasonYear":2024,"averageScore":80,"format":"TV"}}]}}}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(format!("http://{addr}").into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    handle.attach_runtime(tokio::runtime::Handle::current());
+    let mut rx = handle.subscribe();
+
+    let make_filter = |sort| {
+        Box::new(SearchFilter {
+            query: SmolStr::new_static(""),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 1,
+            sort,
+        })
+    };
+
+    handle.dispatch(CoreCommand::Search(make_filter(CatalogSort::Popularity)));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    handle.dispatch(CoreCommand::Search(make_filter(CatalogSort::Score)));
+
+    let mut loaded_ids = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(350)).await {
+        match ev {
+            CoreEvent::SearchLoaded(res) => {
+                loaded_ids.extend(res.cards.ids.iter().map(|id| id.get()));
+            }
+            CoreEvent::Error(err) => errors.push(err),
+            _ => {}
+        }
+    }
+
+    assert!(errors.is_empty(), "expected no error events, got {errors:?}");
+    assert!(
+        loaded_ids.contains(&222),
+        "expected second search result (222), got {loaded_ids:?}"
+    );
+    assert!(
+        !loaded_ids.contains(&111),
+        "expected first search result (111) to be cancelled, got {loaded_ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn censorship_setting_controls_anilist_and_shikimori_requests() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let recorded_requests: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded_requests);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let is_shiki = req.starts_with("GET /api/");
+            recorded_clone.lock().unwrap().push(req);
+
+            let body = if is_shiki {
+                "[]"
+            } else {
+                r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[]}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    let base = format!("http://{addr}");
+    cfg.anilist_endpoint = Some(base.clone().into_boxed_str());
+    cfg.shikimori_base = Some(base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let filter = SearchFilter {
+        query: SmolStr::new_static("test"),
+        format: None,
+        season: None,
+        year: None,
+        genres: smallvec::SmallVec::new(),
+        page: 1,
+        sort: CatalogSort::Popularity,
+    };
+
+    // Default: censorship_enabled = true on AniList
+    assert!(handle.get_settings().unwrap().censorship_enabled);
+    handle.search(filter.clone()).await.unwrap();
+
+    // Disable censorship on AniList
+    let mut s = handle.get_settings().unwrap();
+    s.censorship_enabled = false;
+    handle.update_settings(s).unwrap();
+    handle.search(filter.clone()).await.unwrap();
+
+    // Switch to Shikimori with censorship_enabled = true, then false
+    let mut s = handle.get_settings().unwrap();
+    s.catalog_source = aniwatch_types::CatalogSource::Shikimori;
+    s.censorship_enabled = true;
+    handle.update_settings(s).unwrap();
+    handle.search(filter.clone()).await.unwrap();
+
+    let mut s = handle.get_settings().unwrap();
+    s.censorship_enabled = false;
+    handle.update_settings(s).unwrap();
+    handle.search(filter).await.unwrap();
+
+    let reqs = recorded_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[0].contains("\"isAdult\":false"), "req0: {}", reqs[0]);
+    assert!(!reqs[1].contains("\"isAdult\""), "req1: {}", reqs[1]);
+    assert!(reqs[2].contains("censored=true"), "req2: {}", reqs[2]);
+    assert!(reqs[3].contains("censored=false"), "req3: {}", reqs[3]);
+}
+
+#[tokio::test]
+async fn detail_flight_coalesces_concurrent_detail_and_spotlight_loads_and_prefetch_spotlight_warms() {
+    let dir = tempdir().unwrap();
+    let anilist_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&anilist_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(45)).await;
+
+            let id = if req.contains("202") { 202 } else { 101 };
+            let body = format!(
+                r#"{{"data":{{"Media":{{"id":{id},"idMal":{id},"title":{{"romaji":"Title {id}","english":"Title {id}","native":null}},"coverImage":{{"medium":null,"large":null,"extraLarge":null}},"genres":["Action"],"episodes":12,"seasonYear":2024,"averageScore":88,"format":"TV","bannerImage":null,"description":"Desc {id}","studios":{{"nodes":[]}},"tags":[],"duration":24,"season":"SPRING","isAdult":false}}}}}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(format!("http://{addr}").into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let mut rx = handle.subscribe();
+
+    let id1 = MediaId::try_from(101u32).unwrap();
+    let id2 = MediaId::try_from(202u32).unwrap();
+
+    // Concurrent LoadDetail + LoadSpotlight on the same MediaId must share one AniList roundtrip.
+    let (r_detail, r_spot) = tokio::join!(handle.load_detail(id1), handle.load_spotlight(id1));
+    assert_eq!(r_detail.unwrap().card.id, id1);
+    assert_eq!(r_spot.unwrap().card.id, id1);
+    assert_eq!(anilist_hits.load(Ordering::SeqCst), 1);
+    assert!(handle.get_cached_detail(id1).unwrap().is_some());
+
+    // Drain events before PrefetchSpotlight.
+    while recv_event_timeout(&mut rx, Duration::from_millis(10))
+        .await
+        .is_some()
+    {}
+
+    // PrefetchSpotlight warms id2 and emits SpotlightLoaded for both cached (id1) and new (id2).
+    handle
+        .execute(CoreCommand::PrefetchSpotlight(Box::new([id1, id2])))
+        .await
+        .unwrap();
+
+    let mut seen_spotlight = Vec::new();
+    while let Some(ev) = recv_event_timeout(&mut rx, Duration::from_millis(50)).await {
+        if let CoreEvent::SpotlightLoaded(d) = ev {
+            seen_spotlight.push(d.card.id);
+        }
+    }
+    assert!(seen_spotlight.contains(&id1));
+    assert!(seen_spotlight.contains(&id2));
+    assert!(handle.get_cached_detail(id2).unwrap().is_some());
+    assert_eq!(anilist_hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn resolve_continue_episode_tracks_watched_and_in_progress_states() {
+    use crate::{resolve_continue_episode, ContinueEpisodeTarget};
+    use aniwatch_types::soa::EpisodeTable;
+
+    let empty = EpisodeTable::new();
+    assert_eq!(resolve_continue_episode(&empty, 0), None);
+
+    let make_eps = |states: &[(u16, bool, u32, u32)]| {
+        let mut t = EpisodeTable::with_capacity(states.len());
+        for &(num, watched, pos, dur) in states {
+            t.push(
+                num,
+                SmolStr::from(format!("Ep {num}")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                watched,
+                pos,
+                dur,
+            );
+        }
+        t
+    };
+
+    // Unwatched -> "Смотреть" from episode 1.
+    let eps = make_eps(&[(1, false, 0, 0), (2, false, 0, 0), (3, false, 0, 0)]);
+    assert_eq!(
+        resolve_continue_episode(&eps, 0),
+        Some(ContinueEpisodeTarget {
+            episode: 1,
+            is_continue: false
+        })
+    );
+
+    // Paused midway through episode 1 -> "Продолжить просмотр" on episode 1.
+    let eps_mid_1 = make_eps(&[(1, false, 320, 1440), (2, false, 0, 0), (3, false, 0, 0)]);
+    assert_eq!(
+        resolve_continue_episode(&eps_mid_1, 0),
+        Some(ContinueEpisodeTarget {
+            episode: 1,
+            is_continue: true
+        })
+    );
+
+    // Finished episode 1 -> "Продолжить просмотр" on episode 2.
+    let eps_done_1 = make_eps(&[(1, true, 1300, 1440), (2, false, 0, 0), (3, false, 0, 0)]);
+    assert_eq!(
+        resolve_continue_episode(&eps_done_1, 1),
+        Some(ContinueEpisodeTarget {
+            episode: 2,
+            is_continue: true
+        })
+    );
+
+    // Synced collection progress = 2 without local watch_positions -> episode 3.
+    assert_eq!(
+        resolve_continue_episode(&eps, 2),
+        Some(ContinueEpisodeTarget {
+            episode: 3,
+            is_continue: true
+        })
+    );
+
+    // Finished episode 1 and paused in episode 2 -> resume episode 2.
+    let eps_mid_2 = make_eps(&[
+        (1, true, 1300, 1440),
+        (2, false, 450, 1440),
+        (3, false, 0, 0),
+    ]);
+    assert_eq!(
+        resolve_continue_episode(&eps_mid_2, 1),
+        Some(ContinueEpisodeTarget {
+            episode: 2,
+            is_continue: true
+        })
+    );
+
+    // All episodes watched -> restarts as "Смотреть" from episode 1.
+    let eps_all_done = make_eps(&[
+        (1, true, 1300, 1440),
+        (2, true, 1300, 1440),
+        (3, true, 1300, 1440),
+    ]);
+    assert_eq!(
+        resolve_continue_episode(&eps_all_done, 3),
+        Some(ContinueEpisodeTarget {
+            episode: 1,
+            is_continue: false
+        })
+    );
+}

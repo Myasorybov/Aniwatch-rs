@@ -98,7 +98,9 @@ where
                 if let Some(k) = guard.key.take() {
                     self.in_flight.lock().remove(&k);
                 }
-                let _ = tx.send(Some(res.clone()));
+                if tx.receiver_count() > 0 {
+                    let _ = tx.send(Some(res.clone()));
+                }
                 res
             }
         }

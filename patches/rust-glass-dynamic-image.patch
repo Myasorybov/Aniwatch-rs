@@ -1,0 +1,280 @@
+diff -ruN a/src/app.rs b/src/app.rs
+--- a/src/app.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/app.rs	2026-12-16 20:28:34.835756913 +0300
+@@ -392,9 +392,22 @@
+         let ui_ms = (ui_done - now).as_secs_f32() * 1000.0;
+         self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
+ 
+-        for u in self.ctx.uploads.drain(..) {
+-            let id = live.renderer.add_image(u.w, u.h, &u.rgba);
+-            debug_assert_eq!(id, u.id);
++        self.ctx.recycled_image_buffers.clear();
++        for u in std::mem::take(&mut self.ctx.uploads) {
++            if u.update {
++                live.renderer.update_image(u.id, u.w, u.h, &u.rgba);
++                self.ctx.recycle_uploaded_buffer(u.rgba);
++            } else {
++                let id = if u.mipmaps {
++                    live.renderer.add_image(u.w, u.h, &u.rgba)
++                } else {
++                    live.renderer.add_dynamic_image(u.w, u.h, &u.rgba)
++                };
++                debug_assert_eq!(id, u.id);
++                if !u.mipmaps {
++                    self.ctx.recycle_uploaded_buffer(u.rgba);
++                }
++            }
+         }
+         for id in self.ctx.removed_images.drain(..) {
+             live.renderer.remove_image(id);
+diff -ruN a/src/context.rs b/src/context.rs
+--- a/src/context.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/context.rs	2026-12-16 20:28:34.834431939 +0300
+@@ -245,6 +245,8 @@
+     pub w: u32,
+     pub h: u32,
+     pub rgba: Vec<u8>,
++    pub mipmaps: bool,
++    pub update: bool,
+ }
+ 
+ /// The state of one window. Every widget reads and writes it.
+@@ -282,6 +284,7 @@
+     pub host_commands: Vec<HostCommand>,
+     pub(crate) uploads: Vec<ImageUpload>,
+     pub(crate) removed_images: Vec<ImageId>,
++    pub(crate) recycled_image_buffers: Vec<Vec<u8>>,
+     /// Caret of the focused text field, where an input method shows its
+     /// candidates. The field sets it every frame it has focus.
+     pub ime_area: Option<Rect>,
+@@ -370,6 +373,7 @@
+             host_commands: Vec::new(),
+             uploads: Vec::new(),
+             removed_images: Vec::new(),
++            recycled_image_buffers: Vec::new(),
+             ime_area: None,
+             next_image: 1,
+             states: HashMap::new(),
+@@ -1255,10 +1259,67 @@
+     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
+         let id = ImageId(self.next_image);
+         self.next_image += 1;
+-        self.uploads.push(ImageUpload { id, w: width, h: height, rgba });
++        self.uploads.push(ImageUpload {
++            id,
++            w: width,
++            h: height,
++            rgba,
++            mipmaps: true,
++            update: false,
++        });
++        id
++    }
++
++    /// Adds a dynamic image (e.g. a video frame) without generating CPU mipmaps.
++    pub fn add_dynamic_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
++        let id = ImageId(self.next_image);
++        self.next_image += 1;
++        self.uploads.push(ImageUpload {
++            id,
++            w: width,
++            h: height,
++            rgba,
++            mipmaps: false,
++            update: false,
++        });
+         id
+     }
+ 
++    /// Updates an existing image in place on the GPU (or recreates it if dimensions changed).
++    pub fn update_image(&mut self, id: ImageId, width: u32, height: u32, rgba: Vec<u8>) {
++        if id.0 == 0 {
++            return;
++        }
++        if let Some(pending) = self.uploads.iter_mut().find(|u| u.id == id) {
++            pending.w = width;
++            pending.h = height;
++            let prev = std::mem::replace(&mut pending.rgba, rgba);
++            if !pending.mipmaps || pending.update {
++                self.recycle_uploaded_buffer(prev);
++            }
++            return;
++        }
++        self.uploads.push(ImageUpload {
++            id,
++            w: width,
++            h: height,
++            rgba,
++            mipmaps: false,
++            update: true,
++        });
++    }
++
++    /// Takes back a recycled RGBA buffer from a completed dynamic upload or update, if available.
++    pub fn take_recycled_image_buffer(&mut self) -> Option<Vec<u8>> {
++        self.recycled_image_buffers.pop()
++    }
++
++    pub(crate) fn recycle_uploaded_buffer(&mut self, rgba: Vec<u8>) {
++        if self.recycled_image_buffers.len() < 4 && rgba.capacity() > 0 {
++            self.recycled_image_buffers.push(rgba);
++        }
++    }
++
+     /// Frees an image added with [`Self::add_image`]. Drawing it afterwards shows
+     /// nothing.
+     pub fn remove_image(&mut self, id: ImageId) {
+diff -ruN a/src/gpu/mod.rs b/src/gpu/mod.rs
+--- a/src/gpu/mod.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/gpu/mod.rs	2026-12-16 20:28:34.834431939 +0300
+@@ -1149,8 +1149,61 @@
+ 
+     /// Upload an RGBA8 image (not premultiplied).
+     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
+-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+-        let levels = 32 - w.max(h).max(1).leading_zeros();
++        self.add_image_with_mipmaps(w, h, rgba, true)
++    }
++
++    /// Upload a dynamic RGBA8 image without CPU mipmaps.
++    pub fn add_dynamic_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
++        self.add_image_with_mipmaps(w, h, rgba, false)
++    }
++
++    /// Update an existing GPU image in place, recreating only if dimensions changed.
++    pub fn update_image(&mut self, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
++        if id.0 == 0 {
++            return;
++        }
++        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4, "image data does not match its size");
++        let Some((tex, _)) = self.images.get(&id.0) else {
++            return;
++        };
++        let size = tex.size();
++        let mip_count = tex.mip_level_count();
++        if size.width == w && size.height == h {
++            self.write_texture(tex, 0, 0, 0, w, h, 4, rgba);
++            if mip_count > 1 {
++                let (mut lw, mut lh) = (w, h);
++                let mut level: Vec<u8> = Vec::new();
++                for m in 1..mip_count {
++                    let src: &[u8] = if m == 1 { rgba } else { &level };
++                    let (nw, nh, next) = halve(src, lw, lh);
++                    self.write_texture(tex, m, 0, 0, nw, nh, 4, &next);
++                    (lw, lh, level) = (nw, nh, next);
++                }
++            }
++        } else {
++            let entry = self.create_image_entry(w, h, rgba, mip_count > 1);
++            self.images.insert(id.0, entry);
++        }
++        self.damage.valid = false;
++    }
++
++    fn add_image_with_mipmaps(&mut self, w: u32, h: u32, rgba: &[u8], mipmaps: bool) -> ImageId {
++        let entry = self.create_image_entry(w, h, rgba, mipmaps);
++        let id = self.next_image;
++        self.next_image += 1;
++        self.images.insert(id, entry);
++        ImageId(id)
++    }
++
++    fn create_image_entry(
++        &self,
++        w: u32,
++        h: u32,
++        rgba: &[u8],
++        mipmaps: bool,
++    ) -> (wgpu::Texture, wgpu::BindGroup) {
++        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4, "image data does not match its size");
++        let levels = if mipmaps { 32 - w.max(h).max(1).leading_zeros() } else { 1 };
+         let t = self.device.create_texture(&wgpu::TextureDescriptor {
+             label: Some("image"),
+             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+@@ -1163,13 +1216,15 @@
+         });
+         self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
+         // Smaller versions, so scaled down images stay smooth.
+-        let (mut lw, mut lh) = (w, h);
+-        let mut level: Vec<u8> = Vec::new();
+-        for m in 1..levels {
+-            let src: &[u8] = if m == 1 { rgba } else { &level };
+-            let (nw, nh, next) = halve(src, lw, lh);
+-            self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
+-            (lw, lh, level) = (nw, nh, next);
++        if levels > 1 {
++            let (mut lw, mut lh) = (w, h);
++            let mut level: Vec<u8> = Vec::new();
++            for m in 1..levels {
++                let src: &[u8] = if m == 1 { rgba } else { &level };
++                let (nw, nh, next) = halve(src, lw, lh);
++                self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
++                (lw, lh, level) = (nw, nh, next);
++            }
+         }
+         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: Some("image"),
+@@ -1179,10 +1234,7 @@
+                 resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
+             }],
+         });
+-        let id = self.next_image;
+-        self.next_image += 1;
+-        self.images.insert(id, (t, group));
+-        ImageId(id)
++        (t, group)
+     }
+ 
+     pub fn remove_image(&mut self, id: ImageId) {
+diff -ruN a/src/headless.rs b/src/headless.rs
+--- a/src/headless.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/headless.rs	2026-12-16 20:28:34.836013218 +0300
+@@ -80,8 +80,17 @@
+         let t0 = std::time::Instant::now();
+         run_ui(&mut self.ctx, app, &self.info, size, self.ppp, self.time, events);
+         self.info.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
+-        for u in self.ctx.uploads.drain(..) {
+-            self.renderer.add_image(u.w, u.h, &u.rgba);
++        self.ctx.recycled_image_buffers.clear();
++        for u in std::mem::take(&mut self.ctx.uploads) {
++            if u.update {
++                self.renderer.update_image(u.id, u.w, u.h, &u.rgba);
++                self.ctx.recycle_uploaded_buffer(u.rgba);
++            } else if u.mipmaps {
++                self.renderer.add_image(u.w, u.h, &u.rgba);
++            } else {
++                self.renderer.add_dynamic_image(u.w, u.h, &u.rgba);
++                self.ctx.recycle_uploaded_buffer(u.rgba);
++            }
+         }
+         self.renderer.upload_atlas(&mut self.ctx.text);
+         for id in self.ctx.removed_images.drain(..) {
+diff -ruN a/tests/interaction.rs b/tests/interaction.rs
+--- a/tests/interaction.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/tests/interaction.rs	2026-12-16 20:28:34.836013218 +0300
+@@ -800,3 +800,25 @@
+     rig.frame(&[], &mut |ctx: &mut Context| kept.set(ctx.try_get::<u32>(id)));
+     assert_eq!(kept.get(), Some(42));
+ }
++
++#[test]
++fn dynamic_image_update_coalesces_and_recycles_buffers() {
++    let mut rig = Rig::new();
++    let img_id = Cell::new(None);
++    let recycled_in_frame = Cell::new(false);
++    rig.frame(&[], &mut |ctx: &mut Context| {
++        let id = ctx.add_dynamic_image(2, 2, vec![1u8; 16]);
++        img_id.set(Some(id));
++        ctx.update_image(id, 2, 2, vec![2u8; 16]);
++        ctx.update_image(id, 2, 2, vec![3u8; 16]);
++        recycled_in_frame.set(ctx.take_recycled_image_buffer().is_some());
++    });
++    assert!(recycled_in_frame.get());
++    let id = img_id.get().unwrap();
++    let took_after = Cell::new(false);
++    rig.frame(&[], &mut |ctx: &mut Context| {
++        took_after.set(ctx.take_recycled_image_buffer().is_some());
++        ctx.update_image(id, 4, 4, vec![4u8; 64]);
++    });
++    assert!(took_after.get());
++}

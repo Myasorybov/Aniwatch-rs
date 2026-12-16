@@ -54,8 +54,8 @@ impl Drop for InFlightGuard<'_> {
 
 impl PriorityScheduler {
     pub const API_CRITICAL_LIMIT: usize = 4;
-    pub const IMAGE_VISIBLE_LIMIT: usize = 4;
-    pub const IMAGE_PREFETCH_LIMIT: usize = 2;
+    pub const IMAGE_VISIBLE_LIMIT: usize = 8;
+    pub const IMAGE_PREFETCH_LIMIT: usize = 4;
 
     #[must_use]
     pub fn new() -> Self {
@@ -140,8 +140,8 @@ mod tests {
         let max_seen = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
 
-        let mut handles = Vec::with_capacity(6);
-        for _ in 0..6 {
+        let mut handles = Vec::with_capacity(PriorityScheduler::IMAGE_PREFETCH_LIMIT + 4);
+        for _ in 0..(PriorityScheduler::IMAGE_PREFETCH_LIMIT + 4) {
             let sched = Arc::clone(&scheduler);
             let active = Arc::clone(&active);
             let max_seen = Arc::clone(&max_seen);

@@ -6,7 +6,9 @@ members = [
     "crates/aniwatch-net",
     "crates/aniwatch-core",
     "crates/aniwatch-desktop",
+    "crates/aniwatch-ffi",
 ]
+exclude = ["vendor/rust-glass"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,14 +32,17 @@ aniwatch-store = { path = "crates/aniwatch-store" }
 aniwatch-net = { path = "crates/aniwatch-net" }
 aniwatch-core = { path = "crates/aniwatch-core" }
 
-gpui = "0.2.2"
+rust-glass = "0.4.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "zstd", "socks", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util", "fs"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+sonic-rs = "0.5"
 postcard = { version = "1", features = ["use-std"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+dhat = "0.3"
 smol_str = { version = "0.2", features = ["serde"] }
 smallvec = { version = "1", features = ["serde"] }
 parking_lot = "0.12"
@@ -47,10 +52,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 zune-jpeg = "0.5"
 fast_image_resize = "6"
 sha2 = "0.10"
+getrandom = "0.2"
 tempfile = "3"
 flate2 = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+uniffi = { version = "0.28", features = ["tokio"] }
 
 [profile.release]
 opt-level = 3
@@ -58,3 +65,42 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev.package.rust-glass]
+opt-level = 3
+
+[profile.dev.package.cosmic-text]
+opt-level = 3
+
+[profile.dev.package.zeno]
+opt-level = 3
+
+[profile.android-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.android-release.package.aniwatch-types]
+opt-level = 3
+[profile.android-release.package.aniwatch-core]
+opt-level = 3
+[profile.android-release.package.aniwatch-store]
+opt-level = 3
+[profile.android-release.package.sonic-rs]
+opt-level = 3
+[profile.android-release.package.postcard]
+opt-level = 3
+[profile.android-release.package.bytes]
+opt-level = 3
+[profile.android-release.package.smallvec]
+opt-level = 3
+[profile.android-release.package.smol_str]
+opt-level = 3
+[profile.android-release.package.image]
+opt-level = 3
+
+[patch.crates-io]
+rust-glass = { path = "vendor/rust-glass" }

@@ -1,37 +1,116 @@
-//! Desktop UI shell (`gpui = "0.2.2"`).
+//! Desktop UI shell (`rust-glass` + Apple DESIGN.md).
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
-mod image_cache;
-mod player;
-mod runtime;
-mod theme;
-mod upscaler;
-mod views;
+use std::str::FromStr;
 
-use gpui::{App, AppContext, Application, WindowOptions};
-use tracing::Level;
+use aniwatch_desktop::views::shell::AniwatchApp;
+use rust_glass::{Options, run};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::prelude::*;
 
-use crate::views::shell::ShellView;
+fn default_log_targets() -> Targets {
+    Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target("wgpu", LevelFilter::WARN)
+        .with_target("wgpu_core", LevelFilter::WARN)
+        .with_target("wgpu_hal", LevelFilter::WARN)
+        .with_target("naga", LevelFilter::WARN)
+        .with_target("blade_graphics", LevelFilter::WARN)
+}
+
+fn build_log_targets(rust_log: Option<&str>) -> Targets {
+    let Some(spec) = rust_log.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_log_targets();
+    };
+    let Ok(parsed) = Targets::from_str(spec) else {
+        return default_log_targets();
+    };
+
+    let max_target = parsed.iter().map(|(_, lvl)| lvl).max();
+    let default_lvl = parsed.default_level().unwrap_or(LevelFilter::OFF);
+    let has_log_target = parsed.iter().any(|(t, _)| t == "log");
+
+    if let Some(max_lvl) = max_target {
+        if max_lvl != LevelFilter::OFF && default_lvl < max_lvl && !has_log_target {
+            return parsed.with_target("log", max_lvl);
+        }
+    }
+    parsed
+}
 
 fn init_tracing() {
-    let level = match std::env::var("RUST_LOG").as_deref() {
-        Ok("trace") => Level::TRACE,
-        Ok("debug") => Level::DEBUG,
-        Ok("warn") => Level::WARN,
-        Ok("error") => Level::ERROR,
-        _ => Level::INFO,
-    };
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(level)
+    let filter = build_log_targets(std::env::var("RUST_LOG").ok().as_deref());
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(filter)
         .try_init();
 }
 
-fn main() {
+fn main() -> Result<(), String> {
+    aniwatch_desktop::player::ensure_c_numeric_locale();
+    aniwatch_desktop::player::ensure_loopback_no_proxy();
     init_tracing();
 
-    Application::new().run(|cx: &mut App| {
-        cx.open_window(WindowOptions::default(), |_window, cx| {
-            cx.new(ShellView::new)
-        })
-        .expect("open main aniwatch window");
-    });
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--capture" {
+            let dir = args
+                .next()
+                .ok_or_else(|| "--capture requires a directory path".to_owned())?;
+            let mut app = AniwatchApp::new();
+            return app.capture_ui_screens(std::path::Path::new(&dir));
+        }
+    }
+
+    let options = Options {
+        title: "Aniwatch".into(),
+        size: (1360.0, 860.0),
+        min_size: (960.0, 640.0),
+        vsync: true,
+        low_power: false,
+        title_bar_follows_theme: true,
+        ..Default::default()
+    };
+
+    run(options, AniwatchApp::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::build_log_targets;
+
+    #[test]
+    fn default_filter_silences_gpu_and_naga_info() {
+        let targets = build_log_targets(None);
+        assert!(!targets.would_enable("wgpu_core::device", &Level::INFO));
+        assert!(targets.would_enable("wgpu_core::device", &Level::WARN));
+        assert!(!targets.would_enable("naga::front::wgsl", &Level::INFO));
+        assert!(targets.would_enable("naga::front::wgsl", &Level::WARN));
+        assert!(targets.would_enable("aniwatch_desktop::views::player", &Level::INFO));
+    }
+
+    #[test]
+    fn explicit_rust_log_directives_and_log_bridging() {
+        let targets = build_log_targets(Some("aniwatch_desktop=debug,wgpu=warn"));
+        assert!(targets.would_enable("aniwatch_desktop::player", &Level::DEBUG));
+        assert!(!targets.would_enable("wgpu::backend", &Level::INFO));
+        assert!(targets.would_enable("wgpu::backend", &Level::WARN));
+        assert!(targets.would_enable("log", &Level::DEBUG));
+
+        let wgpu_info = build_log_targets(Some("wgpu=info"));
+        assert!(wgpu_info.would_enable("wgpu::backend", &Level::INFO));
+        assert!(wgpu_info.would_enable("log", &Level::INFO));
+    }
+
+    #[test]
+    fn invalid_rust_log_falls_back_to_default() {
+        let targets = build_log_targets(Some("not=a=valid=level"));
+        assert!(!targets.would_enable("naga::front::wgsl", &Level::INFO));
+        assert!(targets.would_enable("aniwatch_desktop", &Level::INFO));
+    }
 }

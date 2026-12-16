@@ -5,7 +5,13 @@ pub mod error;
 pub mod events;
 pub mod images;
 
-pub use core::{recv_event_timeout, AppCore, CoreConfig, CoreHandle};
+#[doc(hidden)]
+pub use core::merge_watch_positions;
+pub use core::{
+    recv_event_timeout, resolve_continue_episode, AppCore, ContinueEpisodeTarget, CoreConfig,
+    CoreHandle,
+};
+pub use aniwatch_net::HlsProxySession;
 pub use error::CoreError;
 pub use events::{CoreCommand, CoreEvent, ImageTarget, PrefetchTarget};
-pub use images::ImagePipeline;
+pub use images::{synthetic_image_media_id, ImagePipeline};
