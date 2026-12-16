@@ -11,17 +11,17 @@
 ### Главная (тёмная и светлая темы)
 | Тёмная тема | Светлая тема |
 |---|---|
-| ![Главная — тёмная тема](docs/screenshots/home-dark.png) | ![Главная — светлая тема](docs/screenshots/home-light.png) |
+| ![Главная — тёмная тема](.github/screenshots/home-dark.png) | ![Главная — светлая тема](.github/screenshots/home-light.png) |
 
 ### Каталог и карточка тайтла
 | Каталог и фильтры | Страница тайтла |
 |---|---|
-| ![Каталог](docs/screenshots/catalog.png) | ![Страница тайтла](docs/screenshots/detail.png) |
+| ![Каталог](.github/screenshots/catalog.png) | ![Страница тайтла](.github/screenshots/detail.png) |
 
 ### Библиотека и календарь онгоингов
 | Библиотека (история просмотра) | Календарь выхода серий |
 |---|---|
-| ![Библиотека](docs/screenshots/library.png) | ![Календарь](docs/screenshots/calendar.png) |
+| ![Библиотека](.github/screenshots/library.png) | ![Календарь](.github/screenshots/calendar.png) |
 
 ---
 
@@ -109,7 +109,6 @@ cargo test --workspace
 | `android/` | Android-приложение на Kotlin + Jetpack Compose + Media3 |
 | `vendor/rust-glass` | Локально пропатченная версия UI-фреймворка `rust-glass` |
 | `scripts/` | Скрипты проверок, сборки FFI, установки шейдеров и конвертации моделей |
-| `docs/` | Архитектурные заметки и правила производительности |
 
 ---
 

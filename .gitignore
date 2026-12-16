@@ -1,12 +1,13 @@
 # Reference project (read-only domain reference, never commit)
 Animori/
 
-# Local AI agent instructions, plans & skills
+# Local AI agent instructions, plans, skills & internal docs
 .agent/
 .agents/
 AGENTS.md
 NAVIGATION.md
 PLAN.md
+docs/
 
 # Rust build artifacts
 target/
