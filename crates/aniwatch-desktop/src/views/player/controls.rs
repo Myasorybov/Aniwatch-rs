@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
+use aniwatch_types::PlayerUpscaleMode;
 use rust_glass::context::{Cursor, Order};
 use rust_glass::prelude::*;
 use rust_glass::widgets::popup::tooltip;
 
-use crate::player::PlayerState;
+use crate::player::{PlayerState, effective_upscale_mode, upscale_mode_label};
 use crate::runtime::CoreBridge;
 use crate::theme::{ApplePalette, AppleType, truncate_text};
 
@@ -617,7 +618,7 @@ pub(super) fn draw_player_hud(
             Color::white(0.90),
         );
 
-        // Right-aligned group: Mute + Volume bar + Speed
+        // Right-aligned group: Upscale + Mute + Volume bar + Speed
         let spd_label = fmt_speed(speed_x100);
         let spd_w = (ui.layout_text(&spd_label, &AppleType::caption_strong()).size.x + 20.0).max(44.0);
         let spd_r = Rect::from_center_size(
@@ -629,9 +630,29 @@ pub(super) fn draw_player_hud(
             view.reveal_hud();
         }
 
+        let active_upscale = effective_upscale_mode(view.preferred_upscale);
+        let up_label = upscale_mode_label(active_upscale);
+        let up_w = (ui.layout_text(up_label, &AppleType::caption_strong()).size.x + 20.0).max(56.0);
+        let up_r = Rect::from_center_size(
+            vec2(spd_r.min.x - 8.0 - up_w * 0.5, cy),
+            vec2(up_w, 28.0),
+        );
+        if hud_pill_btn(
+            &mut ui,
+            "upscale",
+            up_r,
+            None,
+            up_label,
+            active_upscale != PlayerUpscaleMode::Off,
+            pal.accent,
+        ) {
+            view.cycle_upscale(bridge);
+            view.reveal_hud();
+        }
+
         let vol_w = 76.0;
         let vol_hit = Rect::from_center_size(
-            vec2(spd_r.min.x - 14.0 - vol_w * 0.5, cy),
+            vec2(up_r.min.x - 14.0 - vol_w * 0.5, cy),
             vec2(vol_w, 24.0),
         );
         let vol_id = ui.make_id("vol-bar");

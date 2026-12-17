@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 
 use crate::error::StoreError;
 
-use super::SqliteStore;
+use super::{prepare_id_query, SqliteStore, ID_BATCH_SIZE};
 
 /// Summary counts and build timestamp for the locally indexed `animori-data` tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,14 +151,14 @@ impl SqliteStore {
             return Ok(out);
         }
         let conn = self.conn.lock();
-        for chunk in mal_ids.chunks(64) {
-            let placeholders = make_placeholders(chunk.len());
-            let sql = format!(
-                "SELECT mal_id, anilist_id FROM dataset_mal_map WHERE mal_id IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let params_vec: Vec<i64> = chunk.iter().map(|m| i64::from(m.get())).collect();
-            let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+        for chunk in mal_ids.chunks(ID_BATCH_SIZE) {
+            let mut stmt = prepare_id_query(
+                &conn,
+                "SELECT mal_id, anilist_id FROM dataset_mal_map WHERE mal_id",
+                chunk.len(),
+            )?;
+            let ids = chunk.iter().map(|m| m.get());
+            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
             while let Some(row) = rows.next()? {
                 let mal_raw: i64 = row.get(0)?;
                 let ani_raw: i64 = row.get(1)?;
@@ -190,12 +190,12 @@ impl SqliteStore {
         let conn = self.conn.lock();
         if !missing_anilist.is_empty() {
             let mut resolved_mal: HashMap<u32, MalId> = HashMap::with_capacity(missing_anilist.len());
-            for chunk in missing_anilist.chunks(64) {
-                let placeholders = make_placeholders(chunk.len());
-                let sql = format!(
-                    "SELECT anilist_id, mal_id FROM dataset_mal_map WHERE anilist_id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
+            for chunk in missing_anilist.chunks(ID_BATCH_SIZE) {
+                let mut stmt = prepare_id_query(
+                    &conn,
+                    "SELECT anilist_id, mal_id FROM dataset_mal_map WHERE anilist_id",
+                    chunk.len(),
+                )?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
                 while let Some(row) = rows.next()? {
                     let ani_raw: i64 = row.get(0)?;
@@ -224,12 +224,12 @@ impl SqliteStore {
         }
         if !needed_mal.is_empty() {
             let mut ru_by_mal: HashMap<u32, SmolStr> = HashMap::with_capacity(needed_mal.len());
-            for chunk in needed_mal.chunks(64) {
-                let placeholders = make_placeholders(chunk.len());
-                let sql = format!(
-                    "SELECT mal_id, ru_title FROM dataset_titles WHERE mal_id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
+            for chunk in needed_mal.chunks(ID_BATCH_SIZE) {
+                let mut stmt = prepare_id_query(
+                    &conn,
+                    "SELECT mal_id, ru_title FROM dataset_titles WHERE mal_id",
+                    chunk.len(),
+                )?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
                 while let Some(row) = rows.next()? {
                     let mal_raw: i64 = row.get(0)?;
@@ -275,15 +275,15 @@ impl SqliteStore {
 
         let conn = self.conn.lock();
         let mut ru_by_ani: HashMap<u32, SmolStr> = HashMap::with_capacity(needed_ids.len());
-        for chunk in needed_ids.chunks(64) {
-            let placeholders = make_placeholders(chunk.len());
-            let sql = format!(
+        for chunk in needed_ids.chunks(ID_BATCH_SIZE) {
+            let mut stmt = prepare_id_query(
+                &conn,
                 "SELECT dm.anilist_id, dt.ru_title
                  FROM dataset_mal_map dm
                  JOIN dataset_titles dt ON dt.mal_id = dm.mal_id
-                 WHERE dm.anilist_id IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
+                 WHERE dm.anilist_id",
+                chunk.len(),
+            )?;
             let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 let ani_raw: i64 = row.get(0)?;
@@ -304,15 +304,4 @@ impl SqliteStore {
         }
         Ok(())
     }
-}
-
-fn make_placeholders(count: usize) -> String {
-    let mut s = String::with_capacity(count.saturating_mul(2));
-    for i in 0..count {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('?');
-    }
-    s
 }

@@ -108,7 +108,6 @@ pub struct AniwatchApp {
     pub(super) cache: L1ImageCache,
     nav: Navigation,
     pub(super) theme_skin: ThemeSkin,
-    pub(super) enable_ncnn_upscale: bool,
     pub(super) censorship_enabled: bool,
     pub(super) net_health: NetHealth,
     pub(super) active_downloads: usize,
@@ -165,7 +164,6 @@ impl AniwatchApp {
             cache: L1ImageCache::with_defaults(),
             nav: Navigation::new(),
             theme_skin,
-            enable_ncnn_upscale: saved_settings.enable_ncnn_upscale,
             censorship_enabled,
             net_health,
             active_downloads: 0,
@@ -182,8 +180,7 @@ impl AniwatchApp {
 
     pub(super) fn open_detail(&mut self, id: MediaId) {
         self.nav.open(NavSection::Detail);
-        self.detail
-            .open(id, &self.bridge, &mut self.cache, self.enable_ncnn_upscale);
+        self.detail.open(id, &self.bridge, &mut self.cache);
     }
 
     fn cycle_theme(&mut self, ctx: &mut Context) {
@@ -410,7 +407,6 @@ impl App for AniwatchApp {
         if !matches!(active, NavSection::Calendar | NavSection::Detail) {
             self.calendar.cancel_active_requests();
         }
-        let upscale = self.enable_ncnn_upscale;
         let mut next_open_detail: Option<MediaId> = None;
         let mut next_open_genre: Option<smol_str::SmolStr> = None;
         let mut next_open_studio: Option<smol_str::SmolStr> = None;
@@ -426,26 +422,16 @@ impl App for AniwatchApp {
         region(ctx, "main-content", content, |ui| {
             ui.clip = content;
             match active {
-                NavSection::Home => {
-                    match self
-                        .home
-                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
-                    {
-                        HomeAction::None => {}
-                        HomeAction::OpenDetail(id) => next_open_detail = Some(id),
-                        HomeAction::QuickNav(sort) => next_quick_nav = Some(sort),
-                    }
-                }
+                NavSection::Home => match self.home.show(ui, &self.bridge, &mut self.cache, pal) {
+                    HomeAction::None => {}
+                    HomeAction::OpenDetail(id) => next_open_detail = Some(id),
+                    HomeAction::QuickNav(sort) => next_quick_nav = Some(sort),
+                },
                 NavSection::Catalog => {
-                    next_open_detail =
-                        self.catalog
-                            .show(ui, &self.bridge, &mut self.cache, pal, upscale);
+                    next_open_detail = self.catalog.show(ui, &self.bridge, &mut self.cache, pal);
                 }
                 NavSection::Library => {
-                    match self
-                        .library
-                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
-                    {
+                    match self.library.show(ui, &self.bridge, &mut self.cache, pal) {
                         LibraryAction::None => {}
                         LibraryAction::OpenCatalog => self.nav.open(NavSection::Catalog),
                         LibraryAction::OpenDetail(id) => next_open_detail = Some(id),
@@ -453,15 +439,10 @@ impl App for AniwatchApp {
                     }
                 }
                 NavSection::Calendar => {
-                    next_open_detail =
-                        self.calendar
-                            .show(ui, &self.bridge, &mut self.cache, pal, upscale);
+                    next_open_detail = self.calendar.show(ui, &self.bridge, &mut self.cache, pal);
                 }
                 NavSection::Detail => {
-                    match self
-                        .detail
-                        .show(ui, &self.bridge, &mut self.cache, pal, upscale)
-                    {
+                    match self.detail.show(ui, &self.bridge, &mut self.cache, pal) {
                         DetailAction::None => {}
                         DetailAction::OpenDetail(id) => next_open_detail = Some(id),
                         DetailAction::OpenGenre(genre) => next_open_genre = Some(genre),

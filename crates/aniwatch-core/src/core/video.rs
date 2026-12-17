@@ -653,6 +653,10 @@ pub fn resolve_continue_episode(
         })
 }
 
+pub(super) fn episode_watched(position_sec: u32, duration_sec: u32) -> bool {
+    duration_sec > 60 && u64::from(position_sec) * 100 >= u64::from(duration_sec) * 85
+}
+
 #[doc(hidden)]
 pub fn merge_watch_positions(episodes: &mut EpisodeTable, positions: &[WatchPosition]) {
     if episodes.is_empty() || positions.is_empty() {
@@ -666,8 +670,7 @@ pub fn merge_watch_positions(episodes: &mut EpisodeTable, positions: &[WatchPosi
         if let Some(&(position_sec, duration_sec)) = pos_map.get(&ep_num) {
             episodes.position_sec[idx] = position_sec;
             episodes.duration_sec[idx] = duration_sec;
-            episodes.watched[idx] =
-                duration_sec > 60 && u64::from(position_sec) * 100 >= u64::from(duration_sec) * 85;
+            episodes.watched[idx] = episode_watched(position_sec, duration_sec);
         }
     }
 }
@@ -690,19 +693,12 @@ impl CoreHandle {
         })
         .await??;
 
-        match lookup {
-            aniwatch_store::CacheLookup::Fresh(themes) => {
-                self.0.emit(CoreEvent::ThemesLoaded {
-                    media_id,
-                    themes: Box::new(themes.clone()),
-                });
-                return Ok(themes);
-            }
-            aniwatch_store::CacheLookup::Stale(themes) => {
-                self.0.emit(CoreEvent::ThemesLoaded {
-                    media_id,
-                    themes: Box::new(themes.clone()),
-                });
+        if let Some((themes, stale)) = lookup.into_hit() {
+            self.0.emit(CoreEvent::ThemesLoaded {
+                media_id,
+                themes: Box::new(themes.clone()),
+            });
+            if stale {
                 let bg = self.clone();
                 tokio::spawn(async move {
                     let cancel = CancellationToken::new();
@@ -719,9 +715,8 @@ impl CoreHandle {
                         });
                     }
                 });
-                return Ok(themes);
             }
-            aniwatch_store::CacheLookup::Miss => {}
+            return Ok(themes);
         }
 
         let cancel = CancellationToken::new();

@@ -10,6 +10,14 @@ use crate::error::StoreError;
 
 use super::SqliteStore;
 
+const UPSERT_MEDIA_CARD: &str =
+    "INSERT INTO media_cards (media_id, mal_id, payload_blob, updated_at_ms)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(media_id) DO UPDATE SET
+         mal_id = excluded.mal_id,
+         payload_blob = excluded.payload_blob,
+         updated_at_ms = excluded.updated_at_ms";
+
 /// Zero-copy borrowed serialization mirror of `aniwatch_types::MediaCard`.
 /// Field order MUST stay identical to `MediaCard` for `postcard` wire parity.
 #[derive(Serialize)]
@@ -36,14 +44,7 @@ impl SqliteStore {
         let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
 
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "INSERT INTO media_cards (media_id, mal_id, payload_blob, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(media_id) DO UPDATE SET
-                 mal_id = excluded.mal_id,
-                 payload_blob = excluded.payload_blob,
-                 updated_at_ms = excluded.updated_at_ms",
-        )?;
+        let mut stmt = conn.prepare_cached(UPSERT_MEDIA_CARD)?;
         stmt.execute(params![media_id, mal_id, blob, now_i64])?;
         Ok(())
     }
@@ -148,14 +149,7 @@ impl SqliteStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO media_cards (media_id, mal_id, payload_blob, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(media_id) DO UPDATE SET
-                     mal_id = excluded.mal_id,
-                     payload_blob = excluded.payload_blob,
-                     updated_at_ms = excluded.updated_at_ms",
-            )?;
+            let mut stmt = tx.prepare_cached(UPSERT_MEDIA_CARD)?;
             for i in 0..table.len() {
                 let Some(card) = table.get(i) else {
                     continue;

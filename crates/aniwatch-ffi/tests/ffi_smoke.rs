@@ -1,7 +1,7 @@
 use aniwatch_ffi::{
     install_panic_hook, AniwatchClient, FfiDownloadEpisodeRequest, FfiDownloadStatus, FfiEvent,
-    FfiImageVariant, FfiProxyMode, FfiThemeSkin, FfiVideoQuality, FfiVideoSourceKind,
-    FfiWatchStatus,
+    FfiImageVariant, FfiPlayerUpscaleMode, FfiProxyMode, FfiThemeSkin, FfiVideoQuality,
+    FfiVideoSourceKind, FfiWatchStatus,
 };
 use tempfile::tempdir;
 
@@ -55,6 +55,14 @@ fn ffi_client_boots_persists_collection_and_streams_events() {
 }
 
 #[test]
+fn desktop_amd_video_sr_maps_to_mobile_gpu_quality() {
+    assert_eq!(
+        FfiPlayerUpscaleMode::from(aniwatch_types::PlayerUpscaleMode::AmdVideoSr),
+        FfiPlayerUpscaleMode::HighQuality
+    );
+}
+
+#[test]
 fn ffi_settings_proxy_dataset_and_downloads_roundtrip() {
     install_panic_hook();
     let dir = tempdir().unwrap();
@@ -70,10 +78,12 @@ fn ffi_settings_proxy_dataset_and_downloads_roundtrip() {
     let mut settings = client.get_settings().unwrap();
     settings.theme_skin = FfiThemeSkin::Light;
     settings.prefer_russian_titles = false;
+    settings.player_upscale = FfiPlayerUpscaleMode::Anime4kQuality;
     client.update_settings(settings).unwrap();
     let updated = client.get_settings().unwrap();
     assert_eq!(updated.theme_skin, FfiThemeSkin::Light);
     assert!(!updated.prefer_russian_titles);
+    assert_eq!(updated.player_upscale, FfiPlayerUpscaleMode::Anime4kQuality);
 
     let stats = client.dataset_stats().unwrap();
     assert_eq!(stats.titles_count, 0);

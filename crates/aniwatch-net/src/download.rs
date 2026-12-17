@@ -12,15 +12,12 @@ const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
 const DOWNLOAD_BUF_BYTES: usize = 256 * 1024;
 
-fn part_path_for(dest: &Path) -> PathBuf {
+/// Temporary file shared by download, cancellation and cleanup paths.
+#[must_use]
+pub fn part_path_for(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".part");
     PathBuf::from(os)
-}
-
-fn is_hls_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.to_ascii_lowercase().ends_with(".m3u8")
 }
 
 /// Pure-Rust fallback downloader supporting direct media URLs and HLS (`.m3u8`) playlists.
@@ -38,7 +35,7 @@ where
     if net.https_only() {
         let _ = validate_stream_url(url)?;
     }
-    if is_hls_url(url) {
+    if crate::is_hls_playlist_url(url) {
         download_hls_playlist(net, url, referer, dest, cancel, &mut on_progress).await
     } else {
         download_direct_file(net, url, referer, dest, cancel, &mut on_progress).await

@@ -26,10 +26,10 @@ fn make_sample_jpeg(width: u32, height: u32) -> Vec<u8> {
 fn simd_decode_and_resize_within_120fps_frame_budget() {
     let jpeg = make_sample_jpeg(460, 650);
     // Warm up thread-local fast_image_resize Resizer.
-    let _ = decode_and_resize_to_rgba(&jpeg, 220, 310, None).unwrap();
+    let _ = decode_and_resize_to_rgba(&jpeg, 220, 310).unwrap();
 
     let started = Instant::now();
-    let decoded = decode_and_resize_to_rgba(&jpeg, 220, 310, None).unwrap();
+    let decoded = decode_and_resize_to_rgba(&jpeg, 220, 310).unwrap();
     let elapsed = started.elapsed();
 
     assert!(decoded.width > 0 && decoded.width <= 220);
@@ -110,7 +110,6 @@ fn l1_image_cache_budget_bounds_memory_under_heavy_scroll() {
             },
             target_width: 220,
             target_height: 310,
-            upscaled: false,
         };
         let _ = tracker.record_insert(key, poster_bytes);
         assert!(tracker.total_bytes() <= max_bytes);

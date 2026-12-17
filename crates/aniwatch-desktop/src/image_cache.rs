@@ -3,15 +3,15 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 pub use aniwatch_core::synthetic_image_media_id;
-use aniwatch_types::ImageKey;
+use aniwatch_types::{ImageKey, ImageVariant, MediaId, SafeImageUrl};
 use fast_image_resize::images::Image as FirImage;
-use fast_image_resize::{FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fast_image_resize::{
+    FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+};
 use rust_glass::{Context, ImageId};
-use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
-
-use crate::upscaler::NcnnUpscaler;
+use zune_jpeg::JpegDecoder;
 
 /// Default L1 decoded RGBA `ImageId` memory budget (192 MiB).
 pub const DEFAULT_L1_IMAGE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
@@ -27,7 +27,33 @@ pub struct DecodedImageKey {
     pub key: ImageKey,
     pub target_width: u16,
     pub target_height: u16,
-    pub upscaled: bool,
+}
+
+impl DecodedImageKey {
+    pub(crate) fn new(
+        media_id: MediaId,
+        variant: ImageVariant,
+        target_width: u16,
+        target_height: u16,
+    ) -> Self {
+        Self {
+            key: ImageKey {
+                id: aniwatch_types::ImageId::new(media_id.as_nonzero()),
+                variant,
+            },
+            target_width,
+            target_height,
+        }
+    }
+
+    pub(crate) fn thumbnail(id: MediaId) -> Self {
+        Self::new(id, ImageVariant::Thumb, 112, 156)
+    }
+
+    pub(crate) fn banner(url: &SafeImageUrl) -> Self {
+        let id = synthetic_image_media_id(url.as_str());
+        Self::new(id, ImageVariant::Banner, 2560, 1440)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,27 +191,19 @@ impl<V> LruCore<V> {
         self.link_front(idx);
     }
 
-    fn touch(&mut self, key: &DecodedImageKey) -> bool {
-        let Some(&idx) = self.map.get(key) else {
-            return false;
-        };
-        self.move_to_front(idx);
-        true
-    }
-
     fn get_and_touch(&mut self, key: &DecodedImageKey) -> Option<&V> {
         let &idx = self.map.get(key)?;
         self.move_to_front(idx);
         self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
-    fn remove_idx(&mut self, idx: usize) -> Option<(DecodedImageKey, V, usize)> {
+    fn remove_idx(&mut self, idx: usize) -> Option<(DecodedImageKey, V)> {
         self.unlink(idx);
         let node = self.nodes[idx].take()?;
         self.free.push(idx);
         self.map.remove(&node.key);
         self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
-        Some((node.key, node.value, node.bytes))
+        Some((node.key, node.value))
     }
 
     fn insert(
@@ -193,43 +211,38 @@ impl<V> LruCore<V> {
         key: DecodedImageKey,
         value: V,
         bytes: usize,
-        replaced: &mut Option<V>,
         mut on_evict: impl FnMut(DecodedImageKey, V),
-    ) {
-        if let Some(&idx) = self.map.get(&key) {
-            let old_bytes = self.nodes[idx].as_ref().map_or(0, |n| n.bytes);
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes).saturating_add(bytes);
-            if let Some(node) = self.nodes[idx].as_mut() {
-                let prev = std::mem::replace(&mut node.value, value);
-                *replaced = Some(prev);
-                node.bytes = bytes;
-            }
+    ) -> Option<V> {
+        let replaced = if let Some(&idx) = self.map.get(&key) {
+            let node = self.nodes[idx].as_mut().expect("valid LRU node");
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(node.bytes)
+                .saturating_add(bytes);
+            node.bytes = bytes;
+            let old = std::mem::replace(&mut node.value, value);
             self.move_to_front(idx);
+            Some(old)
         } else {
+            let node = Some(LruNode {
+                key,
+                value,
+                bytes,
+                prev: None,
+                next: None,
+            });
             let idx = if let Some(slot) = self.free.pop() {
-                self.nodes[slot] = Some(LruNode {
-                    key,
-                    value,
-                    bytes,
-                    prev: None,
-                    next: None,
-                });
+                self.nodes[slot] = node;
                 slot
             } else {
-                let slot = self.nodes.len();
-                self.nodes.push(Some(LruNode {
-                    key,
-                    value,
-                    bytes,
-                    prev: None,
-                    next: None,
-                }));
-                slot
+                self.nodes.push(node);
+                self.nodes.len() - 1
             };
             self.map.insert(key, idx);
             self.total_bytes = self.total_bytes.saturating_add(bytes);
             self.link_front(idx);
-        }
+            None
+        };
 
         while (self.total_bytes > self.max_bytes || self.map.len() > self.max_entries)
             && !self.map.is_empty()
@@ -237,19 +250,18 @@ impl<V> LruCore<V> {
             let Some(victim_idx) = self.tail else {
                 break;
             };
-            if let Some((v_key, v_val, _)) = self.remove_idx(victim_idx) {
+            if let Some((v_key, v_val)) = self.remove_idx(victim_idx) {
                 on_evict(v_key, v_val);
             } else {
                 break;
             }
         }
+        replaced
     }
 
     fn drain_all(&mut self, mut on_drop: impl FnMut(DecodedImageKey, V)) {
-        for slot in self.nodes.iter_mut() {
-            if let Some(node) = slot.take() {
-                on_drop(node.key, node.value);
-            }
+        for node in self.nodes.drain(..).flatten() {
+            on_drop(node.key, node.value);
         }
         self.map.clear();
         self.free.clear();
@@ -289,13 +301,12 @@ impl L1BudgetTracker {
     }
 
     pub fn touch(&mut self, key: &DecodedImageKey) -> bool {
-        self.lru.touch(key)
+        self.lru.get_and_touch(key).is_some()
     }
 
     pub fn record_insert(&mut self, key: DecodedImageKey, bytes: usize) -> Vec<DecodedImageKey> {
         let mut evicted = Vec::new();
-        let mut replaced = None;
-        self.lru.insert(key, (), bytes, &mut replaced, |k, ()| {
+        self.lru.insert(key, (), bytes, |k, ()| {
             evicted.push(k);
         });
         evicted
@@ -348,8 +359,7 @@ impl L1ImageCache {
         let bytes = img.rgba.len();
         let image_id = ctx.add_image(width, height, img.rgba);
 
-        let mut replaced = None;
-        self.lru.insert(
+        let replaced = self.lru.insert(
             key,
             CacheEntry {
                 image_id,
@@ -357,7 +367,6 @@ impl L1ImageCache {
                 height,
             },
             bytes,
-            &mut replaced,
             |_, victim| ctx.remove_image(victim.image_id),
         );
         if let Some(old) = replaced {
@@ -374,30 +383,15 @@ impl L1ImageCache {
 }
 
 /// Decodes compressed image bytes off-thread via SIMD `zune-jpeg` (direct RGBA)
-/// or `image` fallback, optionally runs 2x NCNN upscaling, and SIMD-resizes via
-/// `fast_image_resize` into packed RGBA8.
+/// or `image` fallback. Downscales oversized images while preserving aspect ratio.
 pub fn decode_and_resize_to_rgba(
     raw_bytes: &[u8],
     target_w: u32,
     target_h: u32,
-    upscaler: Option<&NcnnUpscaler>,
 ) -> Result<DecodedRgbaImage, ImageDecodeError> {
     let (mut rgba, mut src_w, mut src_h) = decode_to_rgba(raw_bytes)?;
     if src_w == 0 || src_h == 0 {
         return Err(ImageDecodeError::EmptyDimensions);
-    }
-
-    if let Some(up) = upscaler {
-        let needs_upscale = (target_w > 0 && src_w < target_w)
-            || (target_h > 0 && src_h < target_h)
-            || ((target_w == 0 || target_w > 180) && src_w <= 360);
-        if src_w <= 1400 && src_h <= 1400 && needs_upscale {
-            if let Some((up_buf, up_w, up_h)) = up.upscale_rgba_2x(&rgba, src_w, src_h) {
-                rgba = up_buf;
-                src_w = up_w;
-                src_h = up_h;
-            }
-        }
     }
 
     if target_w > 0 && target_h > 0 && (src_w > target_w || src_h > target_h) {
@@ -475,7 +469,37 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage};
 
     use super::*;
-    use crate::upscaler::UpscalerStatus;
+
+    #[test]
+    fn replacing_lru_entry_updates_budget_without_eviction() {
+        let mut lru = LruCore::new(1024 * 1024, 8);
+        let key = DecodedImageKey::thumbnail(MediaId::try_from(9u32).unwrap());
+        let mut evicted = Vec::new();
+        assert_eq!(lru.insert(key, 1, 200, |_, v| evicted.push(v)), None);
+        assert_eq!(lru.insert(key, 2, 80, |_, v| evicted.push(v)), Some(1));
+        assert!(evicted.is_empty());
+        assert_eq!(lru.total_bytes, 80);
+        assert_eq!(lru.get_and_touch(&key), Some(&2));
+    }
+
+    #[test]
+    fn clearing_lru_reuses_slots_and_drops_each_live_image_once() {
+        let mut lru = LruCore::new(1024 * 1024, 8);
+        for _ in 0..10 {
+            let mut dropped = Vec::new();
+            for id in 1..=12_u32 {
+                let key = DecodedImageKey::thumbnail(MediaId::try_from(id).unwrap());
+                lru.insert(key, id, 100, |_, value| dropped.push(value));
+            }
+            assert_eq!(lru.len(), 8);
+            assert!(lru.nodes.len() <= 9);
+            lru.drain_all(|_, value| dropped.push(value));
+            dropped.sort_unstable();
+            assert_eq!(dropped, (1..=12).collect::<Vec<_>>());
+            assert!(lru.nodes.is_empty());
+            assert_eq!(lru.total_bytes, 0);
+        }
+    }
 
     #[test]
     fn decode_and_resize_produces_bounded_rgba_image() {
@@ -487,8 +511,7 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .expect("encode png");
 
-        let decoded =
-            decode_and_resize_to_rgba(&png_bytes, 180, 260, None).expect("decode png");
+        let decoded = decode_and_resize_to_rgba(&png_bytes, 180, 260).expect("decode png");
         assert!(decoded.width <= 180);
         assert!(decoded.height <= 260);
         assert!(decoded.width > 0 && decoded.height > 0);
@@ -505,34 +528,19 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut jpg_bytes), ImageFormat::Jpeg)
             .expect("encode jpeg");
 
-        let decoded =
-            decode_and_resize_to_rgba(&jpg_bytes, 172, 248, None).expect("decode jpeg");
+        let decoded = decode_and_resize_to_rgba(&jpg_bytes, 172, 248).expect("decode jpeg");
         assert!(decoded.width <= 172);
         assert!(decoded.height <= 248);
         assert!(decoded.width > 0 && decoded.height > 0);
     }
 
     #[test]
-    fn ncnn_upscaler_2x_inference_when_model_present() {
-        let upscaler = NcnnUpscaler::new();
-        if upscaler.status() == UpscalerStatus::Unavailable {
-            return;
-        }
-        let w = 64u32;
-        let h = 64u32;
-        let mut src_rgba = vec![0u8; (w * h * 4) as usize];
-        for (i, px) in src_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[0] = ((i * 3) % 255) as u8;
-            px[1] = ((i * 5) % 255) as u8;
-            px[2] = ((i * 7) % 255) as u8;
-            px[3] = 255;
-        }
-        let (out, ow, oh) = upscaler
-            .upscale_rgba_2x(&src_rgba, w, h)
-            .expect("ncnn 2x upscale");
-        assert_eq!(ow, w * 2);
-        assert_eq!(oh, h * 2);
-        assert_eq!(out.len(), (ow * oh * 4) as usize);
-        assert!(out.iter().any(|&b| b != 0));
+    fn small_images_keep_their_original_pixels() {
+        let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([90, 60, 30, 128]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let decoded = decode_and_resize_to_rgba(png.get_ref(), 520, 756).unwrap();
+        assert_eq!((decoded.width, decoded.height), img.dimensions());
+        assert_eq!(decoded.rgba, img.into_raw());
     }
 }

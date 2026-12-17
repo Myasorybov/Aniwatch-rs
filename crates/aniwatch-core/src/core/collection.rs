@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use aniwatch_types::soa::CollectionTable;
 use aniwatch_types::video::WatchPosition;
-use aniwatch_types::{
-    CollectionEntry, EpisodeNumber, MediaId, OAuthProvider, WatchStatus,
-};
+use aniwatch_types::{CollectionEntry, EpisodeNumber, MediaId, OAuthProvider, WatchStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
@@ -31,14 +29,10 @@ impl CoreHandle {
             updated_at_ms: now_ms,
         })?;
 
-        let watched = duration_sec > 60
-            && u64::from(position_sec) * 100 >= u64::from(duration_sec) * 85;
-        if watched {
+        if super::video::episode_watched(position_sec, duration_sec) {
             let existing = self.0.db.get_collection_entry(media_id)?;
             let ep_num = episode.get();
-            let should_advance = existing
-                .as_ref()
-                .is_none_or(|e| ep_num > e.progress);
+            let should_advance = existing.as_ref().is_none_or(|e| ep_num > e.progress);
             if should_advance {
                 let entry = CollectionEntry {
                     media_id,
@@ -67,8 +61,7 @@ impl CoreHandle {
     pub fn upsert_collection(&self, entry: &CollectionEntry) -> Result<(), CoreError> {
         self.0.db.upsert_collection(entry)?;
         let table = self.0.db.load_collection_table()?;
-        self.0
-            .emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
         self.spawn_background_push(entry.clone());
         Ok(())
     }
@@ -135,8 +128,7 @@ impl CoreHandle {
     pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, CoreError> {
         let deleted = self.0.db.delete_collection(media_id)?;
         let table = self.0.db.load_collection_table()?;
-        self.0
-            .emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
         Ok(deleted)
     }
 

@@ -16,7 +16,6 @@ mod lists;
 mod stats;
 
 pub use downloads::make_offline_request;
-use downloads::DownloadAction;
 
 const LIBRARY_TABS: [&str; 4] = ["История", "Списки", "Загрузки", "Статистика"];
 const TAB_HISTORY: usize = 0;
@@ -129,29 +128,11 @@ impl LibraryView {
         let Some(ref table) = self.collection else {
             return;
         };
-        self.cached_rows
-            .extend((0..table.len()).filter(|&i| table.statuses[i] == self.active_status));
+        table.filter_by_status_into(Some(self.active_status), &mut self.cached_rows);
         if self.sort_by_title {
             let prefer_russian = self.prefer_russian;
-            self.cached_rows.sort_by(|&a, &b| {
-                let ta = if prefer_russian {
-                    table.russian_titles[a]
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(table.titles[a].as_str())
-                } else {
-                    table.titles[a].as_str()
-                };
-                let tb = if prefer_russian {
-                    table.russian_titles[b]
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(table.titles[b].as_str())
-                } else {
-                    table.titles[b].as_str()
-                };
-                ta.cmp(tb)
-            });
+            let title = |idx| table.get(idx).map(|row| row.display_title(prefer_russian));
+            self.cached_rows.sort_by(|&a, &b| title(a).cmp(&title(b)));
         } else {
             self.cached_rows
                 .sort_by(|&a, &b| table.updated_at_ms[b].cmp(&table.updated_at_ms[a]));
@@ -176,7 +157,6 @@ impl LibraryView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> LibraryAction {
         let mut action = LibraryAction::None;
 
@@ -196,25 +176,19 @@ impl LibraryView {
                     match self.active_tab {
                         TAB_HISTORY => {
                             if let Some(id) =
-                                history::draw_history_tab(self, ui, bridge, cache, pal, upscale)
+                                history::draw_history_tab(self, ui, bridge, cache, pal)
                             {
                                 action = LibraryAction::OpenDetail(id);
                             }
                         }
                         TAB_LISTS => {
-                            action = lists::draw_lists_tab(self, ui, bridge, cache, pal, upscale);
+                            action = lists::draw_lists_tab(self, ui, bridge, cache, pal);
                         }
-                        TAB_DOWNLOADS => match downloads::draw_downloads_tab(
-                            self, ui, bridge, cache, pal, upscale,
-                        ) {
-                            DownloadAction::None => {}
-                            DownloadAction::OpenDetail(id) => {
-                                action = LibraryAction::OpenDetail(id)
-                            }
-                            DownloadAction::PlayOffline(req) => {
-                                action = LibraryAction::PlayOffline(req);
-                            }
-                        },
+                        TAB_DOWNLOADS => {
+                            action = downloads::draw_downloads_tab(
+                                self, ui, bridge, cache, pal,
+                            );
+                        }
                         _ => stats::draw_stats_tab(self, ui, pal),
                     }
                 });

@@ -37,8 +37,8 @@ android {
         applicationId = "dev.aniwatch"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-beta"
+        versionCode = 2
+        versionName = "0.1.1-beta"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -94,9 +94,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("net.java.dev.jna:jna:5.15.0@aar")
 
-    // Native Media3 (ExoPlayer) video slot
+    // Native Media3 (ExoPlayer) video slot + GPU video upscaling shaders
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-effect:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
 

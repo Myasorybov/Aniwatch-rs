@@ -4,5 +4,4 @@ pub mod image_cache;
 pub mod player;
 pub mod runtime;
 pub mod theme;
-pub mod upscaler;
 pub mod views;

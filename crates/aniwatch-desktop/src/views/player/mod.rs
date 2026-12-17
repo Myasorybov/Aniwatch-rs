@@ -342,10 +342,29 @@ impl PlayerView {
         bridge.set_speed(next);
     }
 
+    pub(super) fn cycle_upscale(&mut self, bridge: &CoreBridge) {
+        let modes = crate::player::available_upscale_modes();
+        let active = crate::player::effective_upscale_mode(self.preferred_upscale);
+        let idx = modes.iter().position(|&m| m == active).unwrap_or(0);
+        let next = modes[(idx + 1) % modes.len()];
+        self.preferred_upscale = next;
+        bridge.set_player_upscale(next);
+        let mut settings = bridge.core().get_settings().unwrap_or_default();
+        if settings.player_upscale != next {
+            settings.player_upscale = next;
+            bridge.dispatch(CoreCommand::UpdateSettings(Box::new(settings)));
+        }
+    }
+
     pub fn show(&mut self, ctx: &mut Context, bridge: &CoreBridge, pal: ApplePalette) -> bool {
         let mut go_back = false;
         let now = Instant::now();
 
+        let was_amd = matches!(
+            self.player_state,
+            PlayerState::Playing { upscale_mode: PlayerUpscaleMode::AmdVideoSr, .. }
+                | PlayerState::Paused { upscale_mode: PlayerUpscaleMode::AmdVideoSr, .. }
+        );
         self.player_state = bridge.latest_player_state();
         if let PlayerState::Playing {
             position_sec,
@@ -362,6 +381,11 @@ impl PlayerView {
             ..
         } = &self.player_state
         {
+            if was_amd && self.preferred_upscale == PlayerUpscaleMode::AmdVideoSr
+                && *upscale_mode == PlayerUpscaleMode::Off
+            {
+                ctx.toast(Some(Icon::Warning), "AMD Video SR не применён. Апскейл выключен.");
+            }
             self.preferred_upscale = *upscale_mode;
             if *duration_sec > 0
                 && !self.seek_dragging

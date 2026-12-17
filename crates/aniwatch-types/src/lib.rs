@@ -33,3 +33,11 @@ pub use video::{
     ThemeItem, ThemeKind, TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
     WatchPosition,
 };
+
+/// Unix time in milliseconds for persisted timestamps and cache expiry.
+#[must_use]
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

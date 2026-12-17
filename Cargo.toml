@@ -11,7 +11,7 @@ members = [
 exclude = ["vendor/rust-glass"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 
@@ -33,6 +33,7 @@ aniwatch-net = { path = "crates/aniwatch-net" }
 aniwatch-core = { path = "crates/aniwatch-core" }
 
 rust-glass = "0.4.0"
+libloading = "0.8.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "zstd", "socks", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util", "fs"] }

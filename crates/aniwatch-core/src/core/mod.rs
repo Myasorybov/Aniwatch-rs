@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aniwatch_net::{
     AniListClient, AnilibertyClient, AnilibertyRelease, AnimeThemesClient, DatasetClient,
@@ -12,6 +12,7 @@ use aniwatch_net::{
     SHIKIMORI_OAUTH_BASE,
 };
 use aniwatch_store::{BlobStore, SqliteStore, StoredProxyConfig, StoredProxyMode};
+pub(crate) use aniwatch_types::now_unix_ms;
 use aniwatch_types::soa::AiringTable;
 use aniwatch_types::video::{ResolvedStream, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
@@ -325,17 +326,19 @@ pub(super) fn proxy_to_stored(proxy: &ProxySettings) -> StoredProxyConfig {
     }
 }
 
+/// One settings snapshot for cache keys, requests and fallback decisions.
+#[derive(Clone, Copy)]
+struct CatalogRoute {
+    active: CatalogSource,
+    blocked: bool,
+    auto: bool,
+    censored: bool,
+}
+
 impl AppCore {
     pub fn new(config: &CoreConfig) -> Result<Self, CoreError> {
         let db = match &config.db_path {
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                Arc::new(SqliteStore::open(path)?)
-            }
+            Some(path) => Arc::new(SqliteStore::open(path)?),
             None => Arc::new(SqliteStore::open_in_memory()?),
         };
 
@@ -427,22 +430,20 @@ impl AppCore {
         self.events_tx.subscribe()
     }
 
-    pub(super) fn effective_catalog_source(&self) -> (CatalogSource, bool) {
-        let configured = self.settings.read().catalog_source;
-        let blocked_until = self.anilist_blocked_until_ms.load(Ordering::Relaxed);
-        let blocked = now_unix_ms() < blocked_until;
-        let active = match configured {
-            CatalogSource::AniList => CatalogSource::AniList,
-            CatalogSource::Shikimori => CatalogSource::Shikimori,
-            CatalogSource::Auto => {
-                if blocked {
-                    CatalogSource::Shikimori
-                } else {
-                    CatalogSource::AniList
-                }
-            }
+    fn catalog_route(&self) -> CatalogRoute {
+        let settings = *self.settings.read();
+        let blocked = now_unix_ms() < self.anilist_blocked_until_ms.load(Ordering::Relaxed);
+        let active = match settings.catalog_source {
+            CatalogSource::Auto if blocked => CatalogSource::Shikimori,
+            CatalogSource::Auto => CatalogSource::AniList,
+            source => source,
         };
-        (active, blocked)
+        CatalogRoute {
+            active,
+            blocked,
+            auto: settings.catalog_source == CatalogSource::Auto,
+            censored: settings.censorship_enabled,
+        }
     }
 
     pub(super) fn trip_anilist_breaker(&self) {
@@ -454,9 +455,9 @@ impl AppCore {
     #[must_use]
     pub fn net_health(&self) -> NetHealth {
         let mut h = self.clients().anilist.health();
-        let (active_source, blocked) = self.effective_catalog_source();
-        h.anilist_blocked = blocked;
-        h.active_source = active_source;
+        let route = self.catalog_route();
+        h.anilist_blocked = route.blocked;
+        h.active_source = route.active;
         h
     }
 
@@ -743,7 +744,7 @@ impl CoreHandle {
                         tracing::warn!(media_id = media_id.get(), %err, "load_comments failed");
                         self.0.emit(CoreEvent::CommentsFailed {
                             media_id,
-                            message: comments::comment_error_message(&err),
+                            message: SmolStr::from(err.to_string()),
                         });
                     }
                 }
@@ -767,17 +768,8 @@ impl CoreHandle {
     }
 }
 
-pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 pub(super) fn current_season_and_year() -> (MediaSeason, u16) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    aniwatch_types::season_and_year_from_unix_secs(secs)
+    aniwatch_types::season_and_year_from_unix_secs(now_unix_ms() / 1000)
 }
 
 /// Helper for tests and callers needing a tiny timeout on event waiting.

@@ -1,49 +1,32 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use aniwatch_core::{CoreCommand, CoreConfig, CoreError, CoreEvent, CoreHandle, ImageTarget};
-use aniwatch_types::{
-    ImageKey, ImageVariant, LoadPriority, MediaId, PlayerUpscaleMode, SafeImageUrl, ViewportRange,
-};
+use aniwatch_types::{LoadPriority, MediaId, PlayerUpscaleMode, SafeImageUrl, ViewportRange};
 use parking_lot::Mutex as PlMutex;
 use rust_glass::Waker;
 use tokio::runtime::Runtime;
-use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc as async_mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::image_cache::{DecodedImageKey, DecodedRgbaImage, decode_and_resize_to_rgba};
+use crate::image_cache::{
+    decode_and_resize_to_rgba, DecodedImageKey, DecodedRgbaImage, L1ImageCache,
+};
 use crate::player::{MpvController, MpvLaunchRequest, PlayerState, VideoFrame};
-use crate::upscaler::{NcnnUpscaler, UpscalerStatus};
 
 const IMAGE_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
-const fn priority_rank(priority: LoadPriority) -> u8 {
-    match priority {
-        LoadPriority::Background => 0,
-        LoadPriority::Preload => 1,
-        LoadPriority::Visible => 2,
-    }
-}
+// Two frames at the current upload limit. Reserve space before allocating RGBA.
+const IMAGE_QUEUE_CAPACITY: usize = 24;
+const DECODE_CONCURRENCY: usize = 6;
 
-/// Parameters for fetching and off-thread decoding an image.
-pub struct ImageDecodeRequest {
-    pub media_id: MediaId,
-    pub variant: ImageVariant,
-    pub url: SafeImageUrl,
-    pub priority: LoadPriority,
-    pub target_width: u16,
-    pub target_height: u16,
-    pub upscale: bool,
-    pub cancel: CancellationToken,
-}
-
-struct ImageQueue {
-    rx: mpsc::Receiver<(DecodedImageKey, DecodedRgbaImage)>,
-    pending: Option<(DecodedImageKey, DecodedRgbaImage)>,
+struct ReadyImage {
+    guard: InFlightGuard,
+    image: DecodedRgbaImage,
 }
 
 struct InFlightEntry {
@@ -61,7 +44,10 @@ struct InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let mut map = self.in_flight.lock();
-        if map.get(&self.key).is_some_and(|entry| entry.gen == self.gen) {
+        if map
+            .get(&self.key)
+            .is_some_and(|entry| entry.gen == self.gen)
+        {
             map.remove(&self.key);
         }
     }
@@ -73,11 +59,10 @@ pub struct CoreBridge {
     runtime: Arc<Runtime>,
     core: CoreHandle,
     player: Arc<PlMutex<MpvController>>,
-    upscaler: Arc<NcnnUpscaler>,
     waker: Arc<PlMutex<Option<Waker>>>,
     event_rx: Arc<PlMutex<mpsc::Receiver<CoreEvent>>>,
-    image_tx: mpsc::Sender<(DecodedImageKey, DecodedRgbaImage)>,
-    image_queue: Arc<PlMutex<ImageQueue>>,
+    image_tx: async_mpsc::Sender<ReadyImage>,
+    image_queue: Arc<PlMutex<async_mpsc::Receiver<ReadyImage>>>,
     in_flight: Arc<PlMutex<HashMap<DecodedImageKey, InFlightEntry>>>,
     failed_until: Arc<PlMutex<HashMap<DecodedImageKey, Instant>>>,
     next_image_gen: Arc<AtomicU64>,
@@ -103,6 +88,8 @@ impl CoreBridge {
                 .build()?,
         );
 
+        // Probe the video driver once while the core opens its database.
+        runtime.spawn_blocking(crate::player::available_upscale_modes);
         let db_path = data_dir.join("aniwatch.db");
         let blob_dir = data_dir.join("blobs");
         let mut config = CoreConfig::new(db_path, blob_dir);
@@ -115,7 +102,7 @@ impl CoreBridge {
 
         let waker: Arc<PlMutex<Option<Waker>>> = Arc::new(PlMutex::new(None));
         let (event_tx, event_rx) = mpsc::channel();
-        let (image_tx, image_rx) = mpsc::channel();
+        let (image_tx, image_rx) = async_mpsc::channel(IMAGE_QUEUE_CAPACITY);
 
         let mut core_rx = core.subscribe();
         let pump_waker = Arc::clone(&waker);
@@ -140,18 +127,14 @@ impl CoreBridge {
             runtime,
             core,
             player: Arc::new(PlMutex::new(MpvController::new())),
-            upscaler: Arc::new(NcnnUpscaler::new()),
             waker,
             event_rx: Arc::new(PlMutex::new(event_rx)),
             image_tx,
-            image_queue: Arc::new(PlMutex::new(ImageQueue {
-                rx: image_rx,
-                pending: None,
-            })),
+            image_queue: Arc::new(PlMutex::new(image_rx)),
             in_flight: Arc::new(PlMutex::new(HashMap::new())),
             failed_until: Arc::new(PlMutex::new(HashMap::new())),
             next_image_gen: Arc::new(AtomicU64::new(1)),
-            decode_sem: Arc::new(Semaphore::new(6)),
+            decode_sem: Arc::new(Semaphore::new(DECODE_CONCURRENCY)),
         })
     }
 
@@ -164,11 +147,6 @@ impl CoreBridge {
         if let Some(wk) = self.waker.lock().as_ref() {
             wk.wake();
         }
-    }
-
-    #[must_use]
-    pub fn upscaler_status(&self) -> UpscalerStatus {
-        self.upscaler.status()
     }
 
     #[must_use]
@@ -189,29 +167,19 @@ impl CoreBridge {
     /// Drains up to `limit` decoded images per frame to keep GPU upload within frame budget.
     /// Returns `(drained, has_more)`.
     #[must_use]
-    pub fn drain_decoded_images(&self, limit: usize) -> (Vec<(DecodedImageKey, DecodedRgbaImage)>, bool) {
-        let mut out = Vec::with_capacity(limit.min(16));
+    pub fn drain_decoded_images(
+        &self,
+        limit: usize,
+    ) -> (Vec<(DecodedImageKey, DecodedRgbaImage)>, bool) {
         let mut queue = self.image_queue.lock();
-        if out.len() < limit {
-            if let Some(pending) = queue.pending.take() {
-                out.push(pending);
-            }
-        }
+        let mut out = Vec::with_capacity(queue.len().min(limit));
         while out.len() < limit {
-            match queue.rx.try_recv() {
-                Ok(item) => out.push(item),
-                Err(_) => return (out, false),
-            }
+            let Ok(ready) = queue.try_recv() else { break };
+            // Dropping the guard here allows another request only after the UI
+            // has collected the decoded pixels for upload.
+            out.push((ready.guard.key, ready.image));
         }
-        let has_more = if queue.pending.is_some() {
-            true
-        } else if let Ok(next) = queue.rx.try_recv() {
-            queue.pending = Some(next);
-            true
-        } else {
-            false
-        };
-        (out, has_more)
+        (out, !queue.is_empty())
     }
 
     #[must_use]
@@ -297,22 +265,31 @@ impl CoreBridge {
         self.failed_until.lock().clear();
     }
 
-    /// Requests an image fetch + off-thread RGBA decode, coalescing duplicate in-flight keys
-    /// and promoting lower-priority requests when a higher-priority caller needs the image.
-    pub fn request_image(&self, req: ImageDecodeRequest) {
-        if req.cancel.is_cancelled() {
+    /// Only clone the URL and create a token after cache and in-flight checks.
+    pub(crate) fn cached_image(
+        &self,
+        cache: &mut L1ImageCache,
+        key: DecodedImageKey,
+        url: Option<&SafeImageUrl>,
+        priority: LoadPriority,
+    ) -> Option<(rust_glass::ImageId, u32, u32)> {
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit);
+        }
+        self.enqueue_image(key, url?, priority, None);
+        None
+    }
+
+    pub(crate) fn enqueue_image(
+        &self,
+        key: DecodedImageKey,
+        url: &SafeImageUrl,
+        priority: LoadPriority,
+        parent: Option<&CancellationToken>,
+    ) {
+        if parent.is_some_and(CancellationToken::is_cancelled) {
             return;
         }
-        let key = DecodedImageKey {
-            key: ImageKey {
-                id: aniwatch_types::ImageId::new(req.media_id.as_nonzero()),
-                variant: req.variant,
-            },
-            target_width: req.target_width,
-            target_height: req.target_height,
-            upscaled: req.upscale,
-        };
-
         {
             let now = Instant::now();
             let mut failed = self.failed_until.lock();
@@ -324,27 +301,32 @@ impl CoreBridge {
             }
         }
 
-        let gen = self.next_image_gen.fetch_add(1, Ordering::Relaxed);
-        {
+        let (gen, cancel) = {
             let mut guard = self.in_flight.lock();
             if let Some(existing) = guard.get(&key) {
-                if priority_rank(existing.priority) >= priority_rank(req.priority) {
+                // LoadPriority orders visible work first. Promote only this
+                // request, leaving siblings in the same calendar day alive.
+                if !existing.cancel.is_cancelled() && existing.priority <= priority {
                     return;
                 }
                 existing.cancel.cancel();
             }
+            let cancel = parent.map_or_else(CancellationToken::new, CancellationToken::child_token);
+            let gen = self.next_image_gen.fetch_add(1, Ordering::Relaxed);
             guard.insert(
                 key,
                 InFlightEntry {
-                    priority: req.priority,
-                    cancel: req.cancel.clone(),
+                    priority,
+                    cancel: cancel.clone(),
                     gen,
                 },
             );
-        }
+            (gen, cancel)
+        };
 
+        let media_id = MediaId::new(key.key.id.as_nonzero());
+        let url = url.clone();
         let core = self.core.clone();
-        let upscaler = Arc::clone(&self.upscaler);
         let tx = self.image_tx.clone();
         let waker = Arc::clone(&self.waker);
         let in_flight = Arc::clone(&self.in_flight);
@@ -352,14 +334,13 @@ impl CoreBridge {
         let decode_sem = Arc::clone(&self.decode_sem);
 
         self.runtime.spawn(async move {
-            let _in_flight_guard = InFlightGuard {
+            let guard = InFlightGuard {
                 in_flight,
                 key,
                 gen,
             };
-            let cancel = req.cancel.clone();
             let res = core
-                .request_image(req.media_id, req.variant, req.url, req.priority, req.cancel)
+                .request_image(media_id, key.key.variant, url, priority, cancel.clone())
                 .await;
             let bytes = match res {
                 Ok(bytes) => bytes,
@@ -371,34 +352,42 @@ impl CoreBridge {
                     return;
                 }
             };
-            if cancel.is_cancelled() {
-                return;
-            }
-            let Ok(permit) = decode_sem.acquire_owned().await else {
-                return;
+            let slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                slot = tx.reserve() => match slot { Ok(slot) => slot, Err(_) => return },
             };
-            if cancel.is_cancelled() {
-                return;
-            }
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                permit = decode_sem.acquire_owned() => match permit { Ok(permit) => permit, Err(_) => return },
+            };
             let decoded = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let up = req.upscale.then_some(upscaler.as_ref());
                 decode_and_resize_to_rgba(
                     &bytes,
-                    u32::from(req.target_width),
-                    u32::from(req.target_height),
-                    up,
+                    u32::from(key.target_width),
+                    u32::from(key.target_height),
                 )
             })
             .await
             .ok()
             .and_then(Result::ok);
-            if let Some(img) = decoded {
-                let _ = tx.send((key, img));
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Some(image) = decoded {
+                {
+                    let mut map = guard.in_flight.lock();
+                    let Some(entry) = map.get_mut(&key).filter(|e| e.gen == gen) else { return };
+                    // A decoded image is ready for every priority.
+                    entry.priority = LoadPriority::Visible;
+                }
+                slot.send(ReadyImage { guard, image });
                 if let Some(wk) = waker.lock().as_ref() {
                     wk.wake();
                 }
-            } else if !cancel.is_cancelled() {
+            } else {
                 record_image_failure(&failed_until, key);
             }
         });
@@ -453,7 +442,7 @@ fn default_data_dir() -> PathBuf {
 mod tests {
     use std::num::NonZeroU32;
 
-    use aniwatch_types::{MediaId, SafeImageUrl};
+    use aniwatch_types::{ImageVariant, MediaId, SafeImageUrl};
 
     use super::*;
 
@@ -491,21 +480,84 @@ mod tests {
     }
 
     #[test]
+    fn image_queue_bounds_decodes_and_coalesces_until_upload() {
+        let tmp = std::env::temp_dir().join(format!("aniwatch-queue-test-{}", std::process::id()));
+        let bridge = CoreBridge::start_for_test(&tmp).unwrap();
+        let url = SafeImageUrl::try_from("https://s4.anilist.co/test.png").unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let count = IMAGE_QUEUE_CAPACITY + 2;
+        let keys: Vec<_> = (1..=count)
+            .map(|i| {
+                let id = MediaId::try_from(i as u32).unwrap();
+                bridge
+                    .core
+                    .inner()
+                    .blobs()
+                    .put(id, ImageVariant::Thumb, bytes.get_ref(), 1000)
+                    .unwrap();
+                DecodedImageKey::thumbnail(id)
+            })
+            .collect();
+
+        // Hold all decode slots until the priority change has been processed.
+        let permits = bridge
+            .decode_sem
+            .try_acquire_many(DECODE_CONCURRENCY as u32)
+            .unwrap();
+        let day = CancellationToken::new();
+        for &key in &keys {
+            bridge.enqueue_image(key, &url, LoadPriority::Preload, Some(&day));
+        }
+        let first = keys[0];
+        let old = bridge.in_flight.lock()[&first].cancel.clone();
+        bridge.enqueue_image(first, &url, LoadPriority::Visible, Some(&day));
+        assert!(old.is_cancelled());
+        assert!(!day.is_cancelled());
+        assert!(!bridge.in_flight.lock()[&keys[1]].cancel.is_cancelled());
+        drop(permits);
+
+        let wait_for = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while bridge.image_queue.lock().len() < expected {
+                assert!(Instant::now() < deadline, "timed out waiting for images");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(IMAGE_QUEUE_CAPACITY);
+        assert!(bridge.drain_decoded_images(0).1);
+        assert_eq!(bridge.in_flight.lock().len(), count);
+        let gen = bridge.next_image_gen.load(Ordering::Relaxed);
+        for &key in &keys {
+            bridge.enqueue_image(key, &url, LoadPriority::Preload, Some(&day));
+        }
+        assert_eq!(bridge.next_image_gen.load(Ordering::Relaxed), gen);
+        let (mut images, more) = bridge.drain_decoded_images(2);
+        assert!(more);
+        assert_eq!(images.len(), 2);
+        wait_for(IMAGE_QUEUE_CAPACITY);
+        let (rest, more) = bridge.drain_decoded_images(IMAGE_QUEUE_CAPACITY);
+        assert!(!more);
+        images.extend(rest);
+        assert_eq!(images.len(), count);
+        for key in keys {
+            assert!(images.iter().any(|(loaded, _)| *loaded == key));
+        }
+        assert!(bridge.in_flight.lock().is_empty());
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn image_cooldown_blocks_immediate_retry_until_cleared() {
         let tmp = std::env::temp_dir().join(format!("aniwatch-cd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let bridge = CoreBridge::start_for_test(&tmp).unwrap();
 
-        let key = DecodedImageKey {
-            key: ImageKey {
-                id: aniwatch_types::ImageId::new(NonZeroU32::new(77).unwrap()),
-                variant: ImageVariant::Thumb,
-            },
-            target_width: 112,
-            target_height: 156,
-            upscaled: false,
-        };
+        let key = DecodedImageKey::thumbnail(MediaId::try_from(77u32).unwrap());
         record_image_failure(&bridge.failed_until, key);
         assert!(bridge.failed_until.lock().contains_key(&key));
 

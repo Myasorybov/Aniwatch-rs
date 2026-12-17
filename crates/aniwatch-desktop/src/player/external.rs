@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aniwatch_core::{CoreCommand, CoreHandle};
 use aniwatch_types::{EpisodeNumber, PlayerUpscaleMode};
@@ -17,9 +17,11 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::amd_sr;
 use super::{
-    MediaSource, MpvLaunchRequest, NEXT_SOCK_ID, PlayerIpcCmd, PlayerState, STREAM_USER_AGENT,
-    merged_no_proxy_value, resolve_shader_chain, shader_cache_dir, upscale_mode_label,
+    MediaSource, MpvLaunchRequest, NEXT_SOCK_ID, PlayerIpcCmd, PlayerState, RTX_VSR_VF,
+    STREAM_USER_AGENT, effective_upscale_mode, merged_no_proxy_value, resolve_shader_chain,
+    shader_cache_dir, upscale_mode_label,
 };
 
 fn wake_ui(waker: &Arc<PlMutex<Option<Waker>>>) {
@@ -161,7 +163,10 @@ async fn run_ipc_loop<S>(
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     let mut req_seq: u64 = 1;
     let episode_num = EpisodeNumber::try_from(req.episode).ok();
-    let mut current_mode = req.upscale_mode;
+    let mut current_mode = effective_upscale_mode(req.upscale_mode);
+    let mut amd_probe = amd_sr::Probe::new(current_mode);
+    let started_with_d3d11 = cfg!(windows) && current_mode == PlayerUpscaleMode::RtxVsr;
+    let default_hwdec = if started_with_d3d11 { "d3d11va" } else { "auto-safe" };
     let mut volume: u8 = 100;
     let mut muted = false;
     let mut speed_x100: u16 = 100;
@@ -206,41 +211,21 @@ async fn run_ipc_loop<S>(
                         let _ = writer.write_all(msg.as_bytes()).await;
                     }
                     PlayerIpcCmd::SetUpscaleMode(mode) => {
-                        current_mode = mode;
-                        let (scale, cscale, dscale, yes_no, antiring) =
-                            if mode == PlayerUpscaleMode::Off {
-                                ("bilinear", "bilinear", "bilinear", "no", "0")
-                            } else {
-                                ("ewa_lanczossharp", "ewa_lanczos", "mitchell", "yes", "0.6")
-                            };
-                        for (prop, val) in [
-                            ("scale", scale),
-                            ("cscale", cscale),
-                            ("dscale", dscale),
-                            ("deband", yes_no),
-                            ("sigmoid-upscaling", yes_no),
-                            ("correct-downscaling", yes_no),
-                            ("scale-antiring", antiring),
-                        ] {
-                            let mut cmd =
-                                serde_json::json!({ "command": ["set_property", prop, val] })
-                                    .to_string();
-                            cmd.push('\n');
-                            let _ = writer.write_all(cmd.as_bytes()).await;
+                        let previous = current_mode;
+                        current_mode = effective_upscale_mode(mode);
+                        amd_probe = amd_sr::Probe::new(current_mode);
+                        if current_mode == PlayerUpscaleMode::AmdVideoSr {
+                            send_command(&mut writer, &["set_property", "hwdec", "auto-copy"]).await;
+                        } else if previous == PlayerUpscaleMode::AmdVideoSr {
+                            send_command(&mut writer, &["set_property", "hwdec", default_hwdec]).await;
                         }
-                        let chain = resolve_shader_chain(mode).unwrap_or_default();
-                        let mut set_cmd = serde_json::json!({
-                            "command": ["change-list", "glsl-shaders", "set", chain]
-                        })
-                        .to_string();
-                        set_cmd.push('\n');
-                        let _ = writer.write_all(set_cmd.as_bytes()).await;
-                        let mut osd = serde_json::json!({
-                            "command": ["show-text", format!("Апскейл: {}", upscale_mode_label(mode)), 2000]
-                        })
-                        .to_string();
-                        osd.push('\n');
-                        let _ = writer.write_all(osd.as_bytes()).await;
+                        apply_upscale_mode(&mut writer, current_mode).await;
+                        let message = if current_mode == PlayerUpscaleMode::RtxVsr && !started_with_d3d11 {
+                            "RTX VSR применится при следующем запуске серии (требуется D3D11)".to_owned()
+                        } else {
+                            format!("Апскейл: {}", upscale_mode_label(current_mode))
+                        };
+                        send_command(&mut writer, &["show-text", &message, "2500"]).await;
                     }
                 }
             }
@@ -265,6 +250,25 @@ async fn run_ipc_loop<S>(
                     .await
                     .unwrap_or(false);
                 let eof = query_bool(&mut writer, &mut lines, &mut req_seq, "eof-reached").await.unwrap_or(false);
+
+                if !matches!(amd_probe, amd_sr::Probe::Done) {
+                    let input = query_f64(&mut writer, &mut lines, &mut req_seq, "video-params/w").await;
+                    let output = query_f64(&mut writer, &mut lines, &mut req_seq, "video-out-params/w").await;
+                    if let (Some(input), Some(output)) = (input, output) {
+                        match amd_probe.poll(input as u32, output as u32, paused || buffering, Instant::now()) {
+                            Some(amd_sr::Action::Install) => {
+                                send_command(&mut writer, &["vf", "set", amd_sr::FILTER]).await;
+                            }
+                            Some(amd_sr::Action::Disable) => {
+                                current_mode = PlayerUpscaleMode::Off;
+                                apply_upscale_mode(&mut writer, current_mode).await;
+                                send_command(&mut writer, &["set_property", "hwdec", default_hwdec]).await;
+                                send_command(&mut writer, &["show-text", "AMD Video SR не применён. Апскейл выключен.", "3000"]).await;
+                            }
+                            None => {}
+                        }
+                    }
+                }
 
                 let position_sec = pos.map_or(0, |v| v.max(0.0) as u32);
                 let duration_sec = dur.map_or(0, |v| v.max(0.0) as u32);
@@ -399,6 +403,28 @@ async fn connect_ipc_with_retry(
     None
 }
 
+async fn send_command(writer: &mut (impl AsyncWrite + Unpin), args: &[&str]) {
+    let mut msg = serde_json::json!({ "command": args }).to_string();
+    msg.push('\n');
+    let _ = writer.write_all(msg.as_bytes()).await;
+}
+
+async fn apply_upscale_mode(writer: &mut (impl AsyncWrite + Unpin), mode: PlayerUpscaleMode) {
+    if let Some(chain) = resolve_shader_chain(mode) {
+        send_command(writer, &["change-list", "glsl-shaders", "set", &chain]).await;
+    } else {
+        send_command(writer, &["change-list", "glsl-shaders", "clr", ""]).await;
+    }
+    if mode == PlayerUpscaleMode::RtxVsr {
+        send_command(writer, &["vf", "set", RTX_VSR_VF]).await;
+    } else {
+        send_command(writer, &["vf", "clr", ""]).await;
+        for (name, value) in super::scale_properties(mode) {
+            send_command(writer, &["set_property", name, value]).await;
+        }
+    }
+}
+
 async fn query_property<R, W>(
     writer: &mut W,
     lines: &mut tokio::io::Lines<BufReader<R>>,
@@ -473,6 +499,22 @@ fn build_mpv_args_for_source(
     source_override: Option<&str>,
     is_proxied: bool,
 ) -> Vec<String> {
+    build_mpv_args_for_target(
+        req,
+        sock_path,
+        source_override,
+        is_proxied,
+        super::available_upscale_modes(),
+    )
+}
+
+pub(super) fn build_mpv_args_for_target(
+    req: &MpvLaunchRequest,
+    sock_path: &Path,
+    source_override: Option<&str>,
+    is_proxied: bool,
+    modes: &[PlayerUpscaleMode],
+) -> Vec<String> {
     let mut args = Vec::with_capacity(24);
     args.push(format!("--input-ipc-server={}", sock_path.display()));
     args.push(format!("--force-media-title={}", req.title));
@@ -501,23 +543,35 @@ fn build_mpv_args_for_source(
         args.push("--network-timeout=15".to_owned());
     }
 
-    if req.upscale_mode != PlayerUpscaleMode::Off {
+    let mode = super::supported_mode(req.upscale_mode, modes);
+
+    if mode == PlayerUpscaleMode::RtxVsr {
+        // NVIDIA RTX Video Super Resolution (Windows + D3D11 + mpv >= 0.39).
         args.push("--vo=gpu-next".to_owned());
-        args.push("--gpu-api=vulkan".to_owned());
-        args.push("--hwdec=auto-safe".to_owned());
-        args.push("--scale=ewa_lanczossharp".to_owned());
-        args.push("--cscale=ewa_lanczos".to_owned());
+        args.push("--gpu-api=d3d11".to_owned());
+        args.push("--hwdec=d3d11va".to_owned());
+        args.push(format!("--vf={RTX_VSR_VF}"));
         args.push("--dscale=mitchell".to_owned());
         args.push("--deband=yes".to_owned());
-        args.push("--sigmoid-upscaling=yes".to_owned());
         args.push("--correct-downscaling=yes".to_owned());
-        args.push("--scale-antiring=0.6".to_owned());
+    } else if mode != PlayerUpscaleMode::Off {
+        args.push("--vo=gpu-next".to_owned());
+        args.push("--gpu-api=vulkan".to_owned());
+        if mode == PlayerUpscaleMode::AmdVideoSr {
+            // The AMF filter is attached via IPC once the video has started.
+            args.push("--hwdec=auto-copy".to_owned());
+        } else {
+            args.push("--hwdec=auto-safe".to_owned());
+        }
+        for (name, value) in super::scale_properties(mode) {
+            args.push(format!("--{name}={value}"));
+        }
         args.push("--gpu-shader-cache=yes".to_owned());
         if let Some(cache_dir) = shader_cache_dir() {
             args.push(format!("--gpu-shader-cache-dir={}", cache_dir.display()));
         }
 
-        if let Some(shaders) = resolve_shader_chain(req.upscale_mode) {
+        if let Some(shaders) = super::shader_chain_for_mode(mode) {
             args.push(format!("--glsl-shaders={shaders}"));
         }
     }

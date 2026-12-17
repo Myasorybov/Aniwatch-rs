@@ -4,16 +4,15 @@ use std::sync::Arc;
 use aniwatch_core::{CoreCommand, PrefetchTarget};
 use aniwatch_types::soa::CollectionTable;
 use aniwatch_types::{
-    CatalogSort, HomeFeedPage, HomeSnapshot, ImageKey, ImageVariant, LoadPriority, MediaDetail,
-    MediaId, SafeImageUrl, ShelfKind, WatchStatus,
+    CatalogSort, HomeFeedPage, HomeSnapshot, LoadPriority, MediaDetail, MediaId, SafeImageUrl,
+    ShelfKind, WatchStatus,
 };
 use rust_glass::prelude::*;
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 use smol_str::SmolStr;
-use tokio_util::sync::CancellationToken;
 
-use crate::image_cache::{synthetic_image_media_id, DecodedImageKey, L1ImageCache};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::image_cache::{DecodedImageKey, L1ImageCache};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     cover_uv, draw_product_shadow, draw_utility_card_bg, ApplePalette, AppleType, RADIUS_LG,
     RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
@@ -57,7 +56,7 @@ pub struct HomeView {
     spotlight_idx: usize,
     spotlight_nonce: u64,
     spotlight_last_ms: Option<u64>,
-    spotlight_details: HashMap<MediaId, MediaDetail>,
+    spotlight_details: HashMap<MediaId, Arc<MediaDetail>>,
     spotlight_requested: HashSet<MediaId>,
 
     feed: CardGrid,
@@ -139,14 +138,12 @@ impl HomeView {
             });
         }
 
-        let current_year = if snap.generated_at_ms > 0 {
-            aniwatch_types::season_and_year_from_unix_secs(snap.generated_at_ms / 1000).1
+        let timestamp = if snap.generated_at_ms == 0 {
+            aniwatch_types::now_unix_ms()
         } else {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            aniwatch_types::season_and_year_from_unix_secs(secs).1
+            snap.generated_at_ms
         };
+        let current_year = aniwatch_types::season_and_year_from_unix_secs(timestamp / 1000).1;
 
         let all_present = self.spotlight_ids.len() >= aniwatch_types::SPOTLIGHT_LIMIT
             && self
@@ -181,8 +178,8 @@ impl HomeView {
                 &avoid,
                 aniwatch_types::SPOTLIGHT_LIMIT,
             );
-            self.spotlight_last_ms = Some(snap.generated_at_ms);
-        } else {
+        }
+        if snap.generated_at_ms != 0 {
             self.spotlight_last_ms = Some(snap.generated_at_ms);
         }
 
@@ -248,11 +245,11 @@ impl HomeView {
 
     pub fn apply_spotlight(
         &mut self,
-        detail: MediaDetail,
+        detail: impl Into<Arc<MediaDetail>>,
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
-        upscale: bool,
     ) {
+        let detail = detail.into();
         let id = detail.card.id;
         if !self.spotlight_ids.contains(&id) {
             return;
@@ -273,7 +270,7 @@ impl HomeView {
         } else {
             LoadPriority::Preload
         };
-        warm_detail_header_textures(&detail, priority, upscale, cache, bridge);
+        warm_detail_header_textures(&detail, priority, cache, bridge);
         self.spotlight_details.insert(id, detail);
     }
 
@@ -283,21 +280,13 @@ impl HomeView {
         priority: LoadPriority,
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
-        upscale: bool,
     ) {
         let Some(&id) = self.spotlight_ids.get(idx) else {
             return;
         };
         if let Some(detail) = self.spotlight_details.get(&id) {
-            warm_detail_header_textures(detail, priority, upscale, cache, bridge);
+            warm_detail_header_textures(detail, priority, cache, bridge);
             if detail.banner_url.is_none() && self.spotlight_requested.insert(id) {
-                bridge.dispatch(CoreCommand::LoadSpotlight(id));
-            }
-        } else if let Ok(Some(detail)) = bridge.core().get_cached_detail(id) {
-            warm_detail_header_textures(&detail, priority, upscale, cache, bridge);
-            let missing_banner = detail.banner_url.is_none();
-            self.spotlight_details.insert(id, detail);
-            if missing_banner && self.spotlight_requested.insert(id) {
                 bridge.dispatch(CoreCommand::LoadSpotlight(id));
             }
         } else if self.spotlight_requested.insert(id) {
@@ -356,7 +345,6 @@ impl HomeView {
         next_idx: usize,
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
-        upscale: bool,
     ) {
         if self.spotlight_ids.is_empty() {
             return;
@@ -365,16 +353,11 @@ impl HomeView {
         self.spotlight_idx = next_idx % count;
         let cur = self.spotlight_idx;
         if let Some(&id) = self.spotlight_ids.get(cur) {
-            let has_banner = self
-                .spotlight_details
-                .get(&id)
-                .is_some_and(|d| d.banner_url.is_some());
-            if let Some(detail) = self.spotlight_details.get(&id) {
-                warm_detail_header_textures(detail, LoadPriority::Visible, upscale, cache, bridge);
-            } else if let Ok(Some(detail)) = bridge.core().get_cached_detail(id) {
-                warm_detail_header_textures(&detail, LoadPriority::Visible, upscale, cache, bridge);
-                self.spotlight_details.insert(id, detail);
+            let detail = self.spotlight_details.get(&id);
+            if let Some(detail) = detail {
+                warm_detail_header_textures(detail, LoadPriority::Visible, cache, bridge);
             }
+            let has_banner = detail.is_some_and(|d| d.banner_url.is_some());
             if !has_banner {
                 self.spotlight_requested.insert(id);
                 bridge.dispatch(CoreCommand::LoadSpotlight(id));
@@ -383,9 +366,9 @@ impl HomeView {
         if count > 1 {
             let next = (cur + 1) % count;
             let prev = (cur + count - 1) % count;
-            self.warm_spotlight_index(next, LoadPriority::Preload, bridge, cache, upscale);
+            self.warm_spotlight_index(next, LoadPriority::Preload, bridge, cache);
             if prev != next {
-                self.warm_spotlight_index(prev, LoadPriority::Preload, bridge, cache, upscale);
+                self.warm_spotlight_index(prev, LoadPriority::Preload, bridge, cache);
             }
         }
     }
@@ -396,7 +379,6 @@ impl HomeView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> HomeAction {
         let mut action = HomeAction::None;
 
@@ -405,14 +387,14 @@ impl HomeView {
             .insets(SPACE_LG, 88.0)
             .show(ui, |ui| {
                 // Spotlight and rails share the same side margins.
-                if let Some(hero_act) = self.draw_spotlight_hero(ui, bridge, cache, pal, upscale) {
+                if let Some(hero_act) = self.draw_spotlight_hero(ui, bridge, cache, pal) {
                     action = hero_act;
                 }
 
                 // 2. Continue Watching Rail (stable scope_id so toggling never shifts siblings).
                 ui.scope_id(Id::new("home-continue-scope"), |ui| {
                     if !self.continue_items.is_empty() {
-                        self.draw_continue_rail(ui, bridge, cache, pal, upscale, &mut action);
+                        self.draw_continue_rail(ui, bridge, cache, pal, &mut action);
                     }
                 });
 
@@ -446,7 +428,6 @@ impl HomeView {
                                     cache,
                                     bridge,
                                     pal,
-                                    upscale,
                                     prefer_russian: self.prefer_russian,
                                     prefetched: &mut self.prefetched,
                                 };
@@ -477,7 +458,6 @@ impl HomeView {
                         cache,
                         bridge,
                         pal,
-                        upscale,
                         prefer_russian: self.prefer_russian,
                         prefetched: &mut self.prefetched,
                     };
@@ -513,7 +493,6 @@ impl HomeView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> Option<HomeAction> {
         let mut action = None;
         let Some(&media_id) = self.spotlight_ids.get(self.spotlight_idx) else {
@@ -542,9 +521,9 @@ impl HomeView {
         let prev = (current + count - 1) % count;
         let next = (current + 1) % count;
         if count > 1 {
-            self.warm_spotlight_index(next, LoadPriority::Preload, bridge, cache, upscale);
+            self.warm_spotlight_index(next, LoadPriority::Preload, bridge, cache);
             if prev != next {
-                self.warm_spotlight_index(prev, LoadPriority::Preload, bridge, cache, upscale);
+                self.warm_spotlight_index(prev, LoadPriority::Preload, bridge, cache);
             }
         }
         let layout = compute_grid_layout(width);
@@ -553,43 +532,19 @@ impl HomeView {
             card,
             layout.card_w,
             layout.poster_h,
-            upscale,
             LoadPriority::Visible,
             cache,
             bridge,
         );
-        let card_mal_id = card.mal_id;
-        let card_title = card.title.clone();
-        let card_cover = card.cover_url.clone();
         let detail = self.spotlight_details.get(&media_id);
         let banner = detail.and_then(|d| d.banner_url.as_ref());
         let banner_tex = banner.and_then(|url| {
-            let img_media_id = synthetic_image_media_id(url.as_str());
-            let variant = ImageVariant::Banner;
-            let key = DecodedImageKey {
-                key: ImageKey {
-                    id: aniwatch_types::ImageId::new(img_media_id.as_nonzero()),
-                    variant,
-                },
-                target_width: 2560,
-                target_height: 1440,
-                upscaled: upscale,
-            };
-            if let Some(hit) = cache.get(&key) {
-                Some(hit)
-            } else {
-                bridge.request_image(ImageDecodeRequest {
-                    media_id: img_media_id,
-                    variant,
-                    url: url.clone(),
-                    priority: LoadPriority::Visible,
-                    target_width: 2560,
-                    target_height: 1440,
-                    upscale,
-                    cancel: CancellationToken::new(),
-                });
-                None
-            }
+            bridge.cached_image(
+                cache,
+                DecodedImageKey::banner(url),
+                Some(url),
+                LoadPriority::Visible,
+            )
         });
         let title = detail
             .and_then(|d| d.russian_title.as_deref())
@@ -731,31 +686,18 @@ impl HomeView {
             }
         });
 
-        if hover_cta {
-            if self.prefetched.insert(media_id) {
-                bridge.dispatch(CoreCommand::PrefetchMedia(Box::new(PrefetchTarget {
-                    media_id,
-                    mal_id: card_mal_id,
-                    title: card_title.clone(),
-                    cover_url: card_cover.clone(),
-                })));
-            }
-            if let Some(d) = self.spotlight_details.get(&media_id) {
-                warm_detail_header_textures(d, LoadPriority::Visible, upscale, cache, bridge);
-            }
-        }
         if hover_prev {
-            self.warm_spotlight_index(prev, LoadPriority::Visible, bridge, cache, upscale);
+            self.warm_spotlight_index(prev, LoadPriority::Visible, bridge, cache);
             let prev2 = (prev + count - 1) % count;
             if prev2 != prev {
-                self.warm_spotlight_index(prev2, LoadPriority::Preload, bridge, cache, upscale);
+                self.warm_spotlight_index(prev2, LoadPriority::Preload, bridge, cache);
             }
         }
         if hover_next {
-            self.warm_spotlight_index(next, LoadPriority::Visible, bridge, cache, upscale);
+            self.warm_spotlight_index(next, LoadPriority::Visible, bridge, cache);
             let next2 = (next + 1) % count;
             if next2 != next {
-                self.warm_spotlight_index(next2, LoadPriority::Preload, bridge, cache, upscale);
+                self.warm_spotlight_index(next2, LoadPriority::Preload, bridge, cache);
             }
         }
 
@@ -783,7 +725,6 @@ impl HomeView {
                     item,
                     layout.card_w,
                     layout.poster_h,
-                    upscale,
                     LoadPriority::Visible,
                     cache,
                     bridge,
@@ -801,25 +742,26 @@ impl HomeView {
                 }
             }
         }
-        if let Some(index) = hovered_poster_idx {
-            if index == current {
-                if self.prefetched.insert(media_id) {
+        if hover_cta || hovered_poster_idx == Some(current) {
+            if self.prefetched.insert(media_id) {
+                if let Some(card) = self.spotlight_card(current) {
                     bridge.dispatch(CoreCommand::PrefetchMedia(Box::new(PrefetchTarget {
                         media_id,
-                        mal_id: card_mal_id,
-                        title: card_title,
-                        cover_url: card_cover,
+                        mal_id: card.mal_id,
+                        title: card.title.clone(),
+                        cover_url: card.cover_url.clone(),
                     })));
                 }
-                if let Some(d) = self.spotlight_details.get(&media_id) {
-                    warm_detail_header_textures(d, LoadPriority::Visible, upscale, cache, bridge);
-                }
-            } else {
-                self.warm_spotlight_index(index, LoadPriority::Visible, bridge, cache, upscale);
+            }
+            if let Some(d) = self.spotlight_details.get(&media_id) {
+                warm_detail_header_textures(d, LoadPriority::Visible, cache, bridge);
             }
         }
+        if let Some(index) = hovered_poster_idx.filter(|&index| index != current) {
+            self.warm_spotlight_index(index, LoadPriority::Visible, bridge, cache);
+        }
         if let Some(index) = selected {
-            self.select_spotlight(index, bridge, cache, upscale);
+            self.select_spotlight(index, bridge, cache);
         }
         action
     }
@@ -838,7 +780,6 @@ impl HomeView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
         action: &mut HomeAction,
     ) {
         ui.space(SPACE_LG);
@@ -872,32 +813,12 @@ impl HomeView {
                                 *action = HomeAction::OpenDetail(item.media_id);
                             }
 
-                            let key = DecodedImageKey {
-                                key: ImageKey {
-                                    id: aniwatch_types::ImageId::new(item.media_id.as_nonzero()),
-                                    variant: ImageVariant::Thumb,
-                                },
-                                target_width: 112,
-                                target_height: 156,
-                                upscaled: upscale,
-                            };
-                            let tex = if let Some(hit) = cache.get(&key) {
-                                Some(hit)
-                            } else {
-                                if let Some(ref url) = item.thumb_url {
-                                    bridge.request_image(ImageDecodeRequest {
-                                        media_id: item.media_id,
-                                        variant: ImageVariant::Thumb,
-                                        url: url.clone(),
-                                        priority: LoadPriority::Visible,
-                                        target_width: 112,
-                                        target_height: 156,
-                                        upscale,
-                                        cancel: CancellationToken::new(),
-                                    });
-                                }
-                                None
-                            };
+                            let tex = bridge.cached_image(
+                                cache,
+                                DecodedImageKey::thumbnail(item.media_id),
+                                item.thumb_url.as_ref(),
+                                LoadPriority::Visible,
+                            );
 
                             let t_layout = title_layout(
                                 ui,
@@ -958,7 +879,6 @@ impl HomeView {
                                     warm_detail_header_textures(
                                         &detail,
                                         LoadPriority::Preload,
-                                        upscale,
                                         cache,
                                         bridge,
                                     );
@@ -1237,7 +1157,7 @@ mod tests {
             let screen = ctx.screen;
             region(ctx, "home-hero-test", screen, |ui| {
                 ui.clip = screen;
-                view.draw_spotlight_hero(ui, &bridge, cache, pal, false);
+                view.draw_spotlight_hero(ui, &bridge, cache, pal);
             });
             ctx.end_frame();
             let find_rect = |label: &str| {
@@ -1358,11 +1278,11 @@ mod tests {
             related: Default::default(),
             characters: Default::default(),
         };
-        view.apply_spotlight(detail2, &bridge, &mut cache, false);
+        view.apply_spotlight(detail2, &bridge, &mut cache);
         assert!(view.spotlight_details.contains_key(&id2));
 
         // Switching to slide 2 must immediately have its cached MediaDetail ready.
-        view.select_spotlight(1, &bridge, &mut cache, false);
+        view.select_spotlight(1, &bridge, &mut cache);
         assert_eq!(view.spotlight_idx, 1);
         assert_eq!(
             view.spotlight_details

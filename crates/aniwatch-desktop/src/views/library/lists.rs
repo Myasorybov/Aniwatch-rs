@@ -1,10 +1,9 @@
 use aniwatch_core::CoreCommand;
-use aniwatch_types::{ImageKey, ImageVariant, LoadPriority, WatchStatus};
+use aniwatch_types::{LoadPriority, WatchStatus};
 use rust_glass::prelude::*;
-use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     cover_uv, draw_utility_card_bg, truncate_text, ApplePalette, AppleType, RADIUS_LG, RADIUS_SM,
     SPACE_MD, SPACE_SM, SPACE_XS,
@@ -28,7 +27,6 @@ pub(super) fn draw_lists_tab(
     bridge: &CoreBridge,
     cache: &mut L1ImageCache,
     pal: ApplePalette,
-    upscale: bool,
 ) -> LibraryAction {
     let mut action = LibraryAction::None;
 
@@ -104,20 +102,14 @@ pub(super) fn draw_lists_tab(
         .show_rows(ui, 92.0, rows.len(), |ui, range| {
             let row_w = ui.available_width();
             for pos in range {
-                let idx = rows[pos];
-                let media_id = table.media_ids[idx];
-                let title = if view.prefer_russian {
-                    table.russian_titles[idx]
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(table.titles[idx].as_str())
-                } else {
-                    table.titles[idx].as_str()
+                let Some(row) = table.get(rows[pos]) else {
+                    continue;
                 };
-                let progress = table.progress[idx];
-                let episodes = table.episodes[idx];
-                let status = table.statuses[idx];
-                let thumb_url = table.thumb_urls[idx].clone();
+                let media_id = row.media_id;
+                let title = row.display_title(view.prefer_russian);
+                let progress = row.progress;
+                let episodes = row.episodes;
+                let status = row.status;
 
                 let row_rect = ui.allocate(vec2(row_w, 84.0));
                 let card_resp = ui.interact(
@@ -132,32 +124,12 @@ pub(super) fn draw_lists_tab(
                     action = LibraryAction::OpenDetail(media_id);
                 }
 
-                let key = DecodedImageKey {
-                    key: ImageKey {
-                        id: aniwatch_types::ImageId::new(media_id.as_nonzero()),
-                        variant: ImageVariant::Thumb,
-                    },
-                    target_width: 112,
-                    target_height: 156,
-                    upscaled: upscale,
-                };
-                let tex = if let Some(hit) = cache.get(&key) {
-                    Some(hit)
-                } else {
-                    if let Some(url) = thumb_url {
-                        bridge.request_image(ImageDecodeRequest {
-                            media_id,
-                            variant: ImageVariant::Thumb,
-                            url,
-                            priority: LoadPriority::Preload,
-                            target_width: 112,
-                            target_height: 156,
-                            upscale,
-                            cancel: CancellationToken::new(),
-                        });
-                    }
-                    None
-                };
+                let tex = bridge.cached_image(
+                    cache,
+                    DecodedImageKey::thumbnail(media_id),
+                    row.thumb_url,
+                    LoadPriority::Preload,
+                );
 
                 let title_s = truncate_text(title, 52);
                 let sub_s = match episodes {

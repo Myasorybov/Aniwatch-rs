@@ -1,11 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_types::{
-    AccountProfile, CollectionEntry, MalId, MediaId, OAuthProvider, OAuthToken, SafeImageUrl,
-    Score100, WatchStatus,
+    now_unix_ms, AccountProfile, CollectionEntry, MalId, MediaId, OAuthProvider, OAuthToken,
+    SafeImageUrl, Score100, WatchStatus,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -730,12 +729,6 @@ fn parse_iso8601_millis(raw: &str) -> u64 {
     parse_iso8601_unix_secs(raw)
         .and_then(|s| u64::try_from(s.max(0)).ok())
         .map_or(0, |s| s.saturating_mul(1000))
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
 
-use crate::image_cache::{L1ImageCache, synthetic_image_media_id};
+use crate::image_cache::{synthetic_image_media_id, DecodedImageKey, L1ImageCache};
 use crate::runtime::CoreBridge;
 use crate::theme::{
     ApplePalette, AppleType, RADIUS_CARD_ART, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, cover_uv,
@@ -177,18 +177,18 @@ pub(super) fn draw_characters_section(
                         ui.spacing = 14.0;
                         for ch in detail.characters.iter().take(16) {
                             let card_rect = ui.allocate(vec2(118.0, 204.0));
-                            let tex = ch.image_url.clone().and_then(|url| {
+                            let tex = ch.image_url.as_ref().and_then(|url| {
                                 let synth_id = synthetic_image_media_id(url.as_str());
-                                DetailView::ensure_image(
-                                    synth_id,
-                                    ImageVariant::Thumb,
-                                    url,
-                                    180,
-                                    240,
-                                    false,
-                                    LoadPriority::Visible,
+                                bridge.cached_image(
                                     cache,
-                                    bridge,
+                                    DecodedImageKey::new(
+                                        synth_id,
+                                        ImageVariant::Thumb,
+                                        180,
+                                        240,
+                                    ),
+                                    Some(url),
+                                    LoadPriority::Visible,
                                 )
                             });
 
@@ -273,17 +273,17 @@ pub(super) fn draw_extras_section(
                                 if resp.clicked() {
                                     action = DetailAction::OpenDetail(rel.id);
                                 }
-                                let tex = rel.thumb_url.clone().and_then(|url| {
-                                    DetailView::ensure_image(
-                                        rel.id,
-                                        ImageVariant::Thumb,
-                                        url,
-                                        220,
-                                        310,
-                                        false,
-                                        LoadPriority::Preload,
+                                let tex = rel.thumb_url.as_ref().and_then(|url| {
+                                    bridge.cached_image(
                                         cache,
-                                        bridge,
+                                        DecodedImageKey::new(
+                                            rel.id,
+                                            ImageVariant::Thumb,
+                                            220,
+                                            310,
+                                        ),
+                                        Some(url),
+                                        LoadPriority::Preload,
                                     )
                                 });
 

@@ -123,7 +123,6 @@ fn settings_and_rate_limit_persistence() {
 
     let custom = AppSettings {
         prefer_russian_titles: false,
-        enable_ncnn_upscale: true,
         auto_skip_opening: true,
         auto_next_episode: false,
         cover_cache_budget_mib: 512,
@@ -137,23 +136,25 @@ fn settings_and_rate_limit_persistence() {
     store.set_app_settings(&custom, 1_000).unwrap();
     assert_eq!(store.get_app_settings().unwrap(), custom);
 
-    // Legacy 10-field postcard blob migrates with censorship_enabled = true.
-    #[derive(serde::Serialize)]
-    struct LegacySettingsV1 {
-        prefer_russian_titles: bool,
-        enable_ncnn_upscale: bool,
-        auto_skip_opening: bool,
-        auto_next_episode: bool,
-        cover_cache_budget_mib: u16,
-        max_concurrent_images: u8,
-        preferred_quality: u16,
-        catalog_source: aniwatch_types::CatalogSource,
-        theme_skin: aniwatch_types::ThemeSkin,
-        player_upscale: aniwatch_types::PlayerUpscaleMode,
+    for player_upscale in [
+        aniwatch_types::PlayerUpscaleMode::RtxVsr,
+        aniwatch_types::PlayerUpscaleMode::AmdVideoSr,
+    ] {
+        let settings = AppSettings { player_upscale, ..custom };
+        store.set_app_settings(&settings, 1_500).unwrap();
+        assert_eq!(store.get_app_settings().unwrap(), settings);
     }
-    let legacy = LegacySettingsV1 {
+
+    assert_eq!(store.get_rate_limit("anilist").unwrap(), None);
+    store.set_rate_limit("anilist", 99_000, 2).unwrap();
+    assert_eq!(store.get_rate_limit("anilist").unwrap(), Some((99_000, 2)));
+}
+
+#[test]
+fn legacy_settings_preserve_video_and_other_preferences_after_save() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let expected = AppSettings {
         prefer_russian_titles: false,
-        enable_ncnn_upscale: false,
         auto_skip_opening: true,
         auto_next_episode: false,
         cover_cache_budget_mib: 128,
@@ -161,17 +162,50 @@ fn settings_and_rate_limit_persistence() {
         preferred_quality: 480,
         catalog_source: aniwatch_types::CatalogSource::AniList,
         theme_skin: aniwatch_types::ThemeSkin::Light,
-        player_upscale: aniwatch_types::PlayerUpscaleMode::Off,
+        player_upscale: aniwatch_types::PlayerUpscaleMode::Anime4kQuality,
+        censorship_enabled: true,
     };
-    store.set_setting("app_settings", &legacy, 2_000).unwrap();
-    let migrated = store.get_app_settings().unwrap();
-    assert!(!migrated.prefer_russian_titles);
-    assert_eq!(migrated.preferred_quality, 480);
-    assert!(migrated.censorship_enabled);
+    for obsolete_flag in [false, true] {
+        // Postcard encodes struct fields in order, without names or a field count.
+        let v1 = (
+            expected.prefer_russian_titles,
+            obsolete_flag,
+            expected.auto_skip_opening,
+            expected.auto_next_episode,
+            expected.cover_cache_budget_mib,
+            expected.max_concurrent_images,
+            expected.preferred_quality,
+            expected.catalog_source,
+            expected.theme_skin,
+            expected.player_upscale,
+        );
+        store.set_setting("app_settings", &v1, 1_000).unwrap();
+        assert_eq!(store.get_app_settings().unwrap(), expected);
 
-    assert_eq!(store.get_rate_limit("anilist").unwrap(), None);
-    store.set_rate_limit("anilist", 99_000, 2).unwrap();
-    assert_eq!(store.get_rate_limit("anilist").unwrap(), Some((99_000, 2)));
+        let v2 = (v1, false);
+        store.set_setting("app_settings", &v2, 2_000).unwrap();
+        let migrated = store.get_app_settings().unwrap();
+        assert_eq!(
+            migrated,
+            AppSettings {
+                censorship_enabled: false,
+                ..expected
+            }
+        );
+        store.set_app_settings(&migrated, 3_000).unwrap();
+        assert_eq!(store.get_app_settings().unwrap(), migrated);
+    }
+}
+
+#[test]
+fn truncated_settings_are_evicted_instead_of_shifting_preferences() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.set_app_settings(&AppSettings::default(), 1_000).unwrap();
+    let mut blob = store.get_setting_raw("app_settings").unwrap().unwrap();
+    blob.pop();
+    store.set_setting_raw("app_settings", &blob, 2_000).unwrap();
+    assert_eq!(store.get_app_settings().unwrap(), AppSettings::default());
+    assert!(store.get_setting_raw("app_settings").unwrap().is_none());
 }
 
 #[test]

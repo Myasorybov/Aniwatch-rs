@@ -1,22 +1,19 @@
 use std::path::PathBuf;
 
 use aniwatch_core::CoreCommand;
-use aniwatch_types::{
-    DownloadStatus, ImageKey, ImageVariant, LoadPriority, MediaId, PlayerUpscaleMode,
-};
+use aniwatch_types::{DownloadStatus, LoadPriority, PlayerUpscaleMode};
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
-use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache};
 use crate::player::{MediaSource, MpvLaunchRequest};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     ApplePalette, AppleType, RADIUS_LG, RADIUS_SM, SPACE_SM, cover_uv, draw_utility_card_bg,
     truncate_text,
 };
 
-use super::LibraryView;
+use super::{LibraryAction, LibraryView};
 
 #[must_use]
 pub fn make_offline_request(
@@ -50,21 +47,14 @@ pub fn make_offline_request(
     }
 }
 
-pub(super) enum DownloadAction {
-    None,
-    OpenDetail(MediaId),
-    PlayOffline(Box<MpvLaunchRequest>),
-}
-
 pub(super) fn draw_downloads_tab(
     view: &LibraryView,
     ui: &mut Ui,
     bridge: &CoreBridge,
     cache: &mut L1ImageCache,
     pal: ApplePalette,
-    upscale: bool,
-) -> DownloadAction {
-    let mut action = DownloadAction::None;
+) -> LibraryAction {
+    let mut action = LibraryAction::None;
 
     if view.downloads.is_empty() {
         ui.card(|ui| {
@@ -104,35 +94,15 @@ pub(super) fn draw_downloads_tab(
                     Sense::Click,
                 );
                 if card_resp.clicked() {
-                    action = DownloadAction::OpenDetail(dl.media_id);
+                    action = LibraryAction::OpenDetail(dl.media_id);
                 }
 
-                let key = DecodedImageKey {
-                    key: ImageKey {
-                        id: aniwatch_types::ImageId::new(dl.media_id.as_nonzero()),
-                        variant: ImageVariant::Thumb,
-                    },
-                    target_width: 112,
-                    target_height: 156,
-                    upscaled: upscale,
-                };
-                let tex = if let Some(hit) = cache.get(&key) {
-                    Some(hit)
-                } else {
-                    if let Some(ref url) = dl.thumb_url {
-                        bridge.request_image(ImageDecodeRequest {
-                            media_id: dl.media_id,
-                            variant: ImageVariant::Thumb,
-                            url: url.clone(),
-                            priority: LoadPriority::Preload,
-                            target_width: 112,
-                            target_height: 156,
-                            upscale,
-                            cancel: CancellationToken::new(),
-                        });
-                    }
-                    None
-                };
+                let tex = bridge.cached_image(
+                    cache,
+                    DecodedImageKey::thumbnail(dl.media_id),
+                    dl.thumb_url.as_ref(),
+                    LoadPriority::Preload,
+                );
 
                 let title_s = truncate_text(title, 46);
                 let status_str = match dl.status {
@@ -213,7 +183,7 @@ pub(super) fn draw_downloads_tab(
                                         settings.player_upscale,
                                         settings.auto_skip_opening,
                                     );
-                                    action = DownloadAction::PlayOffline(Box::new(req));
+                                    action = LibraryAction::PlayOffline(Box::new(req));
                                 }
                             }
                             DownloadStatus::Queued | DownloadStatus::Downloading => {

@@ -6,6 +6,11 @@ import dev.aniwatch.core.reduceUiState
 import dev.aniwatch.core.posterTarget
 import dev.aniwatch.core.posterVariant
 import dev.aniwatch.ui.components.syntheticMediaId
+import dev.aniwatch.ui.player.AndroidUpscaleModes
+import dev.aniwatch.ui.player.computeUpscaleOutputSize
+import dev.aniwatch.ui.player.nextAndroidUpscaleMode
+import dev.aniwatch.ui.player.normalizeAndroidUpscaleMode
+import dev.aniwatch.ui.player.upscaleModeLabel
 import dev.aniwatch.ui.util.formatClock
 import dev.aniwatch.ui.util.formatCountdown
 import dev.aniwatch.ui.util.metaLine
@@ -31,6 +36,7 @@ import uniffi.aniwatch_ffi.FfiImageVariant
 import uniffi.aniwatch_ffi.FfiMediaCard
 import uniffi.aniwatch_ffi.FfiMediaFormat
 import uniffi.aniwatch_ffi.FfiNetHealth
+import uniffi.aniwatch_ffi.FfiPlayerUpscaleMode
 import uniffi.aniwatch_ffi.FfiServiceProbe
 import uniffi.aniwatch_ffi.FfiShelfKind
 import uniffi.aniwatch_ffi.FfiShelfSnapshot
@@ -260,5 +266,27 @@ class UiStateReducerTest {
         st = reduceUiState(st.copy(homeRefreshing = true), FfiEvent.HomeUpdated(snap(1_797_379_210_000uL, false)))
         assertEquals(8, st.spotlightIds.size)
         assertTrue(st.spotlightIds.all { it in 100u..115u && it !in firstBatch })
+    }
+
+    @Test
+    fun androidUpscaleSizingAndModeNormalizationWorkCorrectly() {
+        assertEquals(1708 to 960, computeUpscaleOutputSize(854, 480, 1920, 1080))
+        assertEquals(1920 to 1080, computeUpscaleOutputSize(1280, 720, 1920, 1080))
+        assertEquals(2560 to 1440, computeUpscaleOutputSize(1280, 720, 2560, 1440))
+        assertEquals(2560 to 1440, computeUpscaleOutputSize(1920, 1080, 2560, 1440))
+        assertEquals(3840 to 2160, computeUpscaleOutputSize(3840, 2160, 2560, 1440))
+
+        assertEquals(FfiPlayerUpscaleMode.HIGH_QUALITY, normalizeAndroidUpscaleMode(FfiPlayerUpscaleMode.RTX_VSR))
+        assertFalse(FfiPlayerUpscaleMode.RTX_VSR in AndroidUpscaleModes)
+        assertEquals(FfiPlayerUpscaleMode.HIGH_QUALITY, nextAndroidUpscaleMode(FfiPlayerUpscaleMode.OFF))
+        assertEquals(FfiPlayerUpscaleMode.OFF, nextAndroidUpscaleMode(FfiPlayerUpscaleMode.ANIME4K_DENOISE))
+        assertEquals("Anime4K HQ", upscaleModeLabel(FfiPlayerUpscaleMode.ANIME4K_QUALITY))
+
+        val initial = AniwatchUiState()
+        val updated = reduceUiState(
+            initial,
+            FfiEvent.SettingsUpdated(initial.settings.copy(playerUpscale = FfiPlayerUpscaleMode.ANIME4K_FAST)),
+        )
+        assertEquals(FfiPlayerUpscaleMode.ANIME4K_FAST, updated.settings.playerUpscale)
     }
 }

@@ -4,15 +4,14 @@ use std::ops::Range;
 
 use aniwatch_core::{CoreCommand, ImageTarget, PrefetchTarget};
 use aniwatch_types::{
-    ImageKey, ImageVariant, LoadPriority, MalId, MediaCardTable, MediaFormat, MediaId,
-    SafeImageUrl, Score100, ViewportRange, WatchStatus,
+    ImageVariant, LoadPriority, MalId, MediaCardTable, MediaFormat, MediaId, SafeImageUrl,
+    Score100, ViewportRange, WatchStatus,
 };
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
-use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     cover_uv, draw_product_shadow, ApplePalette, AppleType, RADIUS_CARD_ART, SPACE_XS,
 };
@@ -271,7 +270,6 @@ pub(super) struct CardRenderer<'a> {
     pub cache: &'a mut L1ImageCache,
     pub bridge: &'a CoreBridge,
     pub pal: ApplePalette,
-    pub upscale: bool,
     pub prefer_russian: bool,
     pub prefetched: &'a mut HashSet<MediaId>,
 }
@@ -303,7 +301,6 @@ pub fn ensure_poster_loaded(
     item: &MediaCardData,
     card_w: f32,
     poster_h: f32,
-    upscale: bool,
     priority: LoadPriority,
     cache: &mut L1ImageCache,
     bridge: &CoreBridge,
@@ -324,33 +321,9 @@ pub fn ensure_poster_loaded(
     } else {
         ImageVariant::Thumb
     };
-    let key = DecodedImageKey {
-        key: ImageKey {
-            id: aniwatch_types::ImageId::new(item.id.as_nonzero()),
-            variant,
-        },
-        target_width: target_w,
-        target_height: target_h,
-        upscaled: upscale,
-    };
-    if let Some(hit) = cache.get(&key) {
-        return Some(hit);
-    }
-
-    let url = item.cover_url.clone().or_else(|| item.thumb_url.clone());
-    if let Some(url) = url {
-        bridge.request_image(ImageDecodeRequest {
-            media_id: item.id,
-            variant,
-            url,
-            priority,
-            target_width: target_w,
-            target_height: target_h,
-            upscale,
-            cancel: CancellationToken::new(),
-        });
-    }
-    None
+    let key = DecodedImageKey::new(item.id, variant, target_w, target_h);
+    let url = item.cover_url.as_ref().or(item.thumb_url.as_ref());
+    bridge.cached_image(cache, key, url, priority)
 }
 
 impl CardRenderer<'_> {
@@ -372,7 +345,6 @@ impl CardRenderer<'_> {
                 crate::views::detail::warm_detail_header_textures(
                     &detail,
                     LoadPriority::Preload,
-                    self.upscale,
                     self.cache,
                     self.bridge,
                 );
@@ -393,7 +365,6 @@ impl CardRenderer<'_> {
             item,
             card_w,
             poster_h,
-            self.upscale,
             LoadPriority::Visible,
             self.cache,
             self.bridge,
@@ -597,7 +568,6 @@ mod tests {
             cache: &mut cache,
             bridge: &bridge,
             pal: ApplePalette::for_skin(ThemeSkin::Dark),
-            upscale: false,
             prefer_russian: true,
             prefetched: &mut prefetched,
         };

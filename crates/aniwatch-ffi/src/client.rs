@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_core::{CoreConfig, CoreEvent, CoreHandle, ImageTarget};
 use aniwatch_net::{ProxyMode, ProxySettings};
 use aniwatch_types::{
-    CollectionEntry, ConnectAccountRequest, DownloadEpisodeRequest, EpisodeNumber, ImageVariant,
-    MalId, MediaId, OAuthToken, SafeImageUrl, Score100, ViewportRange,
+    now_unix_ms, CollectionEntry, ConnectAccountRequest, DownloadEpisodeRequest, EpisodeNumber,
+    ImageVariant, MalId, MediaId, OAuthToken, SafeImageUrl, Score100, ViewportRange,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, Mutex};
@@ -174,8 +173,7 @@ impl AniwatchClient {
     }
 
     pub fn update_settings(&self, settings: FfiAppSettings) -> Result<(), AniwatchFfiError> {
-        let base = self.core.get_settings()?;
-        self.core.update_settings(settings.apply_to(base))?;
+        self.core.update_settings(settings.into())?;
         Ok(())
     }
 
@@ -631,12 +629,6 @@ impl AniwatchClient {
             .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
         Ok(())
     }
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn map_image_target(t: &FfiImageTarget) -> Option<ImageTarget> {

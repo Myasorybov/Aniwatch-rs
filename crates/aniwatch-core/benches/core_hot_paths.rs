@@ -1,21 +1,14 @@
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_core::{merge_watch_positions, CoreConfig, CoreHandle, ImageTarget};
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::WatchPosition;
 use aniwatch_types::{
-    CollectionEntry, EpisodeNumber, MalId, MediaCard, MediaCardTable, MediaFormat, MediaId,
-    SafeImageUrl, Score100, ShelfKind, ShelfSnapshot, ViewportRange, WatchStatus,
+    now_unix_ms, CollectionEntry, EpisodeNumber, MalId, MediaCard, MediaCardTable, MediaFormat,
+    MediaId, SafeImageUrl, Score100, ShelfKind, ShelfSnapshot, ViewportRange, WatchStatus,
 };
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use tempfile::tempdir;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
 
 fn bench_core_hot_paths(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -74,12 +67,18 @@ fn bench_core_hot_paths(c: &mut Criterion) {
     handle
         .inner()
         .db()
-        .swr_set("anilist:home:shelves:v3", &shelves, now_ms(), 3600, None)
+        .swr_set(
+            "anilist:home:shelves:v3",
+            &shelves,
+            now_unix_ms(),
+            3600,
+            None,
+        )
         .unwrap();
     handle
         .inner()
         .db()
-        .set_setting("dataset_checked_at_ms", &now_ms(), now_ms())
+        .set_setting("dataset_checked_at_ms", &now_unix_ms(), now_unix_ms())
         .unwrap();
     handle
         .inner()

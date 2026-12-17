@@ -12,6 +12,7 @@ use smol_str::SmolStr;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::amd_sr;
 #[cfg(target_os = "linux")]
 use super::egl_gl::{EglOffscreenContext, egl_get_proc_address};
 use super::libmpv_ffi::{
@@ -20,8 +21,8 @@ use super::libmpv_ffi::{
     MpvGlRenderer, MpvInstance, MpvSwRenderer, error_string,
 };
 use super::{
-    MpvLaunchRequest, PlayerIpcCmd, PlayerState, STREAM_USER_AGENT, VideoFrame,
-    resolve_shader_chain, shader_cache_dir,
+    MpvLaunchRequest, PlayerIpcCmd, PlayerState, RTX_VSR_VF, STREAM_USER_AGENT, VideoFrame,
+    effective_upscale_mode, resolve_shader_chain, shader_cache_dir,
 };
 
 const MAX_RENDER_W: u32 = 1920;
@@ -40,6 +41,7 @@ const PROP_MUTE: u64 = 8;
 const PROP_SPEED: u64 = 9;
 const PROP_VIDEO_W: u64 = 10;
 const PROP_VIDEO_H: u64 = 11;
+const PROP_OUTPUT_W: u64 = 12;
 
 struct RenderSignal {
     dirty: Mutex<bool>,
@@ -51,6 +53,17 @@ struct RenderSignal {
 struct RenderDims {
     w: AtomicU32,
     h: AtomicU32,
+}
+
+impl RenderDims {
+    fn update(&self, width: u32, height: u32, is_gpu: bool, mode: PlayerUpscaleMode) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (w, h) = fit_video_dimensions_for_upscale(width, height, render_upscaled(is_gpu, mode));
+        self.w.store(w, Ordering::Relaxed);
+        self.h.store(h, Ordering::Relaxed);
+    }
 }
 
 unsafe extern "C" fn on_render_update(cb_ctx: *mut c_void) {
@@ -81,46 +94,36 @@ fn wake_render(signal: &RenderSignal, force_frame: bool) {
     }
 }
 
+fn render_upscaled(is_gpu: bool, mode: PlayerUpscaleMode) -> bool {
+    // AMF processes video before both the OpenGL and software renderers.
+    mode == PlayerUpscaleMode::AmdVideoSr || (is_gpu && mode != PlayerUpscaleMode::Off)
+}
+
 fn apply_embedded_upscale_mode(
     mpv: &MpvInstance,
     mode: PlayerUpscaleMode,
     is_gpu: bool,
 ) -> Result<(), String> {
+    let mode = effective_upscale_mode(mode);
     if is_gpu {
-        let (scaler, cscaler, deband, yes_no, antiring, load_shader) = match mode {
-            PlayerUpscaleMode::Off => ("bilinear", "bilinear", "no", "no", "0", false),
-            PlayerUpscaleMode::HighQuality
-            | PlayerUpscaleMode::Anime4kFast
-            | PlayerUpscaleMode::Anime4kQuality
-            | PlayerUpscaleMode::Anime4kDenoise => {
-                ("ewa_lanczossharp", "ewa_lanczos", "yes", "yes", "0.6", true)
+        if mode == PlayerUpscaleMode::RtxVsr {
+            let _ = mpv.command(&["change-list", "glsl-shaders", "clr", ""]);
+            let _ = mpv.command(&["set", "dscale", "mitchell"]);
+            let _ = mpv.command(&["set", "deband", "yes"]);
+            if let Err(err) = mpv.command(&["vf", "set", RTX_VSR_VF]) {
+                tracing::warn!(error = %err, "d3d11vpp RTX VSR filter failed; clearing vf");
+                let _ = mpv.command(&["vf", "clr", ""]);
+                return Err(err);
             }
-        };
-        let _ = mpv.command(&["set", "scale", scaler]);
-        let _ = mpv.command(&["set", "cscale", cscaler]);
-        let _ = mpv.command(&[
-            "set",
-            "dscale",
-            if mode == PlayerUpscaleMode::Off {
-                "bilinear"
-            } else {
-                "mitchell"
-            },
-        ]);
-        let _ = mpv.command(&["set", "deband", deband]);
-        let _ = mpv.command(&["set", "sigmoid-upscaling", yes_no]);
-        let _ = mpv.command(&["set", "correct-downscaling", yes_no]);
-        let _ = mpv.command(&["set", "scale-antiring", antiring]);
+            return Ok(());
+        }
 
-        if load_shader {
-            if let Some(chain) = resolve_shader_chain(mode) {
-                let shader_count = chain.split(':').count();
-                mpv.command(&["change-list", "glsl-shaders", "set", &chain])?;
-                tracing::info!(?mode, shader_count, "loaded GLSL shader chain on GPU renderer");
-            } else {
-                tracing::warn!(?mode, "GLSL shader files not found; using GPU ewa_lanczossharp");
-                let _ = mpv.command(&["change-list", "glsl-shaders", "clr", ""]);
-            }
+        let _ = mpv.command(&["vf", "clr", ""]);
+        for (name, value) in super::scale_properties(mode) {
+            let _ = mpv.command(&["set", name, value]);
+        }
+        if let Some(chain) = resolve_shader_chain(mode) {
+            mpv.command(&["change-list", "glsl-shaders", "set", &chain])?;
         } else {
             let _ = mpv.command(&["change-list", "glsl-shaders", "clr", ""]);
         }
@@ -128,19 +131,27 @@ fn apply_embedded_upscale_mode(
     } else {
         let (fast, scaler, vf) = match mode {
             PlayerUpscaleMode::Off => ("yes", "bilinear", None),
-            PlayerUpscaleMode::HighQuality => ("no", "lanczos", None),
             PlayerUpscaleMode::Anime4kFast => ("no", "lanczos", Some("lavfi=[unsharp=5:5:0.75:5:5:0.0]")),
-            PlayerUpscaleMode::Anime4kQuality => ("no", "spline", Some("lavfi=[unsharp=5:5:1.1:5:5:0.0]")),
+            PlayerUpscaleMode::HighQuality | PlayerUpscaleMode::Anime4kQuality => {
+                ("no", "spline", Some("lavfi=[unsharp=5:5:1.1:5:5:0.0]"))
+            }
             PlayerUpscaleMode::Anime4kDenoise => (
                 "no",
                 "spline",
                 Some("lavfi=[hqdn3d=2:2:4:4,unsharp=5:5:0.8:5:5:0.0]"),
             ),
+            PlayerUpscaleMode::RtxVsr => ("no", "lanczos", Some(RTX_VSR_VF)),
+            PlayerUpscaleMode::AmdVideoSr => ("no", "lanczos", None),
         };
         let _ = mpv.command(&["set", "sws-fast", fast]);
         let _ = mpv.command(&["set", "sws-scaler", scaler]);
         match vf {
-            Some(filter) => mpv.command(&["vf", "set", filter])?,
+            Some(filter) => {
+                if let Err(err) = mpv.command(&["vf", "set", filter]) {
+                    let _ = mpv.command(&["vf", "clr", ""]);
+                    return Err(err);
+                }
+            }
             None => {
                 let _ = mpv.command(&["vf", "clr", ""]);
             }
@@ -285,7 +296,15 @@ pub(super) fn run_embedded_session(
 
     let init_res = (|| -> Result<(), String> {
         mpv.set_option("vo", "libmpv")?;
-        mpv.set_option("hwdec", "auto-copy")?;
+        #[cfg(windows)]
+        let hwdec_opt = if effective_upscale_mode(req.upscale_mode) == PlayerUpscaleMode::RtxVsr {
+            "d3d11va-copy"
+        } else {
+            "auto-copy"
+        };
+        #[cfg(not(windows))]
+        let hwdec_opt = "auto-copy";
+        mpv.set_option("hwdec", hwdec_opt)?;
         mpv.set_option("keep-open", "yes")?;
         mpv.set_option("idle", "yes")?;
         mpv.set_option("osc", "no")?;
@@ -355,6 +374,7 @@ pub(super) fn run_embedded_session(
         mpv.observe(PROP_SPEED, "speed", MPV_FORMAT_DOUBLE)?;
         mpv.observe(PROP_VIDEO_W, "video-params/w", MPV_FORMAT_INT64)?;
         mpv.observe(PROP_VIDEO_H, "video-params/h", MPV_FORMAT_INT64)?;
+        mpv.observe(PROP_OUTPUT_W, "video-out-params/w", MPV_FORMAT_INT64)?;
         Ok(())
     })();
 
@@ -494,12 +514,13 @@ pub(super) fn run_embedded_session(
         }
     };
 
-    if is_gpu && req.upscale_mode != PlayerUpscaleMode::Off {
+    let mut current_upscale = effective_upscale_mode(req.upscale_mode);
+    if render_upscaled(is_gpu, current_upscale) {
         dims.w.store(UPSCALE_RENDER_W, Ordering::Relaxed);
         dims.h.store(UPSCALE_RENDER_H, Ordering::Relaxed);
     }
 
-    if let Err(err) = apply_embedded_upscale_mode(&mpv, req.upscale_mode, is_gpu) {
+    if let Err(err) = apply_embedded_upscale_mode(&mpv, current_upscale, is_gpu) {
         tracing::warn!(error = %err, "initial upscale mode apply failed");
     }
 
@@ -542,7 +563,8 @@ pub(super) fn run_embedded_session(
     let mut op_skipped = false;
     let mut file_loaded = false;
     let mut last_save = Instant::now();
-    let mut current_upscale = req.upscale_mode;
+    let mut amd_probe = amd_sr::Probe::new(current_upscale);
+    let mut output_w = 0;
     let mut last_emit = Instant::now();
 
     loop {
@@ -598,19 +620,13 @@ pub(super) fn run_embedded_session(
                     force_emit = true;
                 }
                 PlayerIpcCmd::SetUpscaleMode(mode) => {
-                    current_upscale = mode;
-                    if let Err(err) = apply_embedded_upscale_mode(&mpv, mode, is_gpu) {
-                        tracing::warn!(error = %err, ?mode, "failed to switch upscale mode");
+                    let effective = effective_upscale_mode(mode);
+                    current_upscale = effective;
+                    amd_probe = amd_sr::Probe::new(effective);
+                    if let Err(err) = apply_embedded_upscale_mode(&mpv, effective, is_gpu) {
+                        tracing::warn!(error = %err, ?effective, "failed to switch upscale mode");
                     }
-                    if video_w > 0 && video_h > 0 {
-                        let (fw, fh) = fit_video_dimensions_for_upscale(
-                            video_w,
-                            video_h,
-                            is_gpu && mode != PlayerUpscaleMode::Off,
-                        );
-                        dims.w.store(fw, Ordering::Relaxed);
-                        dims.h.store(fh, Ordering::Relaxed);
-                    }
+                    dims.update(video_w, video_h, is_gpu, current_upscale);
                     wake_render(&signal, true);
                     force_emit = true;
                 }
@@ -766,31 +782,16 @@ pub(super) fn run_embedded_session(
                         speed_x100 = ((val * 100.0).round() as u16).clamp(25, 300);
                         dirty_state = true;
                     }
-                    (PROP_VIDEO_W, DecodedMpvProperty::Int64(val)) => {
-                        if val > 0 {
-                            video_w = u32::try_from(val).unwrap_or(MAX_RENDER_W);
-                            if video_h > 0 {
-                                let (fw, fh) = fit_video_dimensions_for_upscale(
-                                    video_w,
-                                    video_h,
-                                    is_gpu && current_upscale != PlayerUpscaleMode::Off,
-                                );
-                                dims.w.store(fw, Ordering::Relaxed);
-                                dims.h.store(fh, Ordering::Relaxed);
-                            }
-                        }
+                    (PROP_OUTPUT_W, DecodedMpvProperty::Int64(val)) => {
+                        output_w = u32::try_from(val).unwrap_or_default();
+                    }
+                    (PROP_VIDEO_W, DecodedMpvProperty::Int64(val)) if val > 0 => {
+                        video_w = u32::try_from(val).unwrap_or(MAX_RENDER_W);
+                        dims.update(video_w, video_h, is_gpu, current_upscale);
                     }
                     (PROP_VIDEO_H, DecodedMpvProperty::Int64(val)) if val > 0 => {
                         video_h = u32::try_from(val).unwrap_or(MAX_RENDER_H);
-                        if video_w > 0 {
-                            let (fw, fh) = fit_video_dimensions_for_upscale(
-                                video_w,
-                                video_h,
-                                is_gpu && current_upscale != PlayerUpscaleMode::Off,
-                            );
-                            dims.w.store(fw, Ordering::Relaxed);
-                            dims.h.store(fh, Ordering::Relaxed);
-                        }
+                        dims.update(video_w, video_h, is_gpu, current_upscale);
                     }
                     _ => {}
                 },
@@ -799,6 +800,20 @@ pub(super) fn run_embedded_session(
         }
         if should_exit {
             break;
+        }
+
+        if let Some(action) = amd_probe.poll(video_w, output_w, paused || buffering, Instant::now()) {
+            if action == amd_sr::Action::Disable
+                || mpv.command(&["vf", "set", amd_sr::FILTER]).is_err()
+            {
+                tracing::warn!("AMD Video SR did not upscale the video, disabling for this session");
+                amd_probe = amd_sr::Probe::Done;
+                current_upscale = PlayerUpscaleMode::Off;
+                let _ = apply_embedded_upscale_mode(&mpv, current_upscale, is_gpu);
+                dims.update(video_w, video_h, is_gpu, current_upscale);
+                wake_render(&signal, true);
+                dirty_state = true;
+            }
         }
 
         if duration_sec > 0 && (dirty_state || last_save.elapsed() >= Duration::from_secs(2)) {
@@ -960,8 +975,6 @@ mod tests {
         let fbo = egl.ensure_fbo(2560, 1440).expect("create 1440p GL FBO");
         assert!(fbo > 0);
 
-        apply_embedded_upscale_mode(&mpv, PlayerUpscaleMode::HighQuality, true)
-            .expect("load Vulkan HQ shaders on GPU renderer");
         apply_embedded_upscale_mode(&mpv, PlayerUpscaleMode::Anime4kQuality, true)
             .expect("load Anime4kQuality shaders on GPU renderer");
 

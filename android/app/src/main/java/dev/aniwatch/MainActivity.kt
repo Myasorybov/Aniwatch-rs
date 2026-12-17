@@ -267,7 +267,13 @@ class MainActivity : ComponentActivity() {
                             minimized = state.playbackMinimized,
                             autoSkipOpening = state.settings.autoSkipOpening,
                             autoNextEpisode = state.settings.autoNextEpisode,
+                            upscaleMode = state.settings.playerUpscale,
                             controller = playerController,
+                            onChangeUpscaleMode = { mode ->
+                                if (state.settings.playerUpscale != mode) {
+                                    viewModel.updateSettings(state.settings.copy(playerUpscale = mode))
+                                }
+                            },
                             onUpdateHud = viewModel::updatePlaybackHud,
                             onSavePosition = viewModel::saveWatchPosition,
                             onSwitchEpisode = viewModel::switchPlaybackEpisode,

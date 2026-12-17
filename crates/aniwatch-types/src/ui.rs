@@ -158,6 +158,8 @@ pub enum PlayerUpscaleMode {
     Anime4kFast = 2,
     Anime4kQuality = 3,
     Anime4kDenoise = 4,
+    RtxVsr = 5,
+    AmdVideoSr = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -186,7 +188,6 @@ pub struct ProxyDiagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub prefer_russian_titles: bool,
-    pub enable_ncnn_upscale: bool,
     pub auto_skip_opening: bool,
     pub auto_next_episode: bool,
     pub cover_cache_budget_mib: u16,
@@ -202,7 +203,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             prefer_russian_titles: true,
-            enable_ncnn_upscale: true,
             auto_skip_opening: false,
             auto_next_episode: true,
             cover_cache_budget_mib: 256,

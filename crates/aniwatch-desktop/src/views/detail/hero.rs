@@ -1,4 +1,7 @@
+use aniwatch_types::{ImageVariant, LoadPriority};
 use rust_glass::prelude::*;
+
+use crate::image_cache::DecodedImageKey;
 
 use crate::theme::{ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM};
 
@@ -13,45 +16,25 @@ const WATCH_STATUS_OPTIONS: [(aniwatch_types::WatchStatus, &str); 6] = [
     (aniwatch_types::WatchStatus::Dropped, "Брошено"),
 ];
 
+type Texture = (ImageId, u32, u32);
+
 pub fn warm_detail_header_textures(
     detail: &aniwatch_types::MediaDetail,
     priority: aniwatch_types::LoadPriority,
-    upscale: bool,
     cache: &mut crate::image_cache::L1ImageCache,
     bridge: &crate::runtime::CoreBridge,
-) {
-    if let Some(ref banner_url) = detail.banner_url {
-        let banner_id = crate::image_cache::synthetic_image_media_id(banner_url.as_str());
-        let _ = DetailView::ensure_image(
-            banner_id,
-            aniwatch_types::ImageVariant::Banner,
-            banner_url.clone(),
-            2560,
-            1440,
-            upscale,
-            priority,
-            cache,
-            bridge,
-        );
-    }
-    if let Some(cover_url) = detail
+) -> (Option<Texture>, Option<Texture>) {
+    let banner = detail.banner_url.as_ref().and_then(|url| {
+        bridge.cached_image(cache, DecodedImageKey::banner(url), Some(url), priority)
+    });
+    let cover = detail
         .card
         .cover_url
         .as_ref()
-        .or(detail.card.thumb_url.as_ref())
-    {
-        let _ = DetailView::ensure_image(
-            detail.card.id,
-            aniwatch_types::ImageVariant::Cover,
-            cover_url.clone(),
-            520,
-            756,
-            upscale,
-            priority,
-            cache,
-            bridge,
-        );
-    }
+        .or(detail.card.thumb_url.as_ref());
+    let key = DecodedImageKey::new(detail.card.id, ImageVariant::Cover, 520, 756);
+    let poster = bridge.cached_image(cache, key, cover, priority);
+    (banner, poster)
 }
 
 pub(super) fn draw_hero(
@@ -60,7 +43,6 @@ pub(super) fn draw_hero(
     bridge: &crate::runtime::CoreBridge,
     cache: &mut crate::image_cache::L1ImageCache,
     pal: ApplePalette,
-    upscale: bool,
 ) -> super::DetailAction {
     let mut action = super::DetailAction::None;
     let Some(ref detail) = view.detail else {
@@ -78,48 +60,8 @@ pub(super) fn draw_hero(
     let banner_rect = Rect::from_min_size(ui.cursor, vec2(ui.available_width(), 336.0));
     ui.space(36.0);
 
-    let banner_tex = detail
-        .banner_url
-        .as_ref()
-        .map(|url| {
-            (
-                crate::image_cache::synthetic_image_media_id(url.as_str()),
-                aniwatch_types::ImageVariant::Banner,
-                url.clone(),
-            )
-        })
-        .and_then(|(img_media_id, variant, url)| {
-            DetailView::ensure_image(
-                img_media_id,
-                variant,
-                url,
-                2560,
-                1440,
-                upscale,
-                aniwatch_types::LoadPriority::Visible,
-                cache,
-                bridge,
-            )
-        });
-
-    let poster_tex = detail
-        .card
-        .cover_url
-        .clone()
-        .or_else(|| detail.card.thumb_url.clone())
-        .and_then(|url| {
-            DetailView::ensure_image(
-                media_id,
-                aniwatch_types::ImageVariant::Cover,
-                url,
-                520,
-                756,
-                upscale,
-                aniwatch_types::LoadPriority::Visible,
-                cache,
-                bridge,
-            )
-        });
+    let (banner_tex, poster_tex) =
+        warm_detail_header_textures(detail, LoadPriority::Visible, cache, bridge);
 
     {
         let mut p = ui.painter();

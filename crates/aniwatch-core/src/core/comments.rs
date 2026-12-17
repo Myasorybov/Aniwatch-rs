@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use aniwatch_store::CacheLookup;
 use aniwatch_types::{CatalogSource, MalId, MediaId, ShikimoriCommentsPage};
-use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
@@ -32,27 +31,20 @@ impl CoreHandle {
             }
         }
         .or_else(|| {
-            (self.0.effective_catalog_source().0 == CatalogSource::Shikimori)
+            (self.0.catalog_route().active == CatalogSource::Shikimori)
                 .then(|| MalId::new(media_id.as_nonzero()))
         });
 
         let Some(mal) = resolved_mal else {
-            let empty = ShikimoriCommentsPage {
-                media_id,
-                mal_id: None,
-                topic_id: None,
-                page,
-                desc,
-                has_more: false,
-                comments: Box::new([]),
-            };
-            self.0
-                .emit(CoreEvent::CommentsLoaded(Arc::new(empty.clone())));
-            return Ok(empty);
+            return Ok(self.empty_comments(media_id, None, page, desc));
         };
 
         let now_ms = now_unix_ms();
-        let swr_key = format!("shiki:comments:v1:m{}:p{page}:d{}", mal.get(), u8::from(desc));
+        let swr_key = format!(
+            "shiki:comments:v1:m{}:p{page}:d{}",
+            mal.get(),
+            u8::from(desc)
+        );
 
         if page <= 3 {
             let db = Arc::clone(&self.0.db);
@@ -62,31 +54,45 @@ impl CoreHandle {
             })
             .await??;
 
-            match lookup {
-                CacheLookup::Fresh(mut cached) => {
-                    cached.media_id = media_id;
-                    self.0
-                        .emit(CoreEvent::CommentsLoaded(Arc::new(cached.clone())));
-                    return Ok(cached);
-                }
-                CacheLookup::Stale(mut cached) => {
-                    cached.media_id = media_id;
-                    self.0
-                        .emit(CoreEvent::CommentsLoaded(Arc::new(cached.clone())));
+            if let Some((mut cached, stale)) = lookup.into_hit() {
+                cached.media_id = media_id;
+                self.0
+                    .emit(CoreEvent::CommentsLoaded(Arc::new(cached.clone())));
+                if stale {
                     let bg = self.clone();
                     tokio::spawn(async move {
                         let _ = bg
-                            .fetch_and_store_comments_network(media_id, mal, page, desc, &swr_key)
+                            .fetch_and_store_comments_network(media_id, mal, page, desc, swr_key)
                             .await;
                     });
-                    return Ok(cached);
                 }
-                CacheLookup::Miss => {}
+                return Ok(cached);
             }
         }
 
-        self.fetch_and_store_comments_network(media_id, mal, page, desc, &swr_key)
+        self.fetch_and_store_comments_network(media_id, mal, page, desc, swr_key)
             .await
+    }
+
+    fn empty_comments(
+        &self,
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        page: u16,
+        desc: bool,
+    ) -> ShikimoriCommentsPage {
+        let empty = ShikimoriCommentsPage {
+            media_id,
+            mal_id,
+            topic_id: None,
+            page,
+            desc,
+            has_more: false,
+            comments: Box::new([]),
+        };
+        self.0
+            .emit(CoreEvent::CommentsLoaded(Arc::new(empty.clone())));
+        empty
     }
 
     async fn fetch_and_store_comments_network(
@@ -95,7 +101,7 @@ impl CoreHandle {
         mal_id: MalId,
         page: u16,
         desc: bool,
-        swr_key: &str,
+        swr_key: String,
     ) -> Result<ShikimoriCommentsPage, CoreError> {
         let cancel = CancellationToken::new();
         let clients = self.0.clients();
@@ -104,14 +110,12 @@ impl CoreHandle {
 
         let db = Arc::clone(&self.0.db);
         let topic_key_clone = topic_key.clone();
-        let topic_lookup = tokio::task::spawn_blocking(move || {
-            db.swr_get::<u32>(&topic_key_clone, now_ms)
-        })
-        .await??;
+        let topic_lookup =
+            tokio::task::spawn_blocking(move || db.swr_get::<u32>(&topic_key_clone, now_ms))
+                .await??;
 
         let topic_id = match topic_lookup {
-            CacheLookup::Fresh(tid) => Some(tid),
-            CacheLookup::Stale(tid) => Some(tid),
+            CacheLookup::Fresh(tid) | CacheLookup::Stale(tid) => Some(tid),
             CacheLookup::Miss => {
                 let fetched = clients
                     .shikimori
@@ -130,18 +134,7 @@ impl CoreHandle {
         };
 
         let Some(topic_id) = topic_id else {
-            let empty = ShikimoriCommentsPage {
-                media_id,
-                mal_id: Some(mal_id),
-                topic_id: None,
-                page,
-                desc,
-                has_more: false,
-                comments: Box::new([]),
-            };
-            self.0
-                .emit(CoreEvent::CommentsLoaded(Arc::new(empty.clone())));
-            return Ok(empty);
+            return Ok(self.empty_comments(media_id, Some(mal_id), page, desc));
         };
 
         let (comments, has_more) = clients
@@ -160,23 +153,25 @@ impl CoreHandle {
             comments,
         };
 
-        if page <= 3 {
+        let result = if page <= 3 {
             let db = Arc::clone(&self.0.db);
-            let key_owned = swr_key.to_owned();
-            let to_store = result.clone();
-            let store_ms = now_unix_ms();
             tokio::task::spawn_blocking(move || {
-                db.swr_set(&key_owned, &to_store, store_ms, SHIKI_COMMENTS_TTL_SECS, None)
+                db.swr_set(
+                    &swr_key,
+                    &result,
+                    now_unix_ms(),
+                    SHIKI_COMMENTS_TTL_SECS,
+                    None,
+                )?;
+                Ok::<_, aniwatch_store::StoreError>(result)
             })
-            .await??;
-        }
+            .await??
+        } else {
+            result
+        };
 
         self.0
             .emit(CoreEvent::CommentsLoaded(Arc::new(result.clone())));
         Ok(result)
     }
-}
-
-pub(super) fn comment_error_message(err: &CoreError) -> SmolStr {
-    SmolStr::from(err.to_string())
 }

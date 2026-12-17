@@ -45,9 +45,5 @@ android/.kotlin/
 android/**/build/
 android/**/.cxx/
 
-# Converted NCNN upscale models (installed locally)
-assets/models/*.bin
-assets/models/*.param
-
 # Downloaded Anime4K shaders (installed locally)
 assets/shaders/*.glsl

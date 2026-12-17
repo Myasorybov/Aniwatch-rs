@@ -31,7 +31,9 @@ const UPSTREAM_MAX_RETRIES: usize = 2;
 #[must_use]
 pub fn is_hls_playlist_url(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.to_ascii_lowercase().ends_with(".m3u8")
+    path.as_bytes()
+        .last_chunk::<5>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".m3u8"))
 }
 
 /// Local loopback (`127.0.0.1`) HTTP/1.1 HLS accelerator backed by `reqwest` HTTP/2 pooling,
@@ -1800,6 +1802,13 @@ mod tests {
         ));
         assert!(!is_hls_playlist_url("https://v.animethemes.moe/Frieren-OP1.webm"));
         assert!(!is_hls_playlist_url("https://cdn.example.com/video.mp4"));
+        assert!(is_hls_playlist_url(
+            "https://cdn.example.com/серия.M3U8#start"
+        ));
+        assert!(!is_hls_playlist_url(
+            "https://cdn.example.com/video.mp4?next=a.m3u8"
+        ));
+        assert!(!is_hls_playlist_url("短"));
     }
 
     #[test]

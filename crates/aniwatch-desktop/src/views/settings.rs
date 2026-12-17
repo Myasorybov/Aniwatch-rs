@@ -7,22 +7,18 @@ use aniwatch_types::{
 };
 use rust_glass::prelude::*;
 
+use smallvec::SmallVec;
+
 use crate::image_cache::L1ImageCache;
-use crate::player::{anime4k_shaders_installed, upscale_mode_label};
+use crate::player::{
+    anime4k_shaders_installed, available_upscale_modes, effective_upscale_mode, upscale_mode_label,
+};
 use crate::runtime::CoreBridge;
 use crate::theme::{ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
-use crate::upscaler::UpscalerStatus;
 
 const SKIN_LABELS: [&str; 3] = ["AMOLED", "Тёмная", "Светлая"];
 const SOURCE_LABELS: [&str; 3] = ["Авто", "Shikimori", "AniList"];
 const PROXY_LABELS: [&str; 4] = ["Выкл", "Система", "HTTP", "SOCKS5"];
-const UPSCALE_MODES: [PlayerUpscaleMode; 5] = [
-    PlayerUpscaleMode::Off,
-    PlayerUpscaleMode::HighQuality,
-    PlayerUpscaleMode::Anime4kFast,
-    PlayerUpscaleMode::Anime4kQuality,
-    PlayerUpscaleMode::Anime4kDenoise,
-];
 
 pub struct SettingsView {
     pub(super) theme_skin: ThemeSkin,
@@ -209,25 +205,25 @@ impl SettingsView {
 
                     // 2. Плеер и апскейлинг
                     section(ui, "Плеер и апскейлинг", |ui| {
-                        SettingsRow::new("Апскейлер видео (libmpv / Anime4K)")
+                        let modes = available_upscale_modes();
+                        let mut active_mode = effective_upscale_mode(self.settings.player_upscale);
+                        let labels: SmallVec<[&str; 6]> =
+                            modes.iter().map(|&m| upscale_mode_label(m)).collect();
+                        SettingsRow::new("Апскейлер видео")
                             .icon(Icon::Play, pal.accent)
                             .show(ui, |ui| {
-                                let labels: [&str; 5] = [
-                                    upscale_mode_label(UPSCALE_MODES[0]),
-                                    upscale_mode_label(UPSCALE_MODES[1]),
-                                    upscale_mode_label(UPSCALE_MODES[2]),
-                                    upscale_mode_label(UPSCALE_MODES[3]),
-                                    upscale_mode_label(UPSCALE_MODES[4]),
-                                ];
-                                let mut idx = UPSCALE_MODES
+                                let mut idx = modes
                                     .iter()
-                                    .position(|&m| m == self.settings.player_upscale)
+                                    .position(|&m| m == active_mode)
                                     .unwrap_or(0);
                                 let prev = idx;
                                 ComboBox::new(&mut idx, &labels).width(180.0).show(ui);
                                 if idx != prev {
-                                    self.settings.player_upscale = UPSCALE_MODES[idx];
-                                    self.save_settings(bridge);
+                                    if let Some(&picked) = modes.get(idx) {
+                                        active_mode = picked;
+                                        self.settings.player_upscale = picked;
+                                        self.save_settings(bridge);
+                                    }
                                 }
                             });
 
@@ -241,22 +237,11 @@ impl SettingsView {
                                 }
                             });
 
-                        let ncnn_label = match bridge.upscaler_status() {
-                            UpscalerStatus::Vulkan => "2× NCNN апскейл обложек (Vulkan)",
-                            UpscalerStatus::Cpu => "2× NCNN апскейл обложек (CPU)",
-                            UpscalerStatus::Unavailable => "2× NCNN апскейл обложек (модель не найдена)",
-                        };
-                        SettingsRow::new(ncnn_label)
-                            .icon(Icon::Photo, pal.accent)
-                            .show(ui, |ui| {
-                                let prev = self.settings.enable_ncnn_upscale;
-                                ui.add(Toggle::new(&mut self.settings.enable_ncnn_upscale));
-                                if self.settings.enable_ncnn_upscale != prev {
-                                    self.save_settings(bridge);
-                                }
-                            });
-
-                        let shader_note = if self.shaders_installed {
+                        let shader_note = if active_mode == PlayerUpscaleMode::AmdVideoSr {
+                            "Увеличение до 2×. Нужны совместимая Radeon, AMD AMF и фильтр sr_amf в mpv. Если фильтр недоступен, апскейл отключится для этой серии."
+                        } else if active_mode == PlayerUpscaleMode::RtxVsr {
+                            "RTX Video Super Resolution (только Windows): требует NVIDIA RTX 20/30/40/50+, mpv ≥ 0.39 и включённый RTX VSR в NVIDIA App / Панели управления NVIDIA"
+                        } else if self.shaders_installed {
                             "Шейдеры Anime4K установлены в ~/.local/share/aniwatch/shaders"
                         } else {
                             "Шейдеры Anime4K не найдены — используется встроенный GPU ewa_lanczossharp"

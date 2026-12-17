@@ -8,9 +8,9 @@ use aniwatch_types::{
     AccountProfile, AccountSyncSummary, AppSettings, AuthStatus, CatalogSort, CatalogSource,
     DownloadEpisodeRequest, DownloadStatus, DownloadedEpisode, EpisodeNumber,
     HomeFeedPage, HomeSnapshot, ImageVariant, LoadPriority, MalId, MediaDetail, MediaFormat,
-    MediaId, MediaSeason, NetHealth, OAuthProvider, ProxyDiagnostics, SafeImageUrl, SearchFilter,
-    SearchResults, ShelfKind, ShelfSnapshot, ShikimoriCommentsPage, ThemeSkin, ValidationError,
-    ViewportRange, WatchStatus,
+    MediaId, MediaSeason, NetHealth, OAuthProvider, PlayerUpscaleMode, ProxyDiagnostics,
+    SafeImageUrl, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot, ShikimoriCommentsPage,
+    ThemeSkin, ValidationError, ViewportRange, WatchStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -266,6 +266,43 @@ impl From<FfiThemeSkin> for ThemeSkin {
             FfiThemeSkin::Dark => Self::Dark,
             FfiThemeSkin::Light => Self::Light,
             FfiThemeSkin::Amoled => Self::Amoled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPlayerUpscaleMode {
+    Off,
+    HighQuality,
+    Anime4kFast,
+    Anime4kQuality,
+    Anime4kDenoise,
+    RtxVsr,
+}
+
+impl From<PlayerUpscaleMode> for FfiPlayerUpscaleMode {
+    fn from(v: PlayerUpscaleMode) -> Self {
+        match v {
+            PlayerUpscaleMode::Off => Self::Off,
+            // Android's Media3 player has no AMF backend.
+            PlayerUpscaleMode::HighQuality | PlayerUpscaleMode::AmdVideoSr => Self::HighQuality,
+            PlayerUpscaleMode::Anime4kFast => Self::Anime4kFast,
+            PlayerUpscaleMode::Anime4kQuality => Self::Anime4kQuality,
+            PlayerUpscaleMode::Anime4kDenoise => Self::Anime4kDenoise,
+            PlayerUpscaleMode::RtxVsr => Self::RtxVsr,
+        }
+    }
+}
+
+impl From<FfiPlayerUpscaleMode> for PlayerUpscaleMode {
+    fn from(v: FfiPlayerUpscaleMode) -> Self {
+        match v {
+            FfiPlayerUpscaleMode::Off => Self::Off,
+            FfiPlayerUpscaleMode::HighQuality => Self::HighQuality,
+            FfiPlayerUpscaleMode::Anime4kFast => Self::Anime4kFast,
+            FfiPlayerUpscaleMode::Anime4kQuality => Self::Anime4kQuality,
+            FfiPlayerUpscaleMode::Anime4kDenoise => Self::Anime4kDenoise,
+            FfiPlayerUpscaleMode::RtxVsr => Self::RtxVsr,
         }
     }
 }
@@ -669,25 +706,23 @@ pub struct FfiAppSettings {
     pub preferred_quality: u16,
     pub catalog_source: FfiCatalogSource,
     pub theme_skin: FfiThemeSkin,
+    pub player_upscale: FfiPlayerUpscaleMode,
     pub censorship_enabled: bool,
 }
 
-impl FfiAppSettings {
-    /// Overlays the phone-editable fields onto `base`, preserving desktop-only fields
-    /// (`enable_ncnn_upscale`, `player_upscale`) so they are never clobbered.
-    #[must_use]
-    pub fn apply_to(self, base: AppSettings) -> AppSettings {
-        AppSettings {
-            prefer_russian_titles: self.prefer_russian_titles,
-            auto_skip_opening: self.auto_skip_opening,
-            auto_next_episode: self.auto_next_episode,
-            cover_cache_budget_mib: self.cover_cache_budget_mib,
-            max_concurrent_images: self.max_concurrent_images,
-            preferred_quality: self.preferred_quality,
-            catalog_source: self.catalog_source.into(),
-            theme_skin: self.theme_skin.into(),
-            censorship_enabled: self.censorship_enabled,
-            ..base
+impl From<FfiAppSettings> for AppSettings {
+    fn from(s: FfiAppSettings) -> Self {
+        Self {
+            prefer_russian_titles: s.prefer_russian_titles,
+            auto_skip_opening: s.auto_skip_opening,
+            auto_next_episode: s.auto_next_episode,
+            cover_cache_budget_mib: s.cover_cache_budget_mib,
+            max_concurrent_images: s.max_concurrent_images,
+            preferred_quality: s.preferred_quality,
+            catalog_source: s.catalog_source.into(),
+            theme_skin: s.theme_skin.into(),
+            player_upscale: s.player_upscale.into(),
+            censorship_enabled: s.censorship_enabled,
         }
     }
 }
@@ -703,6 +738,7 @@ impl From<AppSettings> for FfiAppSettings {
             preferred_quality: s.preferred_quality,
             catalog_source: s.catalog_source.into(),
             theme_skin: s.theme_skin.into(),
+            player_upscale: s.player_upscale.into(),
             censorship_enabled: s.censorship_enabled,
         }
     }

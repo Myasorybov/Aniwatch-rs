@@ -64,6 +64,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -109,6 +110,7 @@ import dev.aniwatch.ui.util.formatClock
 import java.io.File
 import kotlinx.coroutines.delay
 import uniffi.aniwatch_ffi.FfiEpisodeRow
+import uniffi.aniwatch_ffi.FfiPlayerUpscaleMode
 
 private val SpeedOptions = listOf(1.0f to "1×", 1.25f to "1.25×", 1.5f to "1.5×", 2.0f to "2×", 0.75f to "0.75×")
 
@@ -129,7 +131,9 @@ fun Media3PlayerSlot(
     minimized: Boolean,
     autoSkipOpening: Boolean,
     autoNextEpisode: Boolean,
+    upscaleMode: FfiPlayerUpscaleMode,
     controller: PlayerUiController,
+    onChangeUpscaleMode: (FfiPlayerUpscaleMode) -> Unit,
     onUpdateHud: (Boolean, Long, Long) -> Unit,
     onSavePosition: (UInt, UShort, UInt, UInt) -> Unit,
     onSwitchEpisode: (FfiEpisodeRow) -> Unit,
@@ -148,8 +152,29 @@ fun Media3PlayerSlot(
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
 
+    val normalizedUpscale = normalizeAndroidUpscaleMode(upscaleMode)
+    val modeHolder = remember { UpscaleModeHolder(normalizedUpscale) }
+    SideEffect {
+        modeHolder.set(normalizedUpscale)
+    }
+
+    val (maxUpscaleW, maxUpscaleH) = remember(context) {
+        val dm = context.resources.displayMetrics
+        val longSide = maxOf(dm.widthPixels, dm.heightPixels).coerceIn(1920, MAX_MOBILE_UPSCALE_W)
+        val shortSide = minOf(dm.widthPixels, dm.heightPixels).coerceIn(1080, MAX_MOBILE_UPSCALE_H)
+        longSide to shortSide
+    }
+
     val streamKey = playback.localFilePath ?: playback.stream.url
-    val player = remember(streamKey) {
+    var effectsPipelineActive by remember(streamKey) {
+        mutableStateOf(normalizedUpscale != FfiPlayerUpscaleMode.OFF)
+    }
+    var resumePosOnRebuildMs by remember(streamKey) {
+        mutableLongStateOf(playback.initialPositionSec.toLong() * 1000L)
+    }
+    var resumeSpeedOnRebuild by remember(streamKey) { mutableFloatStateOf(1.0f) }
+
+    val player = remember(streamKey, effectsPipelineActive) {
         val httpFactory = DefaultHttpDataSource.Factory().apply {
             setUserAgent(
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
@@ -177,6 +202,9 @@ fun Media3PlayerSlot(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
             .build()
             .apply {
+                if (effectsPipelineActive) {
+                    setVideoEffects(buildVideoUpscaleEffects(modeHolder, maxUpscaleW, maxUpscaleH))
+                }
                 val uri = playback.localFilePath?.let { Uri.fromFile(File(it)) }
                     ?: Uri.parse(playback.stream.url)
                 val item = MediaItem.fromUri(uri)
@@ -191,8 +219,11 @@ fun Media3PlayerSlot(
                 } else {
                     setMediaItem(item)
                 }
-                if (playback.initialPositionSec > 5u) {
-                    seekTo(playback.initialPositionSec.toLong() * 1000L)
+                if (resumePosOnRebuildMs > 5_000L) {
+                    seekTo(resumePosOnRebuildMs)
+                }
+                if (resumeSpeedOnRebuild != 1.0f) {
+                    setPlaybackSpeed(resumeSpeedOnRebuild)
                 }
                 prepare()
                 playWhenReady = true
@@ -203,19 +234,20 @@ fun Media3PlayerSlot(
     var isBuffering by remember(player) { mutableStateOf(true) }
     var posMs by remember(player) { mutableLongStateOf(0L) }
     var durMs by remember(player) { mutableLongStateOf(0L) }
-    var speed by remember(player) { mutableFloatStateOf(1.0f) }
+    var speed by remember(player) { mutableFloatStateOf(resumeSpeedOnRebuild) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTick by remember { mutableStateOf(0) }
     var autoSkippedThisEp by remember(streamKey) { mutableStateOf(false) }
 
     var showTrackSheet by remember { mutableStateOf(false) }
     var showEpisodesSheet by remember { mutableStateOf(false) }
+    var showUpscaleSheet by remember { mutableStateOf(false) }
     var seekFlashText by remember { mutableStateOf<String?>(null) }
     var gestureHudText by remember { mutableStateOf<Pair<Boolean, String>?>(null) } // true=brightness, false=volume
 
     // The full-screen player sits above NavHost. Leave its route intact.
     BackHandler(
-        enabled = !minimized && !showTrackSheet && !showEpisodesSheet,
+        enabled = !minimized && !showTrackSheet && !showEpisodesSheet && !showUpscaleSheet,
         onBack = onClose,
     )
 
@@ -258,6 +290,16 @@ fun Media3PlayerSlot(
         }
     }
 
+    // Sync live mode changes (including when changed in Settings while mini-player is active)
+    LaunchedEffect(normalizedUpscale) {
+        modeHolder.set(normalizedUpscale)
+        if (!effectsPipelineActive && normalizedUpscale != FfiPlayerUpscaleMode.OFF) {
+            resumePosOnRebuildMs = player.currentPosition.coerceAtLeast(0L)
+            resumeSpeedOnRebuild = speed
+            effectsPipelineActive = true
+        }
+    }
+
     // 500ms UI poll + 3s throttled FFI save + auto-skip OP
     LaunchedEffect(player, autoSkipOpening) {
         var saveCounter = 0
@@ -292,8 +334,8 @@ fun Media3PlayerSlot(
     }
 
     // Auto-hide HUD after 3.2s
-    LaunchedEffect(hudVisible, hudTick, isPlaying, showTrackSheet, showEpisodesSheet) {
-        if (hudVisible && isPlaying && !showTrackSheet && !showEpisodesSheet) {
+    LaunchedEffect(hudVisible, hudTick, isPlaying, showTrackSheet, showEpisodesSheet, showUpscaleSheet) {
+        if (hudVisible && isPlaying && !showTrackSheet && !showEpisodesSheet && !showUpscaleSheet) {
             delay(3_200L)
             hudVisible = false
         }
@@ -502,6 +544,21 @@ fun Media3PlayerSlot(
                             TagPill("Офлайн", color = pal.green)
                         }
                     }
+                    // Upscale pill
+                    val upscaleActive = normalizedUpscale != FfiPlayerUpscaleMode.OFF
+                    Text(
+                        text = upscaleModeShortLabel(normalizedUpscale),
+                        style = AniType.captionStrong,
+                        color = if (upscaleActive) pal.onAccent else Color.White,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (upscaleActive) pal.accent else Color.White.copy(alpha = 0.16f))
+                            .clickable {
+                                showUpscaleSheet = true
+                                hudTick++
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                     // Speed pill
                     val curSpeedLabel = SpeedOptions.firstOrNull { it.first == speed }?.second ?: "${speed}×"
                     Text(
@@ -694,6 +751,55 @@ fun Media3PlayerSlot(
                                 showTrackSheet = false
                             },
                             modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showUpscaleSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showUpscaleSheet = false },
+            sheetState = sheetState,
+            containerColor = pal.surfaceCard,
+            contentColor = pal.ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Space.MD.dp)
+                    .padding(bottom = Space.LG.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Апскейлинг видео (GPU)", style = AniType.displayMd, color = pal.ink)
+                AndroidUpscaleModes.forEach { mode ->
+                    val selected = normalizedUpscale == mode
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(Radius.MD.dp))
+                            .background(if (selected) pal.accent.copy(alpha = 0.16f) else pal.surfacePearl)
+                            .clickable {
+                                showUpscaleSheet = false
+                                onChangeUpscaleMode(mode)
+                                seekFlashText = "Апскейл: ${upscaleModeLabel(mode)}"
+                                hudTick++
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = if (selected) "${upscaleModeLabel(mode)} ✓" else upscaleModeLabel(mode),
+                            style = AniType.bodyStrong,
+                            color = if (selected) pal.accent else pal.ink,
+                        )
+                        Text(
+                            text = upscaleModeDescription(mode),
+                            style = AniType.caption,
+                            color = pal.inkMuted,
                         )
                     }
                 }

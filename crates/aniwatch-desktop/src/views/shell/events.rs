@@ -20,10 +20,9 @@ impl AniwatchApp {
             }
             CoreEvent::SpotlightLoaded(detail) => {
                 self.home.apply_spotlight(
-                    Arc::unwrap_or_clone(detail),
+                    detail,
                     &self.bridge,
                     &mut self.cache,
-                    self.enable_ncnn_upscale,
                 );
             }
             CoreEvent::SearchLoaded(res) => {
@@ -56,7 +55,6 @@ impl AniwatchApp {
                     Arc::unwrap_or_clone(table),
                     &self.bridge,
                     &mut self.cache,
-                    self.enable_ncnn_upscale,
                 );
             }
             CoreEvent::WatchHistoryLoaded(entries) => {
@@ -103,7 +101,6 @@ impl AniwatchApp {
                 let skin = settings.theme_skin;
                 let upscale = settings.player_upscale;
                 self.theme_skin = skin;
-                self.enable_ncnn_upscale = settings.enable_ncnn_upscale;
                 apply_skin(
                     skin,
                     self.settings.glass_tint,

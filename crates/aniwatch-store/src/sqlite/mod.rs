@@ -25,12 +25,42 @@ mod swr;
 #[cfg(test)]
 mod tests;
 
+const ID_BATCH_SIZE: usize = 64;
+
+/// Only the placeholder count varies. IDs are always bound as parameters.
+fn prepare_id_query<'a>(
+    conn: &'a Connection,
+    prefix: &'static str,
+    count: usize,
+) -> rusqlite::Result<rusqlite::CachedStatement<'a>> {
+    debug_assert!((1..=ID_BATCH_SIZE).contains(&count));
+    let mut sql = String::with_capacity(prefix.len() + count * 2 + 5);
+    sql.push_str(prefix);
+    sql.push_str(" IN (?");
+    for _ in 1..count {
+        sql.push_str(",?");
+    }
+    sql.push(')');
+    conn.prepare_cached(&sql)
+}
+
 /// Result of an SWR cache lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheLookup<T> {
     Fresh(T),
     Stale(T),
     Miss,
+}
+
+impl<T> CacheLookup<T> {
+    /// Returns the cached value and whether it needs a background refresh.
+    pub fn into_hit(self) -> Option<(T, bool)> {
+        match self {
+            Self::Fresh(value) => Some((value, false)),
+            Self::Stale(value) => Some((value, true)),
+            Self::Miss => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]

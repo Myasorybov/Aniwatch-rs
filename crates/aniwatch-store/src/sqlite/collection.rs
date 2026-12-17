@@ -1,87 +1,102 @@
-use aniwatch_types::{CollectionEntry, CollectionTable, MalId, MediaId, Score100, WatchStatus};
+use std::collections::HashMap;
+
+use aniwatch_types::{
+    CollectionEntry, CollectionTable, MalId, MediaCardTable, MediaId, Score100, WatchStatus,
+};
 use rusqlite::{params, OptionalExtension};
 use smol_str::SmolStr;
 
 use crate::error::StoreError;
 
-use super::SqliteStore;
+use super::{prepare_id_query, SqliteStore, ID_BATCH_SIZE};
+
+struct CollectionRow {
+    media_id: i64,
+    mal_id: Option<i64>,
+    status: i64,
+    progress: i64,
+    score: Option<i64>,
+    updated_at_ms: i64,
+}
+
+impl CollectionRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            media_id: row.get(0)?,
+            mal_id: row.get(1)?,
+            status: row.get(2)?,
+            progress: row.get(3)?,
+            score: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+        })
+    }
+
+    fn decode(self) -> Result<CollectionEntry, StoreError> {
+        Ok(CollectionEntry {
+            media_id: MediaId::try_from(self.media_id)?,
+            mal_id: self.mal_id.map(MalId::try_from).transpose()?,
+            status: decode_watch_status(self.status)?,
+            progress: u16::try_from(self.progress).unwrap_or(u16::MAX),
+            score: self.score.map(Score100::try_from).transpose()?,
+            updated_at_ms: u64::try_from(self.updated_at_ms).unwrap_or(0),
+        })
+    }
+}
 
 impl SqliteStore {
     /// Lists all offline-first collection entries ordered by `updated_at_ms` descending.
     pub fn list_collection(&self) -> Result<Vec<CollectionEntry>, StoreError> {
-        type RawCollectionRow = (i64, Option<i64>, i64, i64, Option<i64>, i64);
-        let rows: Vec<RawCollectionRow> = {
-            let conn = self.conn.lock();
-            let mut stmt = conn.prepare_cached(
-                "SELECT media_id, mal_id, status, progress, score, updated_at_ms
-                 FROM collection_entries
-                 ORDER BY updated_at_ms DESC",
-            )?;
-            let mut iter = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for item in &mut iter {
-                out.push(item?);
-            }
-            out
-        };
-
-        let mut entries = Vec::with_capacity(rows.len());
-        for (media_raw, mal_raw, status_raw, progress_raw, score_raw, updated_raw) in rows {
-            let media_id = MediaId::try_from(media_raw)?;
-            let mal_id = mal_raw.map(MalId::try_from).transpose()?;
-            let status = decode_watch_status(status_raw)?;
-            let progress = u16::try_from(progress_raw).unwrap_or(u16::MAX);
-            let score = score_raw.map(Score100::try_from).transpose()?;
-            let updated_at_ms = u64::try_from(updated_raw).unwrap_or(0);
-            entries.push(CollectionEntry {
-                media_id,
-                mal_id,
-                status,
-                progress,
-                score,
-                updated_at_ms,
-            });
-        }
-        Ok(entries)
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT media_id, mal_id, status, progress, score, updated_at_ms
+             FROM collection_entries ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], CollectionRow::read)?;
+        rows.map(|row| row?.decode()).collect()
     }
 
-    /// Looks up a single collection entry by `MediaId` primary key in O(1).
+    /// Looks up a single collection entry by primary key.
     pub fn get_collection_entry(
         &self,
         media_id: MediaId,
     ) -> Result<Option<CollectionEntry>, StoreError> {
-        type RawSingleRow = (Option<i64>, i64, i64, Option<i64>, i64);
-        let row: Option<RawSingleRow> = {
-            let conn = self.conn.lock();
-            let mut stmt = conn.prepare_cached(
-                "SELECT mal_id, status, progress, score, updated_at_ms
-                 FROM collection_entries WHERE media_id = ?1",
-            )?;
-            stmt.query_row(params![i64::from(media_id.get())], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT media_id, mal_id, status, progress, score, updated_at_ms
+             FROM collection_entries WHERE media_id = ?1",
+        )?;
+        stmt.query_row([media_id.get()], CollectionRow::read)
             .optional()?
-        };
-        let Some((mal_raw, status_raw, progress_raw, score_raw, updated_raw)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(CollectionEntry {
-            media_id,
-            mal_id: mal_raw.map(MalId::try_from).transpose()?,
-            status: decode_watch_status(status_raw)?,
-            progress: u16::try_from(progress_raw).unwrap_or(u16::MAX),
-            score: score_raw.map(Score100::try_from).transpose()?,
-            updated_at_ms: u64::try_from(updated_raw).unwrap_or(0),
-        }))
+            .map(CollectionRow::decode)
+            .transpose()
+    }
+
+    /// Refreshes only the requested cards, including duplicate IDs and removed entries.
+    pub fn apply_watch_statuses(&self, cards: &mut MediaCardTable) -> Result<(), StoreError> {
+        if cards.is_empty() {
+            return Ok(());
+        }
+        let mut statuses = HashMap::with_capacity(cards.len());
+        {
+            let conn = self.conn.lock();
+            for chunk in cards.ids.chunks(ID_BATCH_SIZE) {
+                let mut stmt = prepare_id_query(
+                    &conn,
+                    "SELECT media_id, status FROM collection_entries WHERE media_id",
+                    chunk.len(),
+                )?;
+                let ids = chunk.iter().map(|id| id.get());
+                let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+                while let Some(row) = rows.next()? {
+                    let id = MediaId::try_from(row.get::<_, i64>(0)?)?;
+                    statuses.insert(id, decode_watch_status(row.get(1)?)?);
+                }
+            }
+        }
+        for (id, status) in cards.ids.iter().zip(&mut cards.watch_statuses) {
+            *status = statuses.get(id).copied();
+        }
+        Ok(())
     }
 
     /// Inserts or updates a collection entry.
@@ -111,8 +126,7 @@ impl SqliteStore {
     /// Deletes a collection entry, returning `true` if a row was removed.
     pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, StoreError> {
         let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare_cached("DELETE FROM collection_entries WHERE media_id = ?1")?;
+        let mut stmt = conn.prepare_cached("DELETE FROM collection_entries WHERE media_id = ?1")?;
         let changed = stmt.execute(params![i64::from(media_id.get())])?;
         Ok(changed > 0)
     }
@@ -120,17 +134,8 @@ impl SqliteStore {
     /// Loads the user's collection as an SoA `CollectionTable`, joining cached `media_cards`
     /// and `dataset_titles` / `dataset_mal_map` for titles and thumbnails.
     pub fn load_collection_table(&self) -> Result<CollectionTable, StoreError> {
-        type RawJoinedRow = (
-            i64,
-            Option<i64>,
-            i64,
-            i64,
-            Option<i64>,
-            i64,
-            Option<Vec<u8>>,
-            Option<String>,
-        );
-        let rows: Vec<RawJoinedRow> = {
+        type JoinedRow = (CollectionRow, Option<Vec<u8>>, Option<String>);
+        let rows = {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
                 "SELECT c.media_id,
@@ -147,36 +152,15 @@ impl SqliteStore {
                  LEFT JOIN dataset_titles dt ON dt.mal_id = COALESCE(c.mal_id, m.mal_id, dm.mal_id)
                  ORDER BY c.updated_at_ms DESC",
             )?;
-            let mut iter = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for item in &mut iter {
-                out.push(item?);
-            }
-            out
+            let iter =
+                stmt.query_map([], |r| Ok((CollectionRow::read(r)?, r.get(6)?, r.get(7)?)))?;
+            iter.collect::<rusqlite::Result<Vec<JoinedRow>>>()?
         };
 
         let mut table = CollectionTable::with_capacity(rows.len());
-        for (media_raw, mal_raw, status_raw, progress_raw, score_raw, updated_raw, card_blob, ru) in
-            rows
-        {
-            let media_id = MediaId::try_from(media_raw)?;
-            let mal_id = mal_raw.map(MalId::try_from).transpose()?;
-            let status = decode_watch_status(status_raw)?;
-            let progress = u16::try_from(progress_raw).unwrap_or(u16::MAX);
-            let score = score_raw.map(Score100::try_from).transpose()?;
-            let updated_at_ms = u64::try_from(updated_raw).unwrap_or(0);
-
+        for (row, card_blob, ru) in rows {
+            let entry = row.decode()?;
+            let media_id = entry.media_id;
             let card = match card_blob.as_deref() {
                 Some(b) => self.decode_card_or_evict(media_id, b, "load_collection_table")?,
                 None => None,
@@ -187,14 +171,6 @@ impl SqliteStore {
             };
             let russian_title = ru.filter(|s| !s.is_empty()).map(SmolStr::from);
 
-            let entry = CollectionEntry {
-                media_id,
-                mal_id,
-                status,
-                progress,
-                score,
-                updated_at_ms,
-            };
             table.push(&entry, episodes, title, russian_title, thumb_url);
         }
         Ok(table)

@@ -3,6 +3,8 @@ package dev.aniwatch.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.aniwatch.core.AniwatchUiState
+import dev.aniwatch.ui.components.AniChip
 import dev.aniwatch.ui.components.AppCard
 import dev.aniwatch.ui.components.HairlineDivider
 import dev.aniwatch.ui.components.IconAction
@@ -48,6 +51,10 @@ import dev.aniwatch.ui.components.ScreenHeader
 import dev.aniwatch.ui.components.SecondaryButton
 import dev.aniwatch.ui.components.SegmentedControl
 import dev.aniwatch.ui.components.SettingRow
+import dev.aniwatch.ui.player.AndroidUpscaleModes
+import dev.aniwatch.ui.player.normalizeAndroidUpscaleMode
+import dev.aniwatch.ui.player.upscaleModeDescription
+import dev.aniwatch.ui.player.upscaleModeLabel
 import dev.aniwatch.ui.theme.AniType
 import dev.aniwatch.ui.theme.LocalPalette
 import dev.aniwatch.ui.theme.Radius
@@ -87,6 +94,7 @@ private val CacheBudgets = listOf(
     1024.toUShort() to "1 ГБ",
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: AniwatchUiState,
@@ -192,6 +200,35 @@ fun SettingsScreen(
                             )
                         },
                     )
+                    HairlineDivider()
+                    Column(
+                        modifier = Modifier.padding(horizontal = Space.MD.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Апскейлинг видео (GPU)", style = AniType.body, color = pal.ink)
+                        val activeUpscale = normalizeAndroidUpscaleMode(state.settings.playerUpscale)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AndroidUpscaleModes.forEach { mode ->
+                                AniChip(
+                                    label = upscaleModeLabel(mode),
+                                    selected = activeUpscale == mode,
+                                    onClick = {
+                                        if (state.settings.playerUpscale != mode) {
+                                            onUpdateSettings(state.settings.copy(playerUpscale = mode))
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        Text(
+                            text = upscaleModeDescription(activeUpscale),
+                            style = AniType.caption,
+                            color = pal.inkMuted,
+                        )
+                    }
                     HairlineDivider()
                     Column(
                         modifier = Modifier.padding(horizontal = Space.MD.dp, vertical = 12.dp),

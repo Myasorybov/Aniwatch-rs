@@ -1,24 +1,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use aniwatch_core::{CoreConfig, CoreHandle, ImageTarget};
 use aniwatch_net::{AniListClient, NetClient, NetConfig};
 use aniwatch_store::SqliteStore;
 use aniwatch_types::{
-    MediaCard, MediaCardTable, MediaFormat, MediaId, SafeImageUrl, ShelfKind, ShelfSnapshot,
-    ViewportRange,
+    now_unix_ms, MediaCard, MediaCardTable, MediaFormat, MediaId, SafeImageUrl, ShelfKind,
+    ShelfSnapshot, ViewportRange,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
 
 async fn spawn_delayed_anilist_server(delay: Duration, hits: Arc<AtomicUsize>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

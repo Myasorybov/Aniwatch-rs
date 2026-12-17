@@ -215,7 +215,6 @@ impl CatalogView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> Option<MediaId> {
         let mut clicked_id = None;
 
@@ -400,7 +399,6 @@ impl CatalogView {
                                 cache,
                                 bridge,
                                 pal,
-                                upscale,
                                 prefer_russian: self.prefer_russian,
                                 prefetched: &mut self.prefetched,
                             };

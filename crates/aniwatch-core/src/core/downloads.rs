@@ -3,7 +3,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aniwatch_net::download_stream_http;
+use aniwatch_net::{download::part_path_for, download_stream_http, is_hls_playlist_url};
 use aniwatch_store::StoredProxyMode;
 use aniwatch_types::{
     DownloadEpisodeRequest, DownloadStatus, DownloadedEpisode, EpisodeNumber, MediaId, VideoQuality,
@@ -365,7 +365,7 @@ impl CoreHandle {
         let resolved_final = match final_path {
             Some(v) => Ok(v),
             None => {
-                let ext = if stream.url.as_str().contains(".m3u8") {
+                let ext = if is_hls_playlist_url(stream.url.as_str()) {
                     "ts"
                 } else {
                     "mp4"
@@ -641,10 +641,4 @@ fn episode_target_path(
     base_dir
         .join(media_id.get().to_string())
         .join(format!("ep_{:04}_{}p.{ext}", episode.get(), quality.height_px()))
-}
-
-fn part_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".part");
-    PathBuf::from(os)
 }

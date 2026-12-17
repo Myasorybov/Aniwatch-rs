@@ -173,33 +173,25 @@ impl ImagePipeline {
         preload: &[ImageTarget],
         event_tx: &broadcast::Sender<CoreEvent>,
     ) {
-        let mut desired: Vec<(MediaId, ImageVariant, SafeImageUrl, LoadPriority)> =
-            Vec::with_capacity(visible.len() + preload.len());
-        let mut desired_keys: HashSet<(MediaId, ImageVariant)> =
-            HashSet::with_capacity(visible.len() + preload.len());
+        let capacity = visible.len() + preload.len();
+        let mut desired = Vec::with_capacity(capacity);
+        let mut desired_keys = HashSet::with_capacity(capacity);
 
-        for target in visible {
-            if let Some((variant, url)) = select_smallest_variant(
-                target.thumb_url.as_ref(),
-                target.cover_url.as_ref(),
-                target.banner_url.as_ref(),
-            ) {
-                let key = (target.media_id, variant);
-                if desired_keys.insert(key) {
-                    desired.push((target.media_id, variant, url.clone(), LoadPriority::Visible));
-                }
-            }
-        }
-
-        for target in preload {
-            if let Some((variant, url)) = select_smallest_variant(
-                target.thumb_url.as_ref(),
-                target.cover_url.as_ref(),
-                target.banner_url.as_ref(),
-            ) {
-                let key = (target.media_id, variant);
-                if desired_keys.insert(key) {
-                    desired.push((target.media_id, variant, url.clone(), LoadPriority::Preload));
+        // Visit visible rows first so duplicates in the preload range cannot
+        // lower their priority. Borrow URLs until a new task is actually needed.
+        for (targets, priority) in [
+            (visible, LoadPriority::Visible),
+            (preload, LoadPriority::Preload),
+        ] {
+            for target in targets {
+                if let Some((variant, url)) = select_smallest_variant(
+                    target.thumb_url.as_ref(),
+                    target.cover_url.as_ref(),
+                    target.banner_url.as_ref(),
+                ) {
+                    if desired_keys.insert((target.media_id, variant)) {
+                        desired.push((target.media_id, variant, url, priority));
+                    }
                 }
             }
         }
@@ -222,7 +214,7 @@ impl ImagePipeline {
                     let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
                     let token = CancellationToken::new();
                     entry.insert((gen, token.clone()));
-                    spawn_list.push((media_id, variant, url, priority, gen, token));
+                    spawn_list.push((media_id, variant, url.clone(), priority, gen, token));
                 }
             }
             spawn_list
@@ -237,9 +229,13 @@ impl ImagePipeline {
                     .await;
                 {
                     let mut active = pipeline.active.lock();
-                    if active.get(&(media_id, variant)).is_some_and(|(g, _)| *g == gen) {
-                        active.remove(&(media_id, variant));
+                    if !active
+                        .get(&(media_id, variant))
+                        .is_some_and(|(g, _)| *g == gen)
+                    {
+                        return;
                     }
+                    active.remove(&(media_id, variant));
                 }
 
                 if let Ok(path) = res {

@@ -32,6 +32,49 @@ pub struct StoredMediaTranslation {
     pub translation_id: SmolStr,
 }
 
+// The two unversioned postcard layouts start with a bool (0 or 1).
+// Tag new writes so deleting a field cannot silently shift subsequent values.
+const APP_SETTINGS_VERSION: u8 = 3;
+
+fn decode_app_settings(blob: &[u8]) -> postcard::Result<AppSettings> {
+    if let [APP_SETTINGS_VERSION, payload @ ..] = blob {
+        return postcard::from_bytes(payload);
+    }
+
+    #[derive(Deserialize)]
+    struct LegacySettings {
+        prefer_russian_titles: bool,
+        _obsolete_cover_flag: bool,
+        auto_skip_opening: bool,
+        auto_next_episode: bool,
+        cover_cache_budget_mib: u16,
+        max_concurrent_images: u8,
+        preferred_quality: u16,
+        catalog_source: aniwatch_types::CatalogSource,
+        theme_skin: aniwatch_types::ThemeSkin,
+        player_upscale: aniwatch_types::PlayerUpscaleMode,
+    }
+
+    let (old, tail) = postcard::take_from_bytes::<LegacySettings>(blob)?;
+    let censorship_enabled = match tail {
+        [] => true, // V1 predates this setting.
+        [_] => postcard::from_bytes(tail)?,
+        _ => return Err(postcard::Error::DeserializeBadEncoding),
+    };
+    Ok(AppSettings {
+        prefer_russian_titles: old.prefer_russian_titles,
+        auto_skip_opening: old.auto_skip_opening,
+        auto_next_episode: old.auto_next_episode,
+        cover_cache_budget_mib: old.cover_cache_budget_mib,
+        max_concurrent_images: old.max_concurrent_images,
+        preferred_quality: old.preferred_quality,
+        catalog_source: old.catalog_source,
+        theme_skin: old.theme_skin,
+        player_upscale: old.player_upscale,
+        censorship_enabled,
+    })
+}
+
 impl SqliteStore {
     /// Non-generic raw read from `settings_kv`.
     pub fn get_setting_raw(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -100,48 +143,12 @@ impl SqliteStore {
 
     /// Loads `AppSettings` or returns `AppSettings::default()`.
     pub fn get_app_settings(&self) -> Result<AppSettings, StoreError> {
-        #[derive(Deserialize)]
-        struct LegacyAppSettingsV1 {
-            prefer_russian_titles: bool,
-            enable_ncnn_upscale: bool,
-            auto_skip_opening: bool,
-            auto_next_episode: bool,
-            cover_cache_budget_mib: u16,
-            max_concurrent_images: u8,
-            preferred_quality: u16,
-            catalog_source: aniwatch_types::CatalogSource,
-            theme_skin: aniwatch_types::ThemeSkin,
-            player_upscale: aniwatch_types::PlayerUpscaleMode,
-        }
-
-        let blob: Option<Vec<u8>> = {
-            let conn = self.conn.lock();
-            let mut stmt =
-                conn.prepare_cached("SELECT value_blob FROM settings_kv WHERE key = ?1")?;
-            stmt.query_row(params!["app_settings"], |r| r.get(0))
-                .optional()?
-        };
-        let Some(blob) = blob else {
+        let Some(blob) = self.get_setting_raw("app_settings")? else {
             return Ok(AppSettings::default());
         };
-        match postcard::from_bytes::<AppSettings>(&blob) {
+        match decode_app_settings(&blob) {
             Ok(settings) => Ok(settings),
             Err(err) => {
-                if let Ok(legacy) = postcard::from_bytes::<LegacyAppSettingsV1>(&blob) {
-                    return Ok(AppSettings {
-                        prefer_russian_titles: legacy.prefer_russian_titles,
-                        enable_ncnn_upscale: legacy.enable_ncnn_upscale,
-                        auto_skip_opening: legacy.auto_skip_opening,
-                        auto_next_episode: legacy.auto_next_episode,
-                        cover_cache_budget_mib: legacy.cover_cache_budget_mib,
-                        max_concurrent_images: legacy.max_concurrent_images,
-                        preferred_quality: legacy.preferred_quality,
-                        catalog_source: legacy.catalog_source,
-                        theme_skin: legacy.theme_skin,
-                        player_upscale: legacy.player_upscale,
-                        censorship_enabled: true,
-                    });
-                }
                 self.evict_corrupt_setting("app_settings", &err)?;
                 Ok(AppSettings::default())
             }
@@ -150,7 +157,7 @@ impl SqliteStore {
 
     /// Persists `AppSettings`.
     pub fn set_app_settings(&self, settings: &AppSettings, now_ms: u64) -> Result<(), StoreError> {
-        self.set_setting("app_settings", settings, now_ms)
+        self.set_setting("app_settings", &(APP_SETTINGS_VERSION, settings), now_ms)
     }
 
     /// Loads persisted `StoredProxyConfig` from `settings_kv`, decrypting its password via `TokenVault`.

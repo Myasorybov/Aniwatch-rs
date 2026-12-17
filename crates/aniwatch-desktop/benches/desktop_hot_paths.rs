@@ -2,13 +2,10 @@ use std::hint::black_box;
 use std::io::Cursor;
 use std::num::NonZeroU32;
 
-use aniwatch_desktop::image_cache::{
-    DecodedImageKey, L1BudgetTracker, decode_and_resize_to_rgba,
-};
+use aniwatch_desktop::image_cache::{decode_and_resize_to_rgba, DecodedImageKey, L1BudgetTracker};
 use aniwatch_desktop::theme::truncate_text;
-use aniwatch_desktop::upscaler::{TILE_IN, fill_padded_tile};
 use aniwatch_types::{ImageId, ImageKey, ImageVariant};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main, Criterion};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
 fn make_test_image_bytes(format: ImageFormat, w: u32, h: u32) -> Vec<u8> {
@@ -44,7 +41,6 @@ fn bench_l1_budget_tracker_churn(c: &mut Criterion) {
                     },
                     target_width: 224,
                     target_height: 320,
-                    upscaled: false,
                 };
                 black_box(tracker.record_insert(key, 256 * 1024));
                 if i > 16 {
@@ -55,7 +51,6 @@ fn bench_l1_budget_tracker_churn(c: &mut Criterion) {
                         },
                         target_width: 224,
                         target_height: 320,
-                        upscaled: false,
                     };
                     black_box(tracker.touch(&hit));
                 }
@@ -71,25 +66,15 @@ fn bench_decode_and_resize(c: &mut Criterion) {
 
     c.bench_function("decode_and_resize_jpeg_220x310", |b| {
         b.iter(|| {
-            black_box(decode_and_resize_to_rgba(
-                black_box(&jpeg_bytes),
-                220,
-                310,
-                None,
-            ))
-            .expect("jpeg decode")
+            black_box(decode_and_resize_to_rgba(black_box(&jpeg_bytes), 220, 310))
+                .expect("jpeg decode")
         });
     });
 
     c.bench_function("decode_and_resize_png_220x310", |b| {
         b.iter(|| {
-            black_box(decode_and_resize_to_rgba(
-                black_box(&png_bytes),
-                220,
-                310,
-                None,
-            ))
-            .expect("png decode")
+            black_box(decode_and_resize_to_rgba(black_box(&png_bytes), 220, 310))
+                .expect("png decode")
         });
     });
 }
@@ -107,25 +92,10 @@ fn bench_truncate_text(c: &mut Criterion) {
     });
 }
 
-fn bench_upscaler_fill_padded_tile(c: &mut Criterion) {
-    let w = 220usize;
-    let h = 310usize;
-    let src = vec![0xABu8; w * h * 4];
-    let mut dst = vec![0u8; TILE_IN * TILE_IN * 4];
-
-    c.bench_function("upscaler_fill_padded_tile", |b| {
-        b.iter(|| {
-            fill_padded_tile(black_box(&src), w, h, 0, 0, black_box(&mut dst));
-            black_box(dst[0])
-        });
-    });
-}
-
 criterion_group!(
     benches,
     bench_l1_budget_tracker_churn,
     bench_decode_and_resize,
-    bench_truncate_text,
-    bench_upscaler_fill_padded_tile
+    bench_truncate_text
 );
 criterion_main!(benches);

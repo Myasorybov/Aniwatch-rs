@@ -29,7 +29,7 @@
 
 - **Local-first и быстрый старт:** SQLite в режиме WAL с SWR-кэшем и джиттером TTL, дисковый `BlobStore` с LRU-вытеснением, индексированная база русских названий и сопоставления `MAL ↔ AniList`.
 - **Умная загрузка обложек:** приоритеты по видимому диапазону экрана (`Visible` → `Preload` → `Background`) с отменой устаревших задач при прокрутке, декодирование через `zune-jpeg` и `fast_image_resize`.
-- **Опциональный апскейлинг:** 2× тайловый NCNN-апскейлер обложек (Vulkan / CPU) и поддержка GLSL-шейдеров Anime4K в `mpv`.
+- **Улучшение видео в `mpv`** с помощью Anime4K, AMD Video SR (Linux и Windows) и NVIDIA RTX VSR (Windows).
 - **Каталог, календарь и библиотека:** поиск с фильтрами по жанрам, формату, сезону и году, расписание онгоингов по дням недели, история просмотра, пользовательские списки, статистика и офлайн-загрузки серий.
 - **Источники данных и видео:** AniList (batched GraphQL), Shikimori (автоматическая ротация зеркал и резервный режим при блокировке AniList), Aniliberty, Kodik, AnimeThemes, локальный HTTP/2 HLS-прокси.
 - **Синхронизация аккаунтов:** OAuth2-интеграция с AniList и Shikimori (шифрованное хранение токенов через `TokenVault` и `AndroidKeyStore`).
@@ -43,9 +43,9 @@
 
 Готовые сборки доступны на странице [Releases](https://github.com/Myasorybov/Aniwatch-rs/releases):
 
-- **Linux (`aniwatch-v0.1.0-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` (`embedded-mpv` + `ncnn-upscale`; требует системные `libmpv`, `libncnn`, `EGL`, `GL` и `glibc >= 2.44`).
-- **Windows (`aniwatch-v0.1.0-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
-- **Android BETA (`aniwatch-android-v0.1.0-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
+- **Linux (`aniwatch-v0.1.1-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` со встроенным плеером (`embedded-mpv`, требует системные `libmpv`, `EGL`, `GL` и `glibc >= 2.44`).
+- **Windows (`aniwatch-v0.1.1-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
+- **Android BETA (`aniwatch-android-v0.1.1-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
 
 ---
 
@@ -53,22 +53,28 @@
 
 ### Требования
 - Rust (`1.90+`, edition 2021/2024) и Cargo.
-- Для десктопной сборки со встроенным плеером и NCNN на Linux: установленные `libmpv`, `libncnn`, `EGL`, `GL`.
+- Для десктопной сборки со встроенным плеером на Linux нужны `libmpv`, `EGL` и `GL`.
 - Для Android: JDK 21, Android SDK (Platform 35), NDK `28.2.13676358`, `cargo-ndk` и Rust-таргеты `aarch64-linux-android`, `x86_64-linux-android`.
 
 ### Desktop (Linux)
 
-Полная сборка (со встроенным `libmpv` и `ncnn-upscale`):
+Сборка по умолчанию использует встроенный плеер `libmpv`.
 
 ```bash
 cargo build --release -p aniwatch-desktop
 ```
 
-Сборка без привязки к системным `libmpv` и `libncnn` (использует внешний `mpv` через IPC):
+Для работы с внешним `mpv` через IPC соберите приложение без `libmpv`.
 
 ```bash
 cargo build --release -p aniwatch-desktop --no-default-features
 ```
+
+### AMD Video SR на десктопе
+
+Выберите **Настройки → Плеер и апскейлинг → Апскейлер видео → AMD Video SR** или переключите режим в плеере. Нужны совместимая видеокарта AMD, установленная среда AMF и сборка mpv или libmpv с фильтром [FFmpeg `sr_amf`](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/wiki/FFmpeg-and-AMF-HW-Acceleration). Для внешнего плеера наличие фильтра можно проверить командой `mpv --no-config --vf=help`.
+
+[AMD Video SR 1.0](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/master/amf/doc/AMF_HQ_Scaler_API.md) увеличивает кадр до 2× с сохранением пропорций. Для фильтра задан предел 3840×2160, для вывода встроенного плеера — 2560×1440. Если размер кадра не увеличился, плеер отключает апскейл на текущий сеанс и сохраняет выбор для следующего запуска.
 
 ### Кросс-сборка под Windows (из Linux с MinGW)
 
@@ -104,7 +110,7 @@ cargo test --workspace
 | `crates/aniwatch-store` | SQLite WAL, SWR-кэш, `BlobStore`, индекс датасета, `TokenVault` |
 | `crates/aniwatch-net` | HTTP/2 клиент, singleflight, планировщик, HLS-прокси, API источников |
 | `crates/aniwatch-core` | Ядро приложения, пайплайн изображений, загрузки, прогресс и синк |
-| `crates/aniwatch-desktop` | Десктопный GPU-интерфейс (`rust-glass`) и интеграция с `mpv` / `ncnn` |
+| `crates/aniwatch-desktop` | Десктопный GPU-интерфейс (`rust-glass`) и интеграция с `mpv` |
 | `crates/aniwatch-ffi` | UniFFI-мост для генерации Kotlin-привязок |
 | `android/` | Android-приложение на Kotlin + Jetpack Compose + Media3 |
 | `vendor/rust-glass` | Локально пропатченная версия UI-фреймворка `rust-glass` |

@@ -40,6 +40,7 @@ import uniffi.aniwatch_ffi.FfiMediaFormat
 import uniffi.aniwatch_ffi.FfiMediaSeason
 import uniffi.aniwatch_ffi.FfiNetHealth
 import uniffi.aniwatch_ffi.FfiOAuthProvider
+import uniffi.aniwatch_ffi.FfiPlayerUpscaleMode
 import uniffi.aniwatch_ffi.FfiProxyConfig
 import uniffi.aniwatch_ffi.FfiProxyMode
 import uniffi.aniwatch_ffi.FfiResolvedStream
@@ -133,6 +134,7 @@ data class AniwatchUiState(
         preferredQuality = 1080u,
         catalogSource = FfiCatalogSource.AUTO,
         themeSkin = FfiThemeSkin.AMOLED,
+        playerUpscale = FfiPlayerUpscaleMode.HIGH_QUALITY,
         censorshipEnabled = true,
     ),
     val blobStats: FfiBlobStats = FfiBlobStats(0u, 0u, 256u * 1024u * 1024u),

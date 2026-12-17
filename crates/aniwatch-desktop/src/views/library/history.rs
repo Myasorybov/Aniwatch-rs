@@ -1,9 +1,8 @@
-use aniwatch_types::{ImageKey, ImageVariant, LoadPriority, MediaId};
+use aniwatch_types::{LoadPriority, MediaId};
 use rust_glass::prelude::*;
-use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     ApplePalette, AppleType, RADIUS_LG, RADIUS_SM, SPACE_SM, cover_uv, draw_utility_card_bg,
     truncate_text,
@@ -17,7 +16,6 @@ pub(super) fn draw_history_tab(
     bridge: &CoreBridge,
     cache: &mut L1ImageCache,
     pal: ApplePalette,
-    upscale: bool,
 ) -> Option<MediaId> {
     let mut clicked_id = None;
 
@@ -59,32 +57,12 @@ pub(super) fn draw_history_tab(
                     clicked_id = Some(entry.media_id);
                 }
 
-                let key = DecodedImageKey {
-                    key: ImageKey {
-                        id: aniwatch_types::ImageId::new(entry.media_id.as_nonzero()),
-                        variant: ImageVariant::Thumb,
-                    },
-                    target_width: 112,
-                    target_height: 156,
-                    upscaled: upscale,
-                };
-                let tex = if let Some(hit) = cache.get(&key) {
-                    Some(hit)
-                } else {
-                    if let Some(ref url) = entry.thumb_url {
-                        bridge.request_image(ImageDecodeRequest {
-                            media_id: entry.media_id,
-                            variant: ImageVariant::Thumb,
-                            url: url.clone(),
-                            priority: LoadPriority::Preload,
-                            target_width: 112,
-                            target_height: 156,
-                            upscale,
-                            cancel: CancellationToken::new(),
-                        });
-                    }
-                    None
-                };
+                let tex = bridge.cached_image(
+                    cache,
+                    DecodedImageKey::thumbnail(entry.media_id),
+                    entry.thumb_url.as_ref(),
+                    LoadPriority::Preload,
+                );
 
                 let title_s = truncate_text(title, 54);
                 let pos_min = entry.position_sec / 60;

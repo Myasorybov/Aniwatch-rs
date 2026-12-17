@@ -143,6 +143,18 @@ fn bench_store_hot_paths(c: &mut Criterion) {
         store.upsert_collection(&entry).unwrap();
         coll_entries.push(entry);
     }
+    let mut page = MediaCardTable::from_cards((0..24).filter_map(|i| card_table.to_card(i)));
+    c.bench_function("collection_status_page_24_of_1000", |b| {
+        b.iter(|| {
+            store.apply_watch_statuses(black_box(&mut page)).unwrap();
+            black_box(&page.watch_statuses);
+        });
+    });
+
+    c.bench_function("collection_load_table_1000", |b| {
+        b.iter(|| black_box(store.load_collection_table().unwrap()));
+    });
+
     let target_coll = MediaId::try_from(500u32).unwrap();
     c.bench_function("collection_get_single_1000_rows", |b| {
         b.iter(|| {

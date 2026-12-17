@@ -11,6 +11,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+mod amd_sr;
 #[cfg(all(feature = "embedded-mpv", target_os = "linux"))]
 mod egl_gl;
 #[cfg(feature = "embedded-mpv")]
@@ -77,44 +78,6 @@ pub(super) fn shader_cache_dir() -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
-
-const SHADERS_VULKAN_HQ: [&str; 4] = [
-    "Anime4K_Clamp_Highlights.glsl",
-    "Anime4K_Restore_CNN_M.glsl",
-    "Anime4K_Upscale_CNN_x2_M.glsl",
-    "Anime4K_AutoDownscalePre_x2.glsl",
-];
-
-const CAS_SHADER_FILENAME: &str = "Aniwatch_CAS_Sharp.glsl";
-const CAS_SHADER_SOURCE: &str = r#"//!DESC Aniwatch-CAS-Contrast-Adaptive-Sharpening
-//!HOOK OUTPUT
-//!BIND HOOKED
-
-#define SHARPNESS 0.65
-
-vec4 hook() {
-    vec4 col = HOOKED_texOff(vec2(0.0, 0.0));
-    vec3 e = col.rgb;
-    vec3 b = HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
-    vec3 d = HOOKED_texOff(vec2(-1.0,  0.0)).rgb;
-    vec3 f = HOOKED_texOff(vec2( 1.0,  0.0)).rgb;
-    vec3 h = HOOKED_texOff(vec2( 0.0,  1.0)).rgb;
-
-    vec3 min_rgb = min(min(min(d, e), min(f, b)), h);
-    vec3 max_rgb = max(max(max(d, e), max(f, b)), h);
-
-    vec3 rcp_max = 1.0 / max(max_rgb, vec3(1e-5));
-    vec3 amp = clamp(min(min_rgb, 1.0 - max_rgb) * rcp_max, 0.0, 1.0);
-    amp = sqrt(amp);
-
-    float peak = -1.0 / mix(8.0, 5.0, clamp(SHARPNESS, 0.0, 1.0));
-    vec3 w = amp * peak;
-    vec3 rcp_w = 1.0 / (1.0 + 4.0 * w);
-
-    vec3 out_rgb = clamp(((b + d + f + h) * w + e) * rcp_w, 0.0, 1.0);
-    return vec4(out_rgb, col.a);
-}
-"#;
 
 const SHADERS_FAST: [&str; 6] = [
     "Anime4K_Clamp_Highlights.glsl",
@@ -404,7 +367,7 @@ impl MpvController {
         }
     }
 
-    /// Launches external `mpv` process with Vulkan/Anime4K shaders over Unix socket JSON IPC.
+    /// Launches external `mpv` with the selected video filters and JSON IPC.
     pub fn launch_external(&mut self, runtime: &Runtime, req: MpvLaunchRequest, core: CoreHandle) {
         self.stop();
 
@@ -466,86 +429,75 @@ fn discover_shader_dir() -> Option<PathBuf> {
         .find(|d| d.join("Anime4K_Clamp_Highlights.glsl").is_file())
 }
 
-fn default_shader_write_dir() -> PathBuf {
-    if let Some(dir) = discover_shader_dir() {
-        return dir;
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("aniwatch/shaders");
-        }
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("aniwatch/shaders");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/aniwatch/shaders");
-        }
-    }
-    std::env::temp_dir()
-}
-
-fn ensure_cas_shader_path() -> Option<PathBuf> {
-    static CAS_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    CAS_PATH
-        .get_or_init(|| {
-            let dir = default_shader_write_dir();
-            if std::fs::create_dir_all(&dir).is_err() {
-                return None;
-            }
-            let path = dir.join(CAS_SHADER_FILENAME);
-            let needs_write = match std::fs::read_to_string(&path) {
-                Ok(existing) => existing != CAS_SHADER_SOURCE,
-                Err(_) => true,
-            };
-            if needs_write && std::fs::write(&path, CAS_SHADER_SOURCE).is_err() {
-                return None;
-            }
-            Some(path)
-        })
-        .clone()
-}
-
 #[cfg(windows)]
 const SHADER_LIST_SEP: &str = ";";
 #[cfg(not(windows))]
 const SHADER_LIST_SEP: &str = ":";
 
+pub const RTX_VSR_VF: &str = "d3d11vpp=scale=2:scaling-mode=nvidia";
+
+fn upscale_modes(rtx: bool, amd: bool) -> smallvec::SmallVec<[PlayerUpscaleMode; 6]> {
+    use PlayerUpscaleMode::*;
+    let mut modes = smallvec::smallvec![Off, Anime4kFast, Anime4kQuality, Anime4kDenoise];
+    if rtx {
+        modes.push(RtxVsr);
+    }
+    if amd {
+        modes.push(AmdVideoSr);
+    }
+    modes
+}
+
+#[must_use]
+pub fn available_upscale_modes() -> &'static [PlayerUpscaleMode] {
+    static MODES: std::sync::OnceLock<smallvec::SmallVec<[PlayerUpscaleMode; 6]>> =
+        std::sync::OnceLock::new();
+    MODES.get_or_init(|| upscale_modes(cfg!(windows), amd_sr::available()))
+}
+
+fn supported_mode(mode: PlayerUpscaleMode, modes: &[PlayerUpscaleMode]) -> PlayerUpscaleMode {
+    if modes.contains(&mode) {
+        mode
+    } else {
+        // Keep the stored preference intact across machines and driver updates.
+        PlayerUpscaleMode::Anime4kQuality
+    }
+}
+
+#[must_use]
+pub fn effective_upscale_mode(mode: PlayerUpscaleMode) -> PlayerUpscaleMode {
+    supported_mode(mode, available_upscale_modes())
+}
+
+fn scale_properties(mode: PlayerUpscaleMode) -> [(&'static str, &'static str); 7] {
+    let (scale, cscale, dscale, enabled, antiring) = if mode == PlayerUpscaleMode::Off {
+        ("bilinear", "bilinear", "bilinear", "no", "0")
+    } else {
+        ("ewa_lanczossharp", "ewa_lanczos", "mitchell", "yes", "0.6")
+    };
+    [
+        ("scale", scale),
+        ("cscale", cscale),
+        ("dscale", dscale),
+        ("deband", enabled),
+        ("sigmoid-upscaling", enabled),
+        ("correct-downscaling", enabled),
+        ("scale-antiring", antiring),
+    ]
+}
+
 #[must_use]
 pub fn resolve_shader_chain(mode: PlayerUpscaleMode) -> Option<String> {
-    if mode == PlayerUpscaleMode::Off {
-        return None;
-    }
+    shader_chain_for_mode(effective_upscale_mode(mode))
+}
 
-    if mode == PlayerUpscaleMode::HighQuality {
-        let mut paths = Vec::with_capacity(SHADERS_VULKAN_HQ.len() + 1);
-        if let Some(dir) = discover_shader_dir() {
-            if SHADERS_VULKAN_HQ
-                .iter()
-                .all(|name| dir.join(name).is_file())
-            {
-                for name in SHADERS_VULKAN_HQ {
-                    paths.push(dir.join(name).to_string_lossy().into_owned());
-                }
-            }
-        }
-        if let Some(cas) = ensure_cas_shader_path() {
-            paths.push(cas.to_string_lossy().into_owned());
-        }
-        if paths.is_empty() {
+fn shader_chain_for_mode(mode: PlayerUpscaleMode) -> Option<String> {
+    let names = match mode {
+        PlayerUpscaleMode::Off | PlayerUpscaleMode::RtxVsr | PlayerUpscaleMode::AmdVideoSr => {
             return None;
         }
-        return Some(paths.join(SHADER_LIST_SEP));
-    }
-
-    let names: &[&str] = match mode {
-        PlayerUpscaleMode::Off | PlayerUpscaleMode::HighQuality => return None,
         PlayerUpscaleMode::Anime4kFast => &SHADERS_FAST,
-        PlayerUpscaleMode::Anime4kQuality => &SHADERS_QUALITY,
+        PlayerUpscaleMode::HighQuality | PlayerUpscaleMode::Anime4kQuality => &SHADERS_QUALITY,
         PlayerUpscaleMode::Anime4kDenoise => &SHADERS_DENOISE,
     };
     let dir = discover_shader_dir()?;
@@ -564,10 +516,11 @@ pub fn resolve_shader_chain(mode: PlayerUpscaleMode) -> Option<String> {
 pub const fn upscale_mode_label(mode: PlayerUpscaleMode) -> &'static str {
     match mode {
         PlayerUpscaleMode::Off => "Выкл",
-        PlayerUpscaleMode::HighQuality => "Vulkan HQ",
         PlayerUpscaleMode::Anime4kFast => "Anime4K Fast",
-        PlayerUpscaleMode::Anime4kQuality => "Anime4K HQ",
+        PlayerUpscaleMode::HighQuality | PlayerUpscaleMode::Anime4kQuality => "Anime4K HQ",
         PlayerUpscaleMode::Anime4kDenoise => "Anime4K Soft",
+        PlayerUpscaleMode::RtxVsr => "RTX VSR",
+        PlayerUpscaleMode::AmdVideoSr => "AMD Video SR",
     }
 }
 
@@ -629,22 +582,48 @@ mod tests {
     }
 
     #[test]
-    fn build_mpv_args_high_quality_and_anime4k_modes() {
-        let hq = build_mpv_args(
-            &sample_req(PlayerUpscaleMode::HighQuality),
-            &PathBuf::from("/tmp/mpv-hq.sock"),
-        );
+    fn unavailable_presets_use_anime4k_for_both_menu_and_playback() {
+        use PlayerUpscaleMode::*;
+        let modes = upscale_modes(false, false);
+        assert_eq!(modes.as_slice(), &[Off, Anime4kFast, Anime4kQuality, Anime4kDenoise]);
+        for mode in [HighQuality, AmdVideoSr, RtxVsr] {
+            assert_eq!(supported_mode(mode, &modes), Anime4kQuality);
+        }
+        let both = upscale_modes(true, true);
+        assert_eq!(supported_mode(AmdVideoSr, &both), AmdVideoSr);
+        assert_eq!(supported_mode(RtxVsr, &both), RtxVsr);
+        for &mode in available_upscale_modes() {
+            assert_eq!(mode, effective_upscale_mode(mode));
+        }
+    }
+
+    #[test]
+    fn saved_amd_mode_uses_the_same_capabilities_as_the_player_menu() {
+        use PlayerUpscaleMode::*;
+        let socket = PathBuf::from("mpv-saved-amd.sock");
+        let args = build_mpv_args(&sample_req(AmdVideoSr), &socket);
+        if available_upscale_modes().contains(&AmdVideoSr) {
+            assert!(args.iter().any(|arg| arg == "--hwdec=auto-copy"));
+        } else {
+            assert_eq!(args, build_mpv_args(&sample_req(Anime4kQuality), &socket));
+            assert!(matches!(
+                amd_sr::Probe::new(effective_upscale_mode(AmdVideoSr)),
+                amd_sr::Probe::Done
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_quality_uses_anime4k_hq_without_changing_the_renderer() {
+        let socket = PathBuf::from("/tmp/mpv-hq.sock");
+        let hq = build_mpv_args(&sample_req(PlayerUpscaleMode::Anime4kQuality), &socket);
+        assert_eq!(build_mpv_args(&sample_req(PlayerUpscaleMode::HighQuality), &socket), hq);
         assert!(hq.iter().any(|a| a == "--vo=gpu-next"));
         assert!(hq.iter().any(|a| a == "--gpu-api=vulkan"));
         assert!(hq.iter().any(|a| a == "--scale=ewa_lanczossharp"));
         assert!(hq.iter().any(|a| a == "--scale-antiring=0.6"));
-        let hq_shaders = hq
-            .iter()
-            .find(|a| a.starts_with("--glsl-shaders="))
-            .expect("HighQuality should attach CAS shader");
-        assert!(hq_shaders.contains(CAS_SHADER_FILENAME));
         if anime4k_shaders_installed() {
-            assert!(hq_shaders.contains("Anime4K_Restore_CNN_M.glsl"));
+            assert!(hq.iter().any(|a| a.contains("Anime4K_Restore_CNN_VL.glsl")));
         }
 
         let fast = build_mpv_args(
@@ -655,6 +634,58 @@ mod tests {
         if anime4k_shaders_installed() {
             assert!(fast.iter().any(|a| a.starts_with("--glsl-shaders=")));
         }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn amd_video_sr_uses_copy_decoding_and_defers_filter_until_video_is_ready() {
+        let mode = PlayerUpscaleMode::AmdVideoSr;
+        assert_eq!(supported_mode(mode, &upscale_modes(false, true)), mode);
+        assert_eq!(upscale_mode_label(mode), "AMD Video SR");
+        assert!(shader_chain_for_mode(mode).is_none());
+        for windows in [false, true] {
+            let args = external::build_mpv_args_for_target(
+                &sample_req(mode),
+                &PathBuf::from("mpv-amd.sock"),
+                None,
+                false,
+                &upscale_modes(windows, true),
+            );
+            assert!(args.iter().any(|arg| arg == "--hwdec=auto-copy"));
+            assert!(!args.iter().any(|arg| arg.starts_with("--vf=")));
+            assert!(!args.iter().any(|arg| arg.starts_with("--glsl-shaders=")));
+        }
+    }
+
+    #[test]
+    fn build_mpv_args_rtx_vsr_uses_d3d11vpp_on_windows_and_falls_back_on_unix() {
+        let win_args = external::build_mpv_args_for_target(
+            &sample_req(PlayerUpscaleMode::RtxVsr),
+            &PathBuf::from("/tmp/mpv-rtx.sock"),
+            None,
+            false,
+            &upscale_modes(true, false),
+        );
+        assert!(win_args.iter().any(|a| a == "--vo=gpu-next"));
+        assert!(win_args.iter().any(|a| a == "--gpu-api=d3d11"));
+        assert!(win_args.iter().any(|a| a == "--hwdec=d3d11va"));
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a == &format!("--vf={RTX_VSR_VF}"))
+        );
+        assert!(!win_args.iter().any(|a| a == "--gpu-api=vulkan"));
+        assert!(!win_args.iter().any(|a| a.starts_with("--glsl-shaders=")));
+
+        let unix_args = external::build_mpv_args_for_target(
+            &sample_req(PlayerUpscaleMode::RtxVsr),
+            &PathBuf::from("/tmp/mpv-rtx-unix.sock"),
+            None,
+            false,
+            &upscale_modes(false, false),
+        );
+        assert!(unix_args.iter().any(|a| a == "--gpu-api=vulkan"));
+        assert!(!unix_args.iter().any(|a| a.starts_with("--vf=d3d11vpp")));
     }
 
     #[test]

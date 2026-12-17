@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aniwatch_core::{CoreCommand, PrefetchTarget};
 use aniwatch_types::soa::AiringTable;
-use aniwatch_types::{ImageKey, ImageVariant, LoadPriority, MediaId};
+use aniwatch_types::{LoadPriority, MediaId};
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 use rust_glass::widgets::scroll::set_scroll_offset;
@@ -11,7 +11,7 @@ use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::image_cache::{DecodedImageKey, L1ImageCache};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{
     cover_uv, draw_utility_card_bg, ApplePalette, AppleType, RADIUS_LG, RADIUS_SM, SPACE_LG,
     SPACE_MD, SPACE_SM, SPACE_XS,
@@ -19,8 +19,6 @@ use crate::theme::{
 use crate::views::card::title_layout;
 
 const DAYS_RU: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
-const THUMB_DECODE_W: u16 = 112;
-const THUMB_DECODE_H: u16 = 156;
 const CALENDAR_ROW_HEIGHT: f32 = 86.0;
 const INITIAL_WARM_COUNT: usize = 16;
 
@@ -63,32 +61,6 @@ pub fn format_day_count(count: usize) -> SmolStr {
         "серий"
     };
     SmolStr::from(format!("{count} {word}"))
-}
-
-fn thumb_key(media_id: MediaId, upscaled: bool) -> DecodedImageKey {
-    DecodedImageKey {
-        key: ImageKey {
-            id: aniwatch_types::ImageId::new(media_id.as_nonzero()),
-            variant: ImageVariant::Thumb,
-        },
-        target_width: THUMB_DECODE_W,
-        target_height: THUMB_DECODE_H,
-        upscaled,
-    }
-}
-
-fn cached_thumb(
-    cache: &mut L1ImageCache,
-    media_id: MediaId,
-    upscale: bool,
-) -> Option<(ImageId, u32, u32)> {
-    if let Some(hit) = cache.get(&thumb_key(media_id, false)) {
-        return Some(hit);
-    }
-    if upscale {
-        return cache.get(&thumb_key(media_id, true));
-    }
-    None
 }
 
 pub struct CalendarView {
@@ -158,7 +130,6 @@ impl CalendarView {
         table: AiringTable,
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
-        upscale: bool,
     ) {
         self.day_cancel.cancel();
         self.day_cancel = CancellationToken::new();
@@ -178,7 +149,7 @@ impl CalendarView {
         }
         self.airing = table;
 
-        self.warm_day(self.selected_day, INITIAL_WARM_COUNT, bridge, cache, upscale);
+        self.warm_day(self.selected_day, INITIAL_WARM_COUNT, bridge, cache);
     }
 
     fn trigger_refresh(&mut self, bridge: &CoreBridge) {
@@ -188,46 +159,32 @@ impl CalendarView {
         bridge.dispatch(CoreCommand::RefreshAiringSchedule);
     }
 
-    fn request_thumb(
+    fn preload_thumb(
         &self,
         idx: usize,
         priority: LoadPriority,
-        cancel: CancellationToken,
         bridge: &CoreBridge,
-    ) {
-        let Some(ref url) = self.airing.thumb_urls[idx] else {
-            return;
+        cache: &L1ImageCache,
+    ) -> bool {
+        let Some(url) = self.airing.thumb_urls[idx].as_ref() else {
+            return false;
         };
-        bridge.request_image(ImageDecodeRequest {
-            media_id: self.airing.media_ids[idx],
-            variant: ImageVariant::Thumb,
-            url: url.clone(),
-            priority,
-            target_width: THUMB_DECODE_W,
-            target_height: THUMB_DECODE_H,
-            upscale: false,
-            cancel,
-        });
+        let key = DecodedImageKey::thumbnail(self.airing.media_ids[idx]);
+        // Preloading must not promote off-screen rows ahead of visible ones in the LRU.
+        if cache.contains(&key) {
+            return false;
+        }
+        let cancel = match priority {
+            LoadPriority::Background => &self.warm_cancel,
+            _ => &self.day_cancel,
+        };
+        bridge.enqueue_image(key, url, priority, Some(cancel));
+        true
     }
 
-    fn warm_day(
-        &self,
-        day: usize,
-        limit: usize,
-        bridge: &CoreBridge,
-        cache: &mut L1ImageCache,
-        upscale: bool,
-    ) {
+    fn warm_day(&self, day: usize, limit: usize, bridge: &CoreBridge, cache: &L1ImageCache) {
         for &idx in self.day_buckets[day].iter().take(limit) {
-            let media_id = self.airing.media_ids[idx];
-            if cached_thumb(cache, media_id, upscale).is_none() {
-                self.request_thumb(
-                    idx,
-                    LoadPriority::Background,
-                    self.warm_cancel.child_token(),
-                    bridge,
-                );
-            }
+            self.preload_thumb(idx, LoadPriority::Background, bridge, cache);
         }
     }
 
@@ -237,7 +194,6 @@ impl CalendarView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> Option<MediaId> {
         let mut clicked_id = None;
         let now_secs = SystemTime::now()
@@ -420,15 +376,16 @@ impl CalendarView {
                             clicked_id = Some(media_id);
                         }
 
-                        let tex = cached_thumb(cache, media_id, upscale);
-                        if tex.is_none() && self.airing.thumb_urls[idx].is_some() {
+                        let key = DecodedImageKey::thumbnail(media_id);
+                        let tex = cache.get(&key);
+                        if let (None, Some(url)) = (tex, self.airing.thumb_urls[idx].as_ref()) {
                             all_visible_cached = false;
                             requested_any = true;
-                            self.request_thumb(
-                                idx,
+                            bridge.enqueue_image(
+                                key,
+                                url,
                                 LoadPriority::Visible,
-                                self.day_cancel.clone(),
-                                bridge,
+                                Some(&self.day_cancel),
                             );
                         }
 
@@ -500,25 +457,11 @@ impl CalendarView {
             ui.spacing = prev_spacing;
 
             // Preload adjacent off-screen rows of the selected day without blocking visible items.
-            let preload_end = (vis_range.end + 8).min(day_len);
-            for pos in vis_range.end..preload_end {
+            let ahead = vis_range.end..(vis_range.end + 8).min(day_len);
+            let behind = vis_range.start.saturating_sub(4)..vis_range.start;
+            for pos in ahead.chain(behind) {
                 let idx = self.day_buckets[self.selected_day][pos];
-                if cached_thumb(cache, self.airing.media_ids[idx], upscale).is_none()
-                    && self.airing.thumb_urls[idx].is_some()
-                {
-                    requested_any = true;
-                    self.request_thumb(idx, LoadPriority::Preload, self.day_cancel.clone(), bridge);
-                }
-            }
-            let preload_back_start = vis_range.start.saturating_sub(4);
-            for pos in preload_back_start..vis_range.start {
-                let idx = self.day_buckets[self.selected_day][pos];
-                if cached_thumb(cache, self.airing.media_ids[idx], upscale).is_none()
-                    && self.airing.thumb_urls[idx].is_some()
-                {
-                    requested_any = true;
-                    self.request_thumb(idx, LoadPriority::Preload, self.day_cancel.clone(), bridge);
-                }
+                requested_any |= self.preload_thumb(idx, LoadPriority::Preload, bridge, cache);
             }
             if requested_any {
                 self.active_requests_pending = true;
@@ -530,7 +473,7 @@ impl CalendarView {
                     let day = (self.selected_day + offset) % 7;
                     if !self.warmed_days[day] {
                         self.warmed_days[day] = true;
-                        self.warm_day(day, usize::MAX, bridge, cache, upscale);
+                        self.warm_day(day, usize::MAX, bridge, cache);
                         break;
                     }
                 }
@@ -608,14 +551,14 @@ mod tests {
 
         let mut view = CalendarView::new(true);
         view.selected_day = 0;
-        view.apply_airing(table, &bridge, &mut cache, false);
+        view.apply_airing(table, &bridge, &mut cache);
         assert_eq!(view.day_buckets[0], vec![0]);
         assert_eq!(view.day_buckets[1], vec![1]);
         assert!(!view.loading);
 
         let mut h = Headless::new(1024, 700, 1.0).unwrap();
         cache.insert(
-            thumb_key(id1, false),
+            DecodedImageKey::thumbnail(id1),
             DecodedRgbaImage {
                 width: 4,
                 height: 4,
@@ -623,14 +566,14 @@ mod tests {
             },
             &mut h.ctx,
         );
-        assert!(cached_thumb(&mut cache, id1, true).is_some());
+        assert!(cache.get(&DecodedImageKey::thumbnail(id1)).is_some());
 
         let pal = ApplePalette::for_skin(ThemeSkin::Dark);
         h.ctx.begin_frame(vec2(1024.0, 700.0), 1.0, 0.0, &[]);
         let screen = h.ctx.screen;
         region(&mut h.ctx, "cal-test", screen, |ui| {
             ui.clip = screen;
-            let clicked = view.show(ui, &bridge, &mut cache, pal, true);
+            let clicked = view.show(ui, &bridge, &mut cache, pal);
             assert!(clicked.is_none());
         });
         h.ctx.end_frame();

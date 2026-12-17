@@ -4,7 +4,7 @@ use aniwatch_types::{ImageVariant, LoadPriority};
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
 
-use crate::image_cache::{L1ImageCache, synthetic_image_media_id};
+use crate::image_cache::{synthetic_image_media_id, DecodedImageKey, L1ImageCache};
 use crate::runtime::CoreBridge;
 use crate::theme::{
     ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, cover_uv, truncate_text,
@@ -152,18 +152,13 @@ pub(super) fn draw_comments_section(
                         let is_expanded = view.comments_expanded.contains(&comment.id);
                         let is_revealed = view.comments_spoilers_revealed.contains(&comment.id);
 
-                        let avatar_tex = comment.avatar_url.clone().and_then(|url| {
+                        let avatar_tex = comment.avatar_url.as_ref().and_then(|url| {
                             let synth_id = synthetic_image_media_id(url.as_str());
-                            super::DetailView::ensure_image(
-                                synth_id,
-                                ImageVariant::Thumb,
-                                url,
-                                96,
-                                96,
-                                false,
-                                LoadPriority::Preload,
+                            bridge.cached_image(
                                 cache,
-                                bridge,
+                                DecodedImageKey::new(synth_id, ImageVariant::Thumb, 96, 96),
+                                Some(url),
+                                LoadPriority::Preload,
                             )
                         });
 

@@ -5,16 +5,15 @@ use aniwatch_types::video::{
     ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind,
 };
 use aniwatch_types::{
-    DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, ImageKey, ImageVariant, LoadPriority,
-    MediaDetail, MediaId, SafeImageUrl, ShikimoriComment, ShikimoriCommentsPage, WatchStatus,
+    DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, LoadPriority, MediaDetail, MediaId,
+    ShikimoriComment, ShikimoriCommentsPage, WatchStatus,
 };
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
-use tokio_util::sync::CancellationToken;
 
-use crate::image_cache::{DecodedImageKey, L1ImageCache};
+use crate::image_cache::L1ImageCache;
 use crate::player::{MediaSource, MpvLaunchRequest};
-use crate::runtime::{CoreBridge, ImageDecodeRequest};
+use crate::runtime::CoreBridge;
 use crate::theme::{ApplePalette, SPACE_LG, SPACE_MD};
 use crate::views::player::PlayerSessionMeta;
 
@@ -122,7 +121,6 @@ impl DetailView {
         id: MediaId,
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
-        upscale: bool,
     ) {
         self.loading_id = Some(id);
         self.detail = None;
@@ -169,7 +167,7 @@ impl DetailView {
         }
 
         if let Ok(Some(cached)) = bridge.core().get_cached_detail(id) {
-            warm_detail_header_textures(&cached, LoadPriority::Visible, upscale, cache, bridge);
+            warm_detail_header_textures(&cached, LoadPriority::Visible, cache, bridge);
             self.apply_detail(cached, bridge);
         }
 
@@ -401,43 +399,6 @@ impl DetailView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn ensure_image(
-        media_id: MediaId,
-        variant: ImageVariant,
-        url: SafeImageUrl,
-        target_w: u16,
-        target_h: u16,
-        upscale: bool,
-        priority: LoadPriority,
-        cache: &mut L1ImageCache,
-        bridge: &CoreBridge,
-    ) -> Option<(ImageId, u32, u32)> {
-        let key = DecodedImageKey {
-            key: ImageKey {
-                id: aniwatch_types::ImageId::new(media_id.as_nonzero()),
-                variant,
-            },
-            target_width: target_w,
-            target_height: target_h,
-            upscaled: upscale,
-        };
-        if let Some(hit) = cache.get(&key) {
-            return Some(hit);
-        }
-        bridge.request_image(ImageDecodeRequest {
-            media_id,
-            variant,
-            url,
-            priority,
-            target_width: target_w,
-            target_height: target_h,
-            upscale,
-            cancel: CancellationToken::new(),
-        });
-        None
-    }
-
     pub(super) fn save_collection(&mut self, bridge: &CoreBridge) {
         let Some(detail) = &self.detail else {
             return;
@@ -587,7 +548,6 @@ impl DetailView {
         bridge: &CoreBridge,
         cache: &mut L1ImageCache,
         pal: ApplePalette,
-        upscale: bool,
     ) -> DetailAction {
         let mut action = DetailAction::None;
 
@@ -595,7 +555,7 @@ impl DetailView {
             .id("detail-scroll")
             .insets(0.0, 128.0)
             .show(ui, |ui| {
-                let hero_act = hero::draw_hero(self, ui, bridge, cache, pal, upscale);
+                let hero_act = hero::draw_hero(self, ui, bridge, cache, pal);
                 if !matches!(hero_act, DetailAction::None) {
                     action = hero_act;
                 }
@@ -850,7 +810,7 @@ mod tests {
 
         let mut view = DetailView::new(true);
         let mut cache = crate::image_cache::L1ImageCache::with_defaults();
-        view.open(media_id, &bridge, &mut cache, false);
+        view.open(media_id, &bridge, &mut cache);
 
         assert_eq!(
             view.detail
@@ -948,7 +908,7 @@ mod tests {
             let screen = ctx.screen;
             region(ctx, "detail-hero-cta-test", screen, |ui| {
                 ui.clip = screen;
-                super::hero::draw_hero(view, ui, &bridge, cache, pal, false);
+                super::hero::draw_hero(view, ui, &bridge, cache, pal);
             });
             ctx.end_frame();
             (
