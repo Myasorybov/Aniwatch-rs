@@ -30,6 +30,10 @@ fn feed_swr_key(source: CatalogSource, censored: bool, page: u16) -> String {
     )
 }
 
+fn has_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
+}
+
 fn enrich_detail(
     db: &SqliteStore,
     id: MediaId,
@@ -296,9 +300,23 @@ impl CoreHandle {
                     },
                 ).await?;
                 let now_ms = now_unix_ms();
+                let prefer_russian = self.0.settings.read().prefer_russian_titles;
                 let db = Arc::clone(&self.0.db);
                 tokio::task::spawn_blocking(move || {
                     enrich_detail(&db, id, &mut detail)?;
+                    if prefer_russian && !has_cyrillic(&detail.description) {
+                        if let Some(prev) = db.get_media_detail(id)? {
+                            if has_cyrillic(&prev.description) {
+                                detail.description = prev.description;
+                            }
+                            if detail.shiki_score.is_none() && prev.shiki_score.is_some() {
+                                detail.shiki_score = prev.shiki_score;
+                            }
+                            if detail.russian_title.is_none() && prev.russian_title.is_some() {
+                                detail.russian_title = prev.russian_title;
+                            }
+                        }
+                    }
                     db.upsert_media_detail(&detail, now_ms)?;
                     Ok::<_, StoreError>(detail)
                 })
@@ -321,9 +339,75 @@ impl CoreHandle {
             tokio::spawn(async move {
                 let _ = bg.load_themes(id, mal_id).await;
             });
+            let prefer_russian = self.0.settings.read().prefer_russian_titles;
+            if prefer_russian && !has_cyrillic(&detail.description) {
+                let bg = self.clone();
+                let detail_owned = detail.clone();
+                tokio::spawn(async move {
+                    bg.enrich_detail_from_shikimori(id, mal_id, detail_owned)
+                        .await;
+                });
+            }
         }
         self.0
             .emit(CoreEvent::MediaLoaded(Arc::new(detail.clone())));
+    }
+
+    async fn enrich_detail_from_shikimori(
+        &self,
+        id: MediaId,
+        mal_id: MalId,
+        mut detail: MediaDetail,
+    ) {
+        // Keep hermetic mock tests that only override AniList isolated from live Shikimori calls.
+        if self.0.anilist_endpoint.is_some() && self.0.shikimori_base.is_none() {
+            return;
+        }
+        let _ = self
+            .0
+            .shiki_enrich_flight
+            .execute(id, async {
+                let cancel = CancellationToken::new();
+                let clients = self.0.clients();
+                let Ok(Ok(shiki)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    clients.shikimori.fetch_media_detail(mal_id, &cancel),
+                )
+                .await
+                else {
+                    return Ok(());
+                };
+                self.remember_shiki_mirror(&clients.shikimori).await;
+
+                let mut changed = false;
+                if !shiki.description.trim().is_empty()
+                    && has_cyrillic(&shiki.description)
+                    && !has_cyrillic(&detail.description)
+                {
+                    detail.description = shiki.description;
+                    changed = true;
+                }
+                if detail.russian_title.is_none() && shiki.russian_title.is_some() {
+                    detail.russian_title = shiki.russian_title;
+                    changed = true;
+                }
+                if detail.shiki_score.is_none() && shiki.shiki_score.is_some() {
+                    detail.shiki_score = shiki.shiki_score;
+                    changed = true;
+                }
+
+                if changed {
+                    let db = Arc::clone(&self.0.db);
+                    let updated = detail.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db.upsert_media_detail(&updated, now_unix_ms())
+                    })
+                    .await;
+                    self.0.emit(CoreEvent::MediaLoaded(Arc::new(detail)));
+                }
+                Ok::<(), NetError>(())
+            })
+            .await;
     }
 
     async fn fetch_and_store_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {

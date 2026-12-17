@@ -88,6 +88,7 @@ class AniwatchRepository(context: Context) {
     fun updateSettings(settings: FfiAppSettings) = client.updateSettings(settings)
     fun updateProxy(mode: FfiProxyMode, url: String) = client.updateProxy(mode, url)
     fun resetAnilistCircuitBreaker() = client.resetAnilistCircuitBreaker()
+    fun resetNetwork() = client.resetNetwork()
     fun clearCache(): FfiBlobStats = client.clearCache()
 
     fun setWatchStatus(mediaId: UInt, status: FfiWatchStatus, progress: UShort) =

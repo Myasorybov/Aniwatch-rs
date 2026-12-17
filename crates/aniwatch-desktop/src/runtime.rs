@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -67,19 +68,20 @@ pub struct CoreBridge {
     failed_until: Arc<PlMutex<HashMap<DecodedImageKey, Instant>>>,
     next_image_gen: Arc<AtomicU64>,
     decode_sem: Arc<Semaphore>,
+    network_changed: Arc<AtomicBool>,
 }
 
 impl CoreBridge {
     pub fn start() -> Result<Self, CoreError> {
-        Self::start_with_data_dir(&default_data_dir())
+        Self::start_with_data_dir(&default_data_dir(), true)
     }
 
     #[cfg(test)]
     pub(crate) fn start_for_test(data_dir: &std::path::Path) -> Result<Self, CoreError> {
-        Self::start_with_data_dir(data_dir)
+        Self::start_with_data_dir(data_dir, false)
     }
 
-    fn start_with_data_dir(data_dir: &std::path::Path) -> Result<Self, CoreError> {
+    fn start_with_data_dir(data_dir: &std::path::Path, watch_network: bool) -> Result<Self, CoreError> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -123,6 +125,36 @@ impl CoreBridge {
             }
         });
 
+        let network_changed = Arc::new(AtomicBool::new(false));
+        if watch_network {
+            let net_flag = Arc::clone(&network_changed);
+            let net_waker = Arc::clone(&waker);
+            runtime.spawn(async move {
+                let mut last_fp = tokio::task::spawn_blocking(probe_network_fingerprint)
+                    .await
+                    .ok();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let Ok(fp) = tokio::task::spawn_blocking(probe_network_fingerprint).await else {
+                        continue;
+                    };
+                    if last_fp.is_some_and(|prev| prev != fp) {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let settled = tokio::task::spawn_blocking(probe_network_fingerprint)
+                            .await
+                            .unwrap_or(fp);
+                        last_fp = Some(settled);
+                        net_flag.store(true, Ordering::Release);
+                        if let Some(wk) = net_waker.lock().as_ref() {
+                            wk.wake();
+                        }
+                    } else {
+                        last_fp = Some(fp);
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             runtime,
             core,
@@ -135,6 +167,7 @@ impl CoreBridge {
             failed_until: Arc::new(PlMutex::new(HashMap::new())),
             next_image_gen: Arc::new(AtomicU64::new(1)),
             decode_sem: Arc::new(Semaphore::new(DECODE_CONCURRENCY)),
+            network_changed,
         })
     }
 
@@ -263,6 +296,31 @@ impl CoreBridge {
     /// Clears temporary per-image error retry cooldowns (e.g. on manual refresh or cache clear).
     pub fn clear_image_cooldowns(&self) {
         self.failed_until.lock().clear();
+    }
+
+    pub fn take_network_changed(&self) -> bool {
+        self.network_changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Rebuilds core HTTP clients (dropping stale VPN sockets/DNS) and dispatches follow-up commands.
+    pub fn reset_network_and_reload(&self, cmds: Vec<CoreCommand>) {
+        self.clear_image_cooldowns();
+        let core = self.core.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let waker = Arc::clone(&self.waker);
+        self.runtime.spawn(async move {
+            let core_reset = core.clone();
+            let _ = tokio::task::spawn_blocking(move || core_reset.reset_network()).await;
+            {
+                let _guard = runtime.enter();
+                for cmd in cmds {
+                    core.dispatch(cmd);
+                }
+            }
+            if let Some(wk) = waker.lock().as_ref() {
+                wk.wake();
+            }
+        });
     }
 
     /// Only clone the URL and create a token after cache and in-flight checks.
@@ -404,6 +462,33 @@ fn record_image_failure(
         map.retain(|_, &mut until| until > now);
     }
     map.insert(key, now + IMAGE_RETRY_COOLDOWN);
+}
+
+fn probe_network_fingerprint() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+
+    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    mix(addr.ip().to_string().as_bytes());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Ok(route) = std::fs::read("/proc/net/route") {
+        mix(&route);
+    }
+
+    hash
 }
 
 fn default_data_dir() -> PathBuf {
@@ -562,6 +647,33 @@ mod tests {
         assert!(bridge.failed_until.lock().contains_key(&key));
 
         bridge.clear_image_cooldowns();
+        assert!(bridge.failed_until.lock().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reset_network_and_reload_clears_cooldowns_and_network_flag() {
+        let tmp = std::env::temp_dir().join(format!("aniwatch-net-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bridge = CoreBridge::start_for_test(&tmp).unwrap();
+
+        let key = DecodedImageKey::thumbnail(MediaId::try_from(88u32).unwrap());
+        record_image_failure(&bridge.failed_until, key);
+        bridge.network_changed.store(true, Ordering::Release);
+        assert!(bridge.take_network_changed());
+        assert!(!bridge.take_network_changed());
+
+        bridge.core().inner().trip_anilist_breaker();
+        assert!(bridge.core().net_health().anilist_blocked);
+
+        bridge.reset_network_and_reload(Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while bridge.core().net_health().anilist_blocked && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!bridge.core().net_health().anilist_blocked);
         assert!(bridge.failed_until.lock().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);

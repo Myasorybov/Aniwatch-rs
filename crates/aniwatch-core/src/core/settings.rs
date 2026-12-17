@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 
-use super::{build_net_clients, now_unix_ms, proxy_to_stored, CoreConfig, CoreHandle};
+use super::{build_net_clients, now_unix_ms, proxy_from_stored, proxy_to_stored, CoreConfig, CoreHandle};
 
 impl CoreHandle {
     pub fn blob_stats(&self) -> Result<BlobStats, CoreError> {
@@ -62,15 +62,12 @@ impl CoreHandle {
         Ok(())
     }
 
-    /// Persists proxy settings, hot-reloads all network clients without restart,
-    /// and resets the AniList circuit breaker.
-    pub fn update_proxy(&self, proxy: ProxySettings) -> Result<(), CoreError> {
-        let now_ms = now_unix_ms();
-        let stored = proxy_to_stored(&proxy);
-        self.0.db.set_proxy_config(&stored, now_ms)?;
-
+    fn rebuild_net_clients(
+        &self,
+        proxy: ProxySettings,
+        shiki_mirror: Option<&str>,
+    ) -> Result<(), CoreError> {
         let settings = *self.0.settings.read();
-        let shiki_mirror = self.0.db.get_shiki_mirror()?;
         let temp_cfg = CoreConfig {
             db_path: None,
             blob_dir: self.0.blob_dir.clone(),
@@ -88,17 +85,32 @@ impl CoreHandle {
             detail_ttl_secs: self.0.detail_ttl_secs,
             https_only: self.0.https_only,
         };
-        let new_clients = build_net_clients(
-            &settings,
-            proxy,
-            shiki_mirror.as_deref(),
-            &self.0.blobs,
-            &temp_cfg,
-        )?;
+        let new_clients =
+            build_net_clients(&settings, proxy, shiki_mirror, &self.0.blobs, &temp_cfg)?;
         *self.0.clients.write() = new_clients;
+        self.0.video_sources.lock().clear();
+        self.0.resolved_streams.lock().clear();
         self.0.anilist_blocked_until_ms.store(0, Ordering::Relaxed);
         self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
         Ok(())
+    }
+
+    /// Persists proxy settings, hot-reloads all network clients without restart,
+    /// and resets the AniList circuit breaker.
+    pub fn update_proxy(&self, proxy: ProxySettings) -> Result<(), CoreError> {
+        let now_ms = now_unix_ms();
+        let stored = proxy_to_stored(&proxy);
+        self.0.db.set_proxy_config(&stored, now_ms)?;
+        let shiki_mirror = self.0.db.get_shiki_mirror()?;
+        self.rebuild_net_clients(proxy, shiki_mirror.as_deref())
+    }
+
+    /// Rebuilds all HTTP clients, drops stale connection pools/DNS/video caches,
+    /// and resets the AniList circuit breaker (e.g. after VPN toggle or network switch).
+    pub fn reset_network(&self) -> Result<(), CoreError> {
+        let stored = self.0.db.get_proxy_config()?;
+        let proxy = proxy_from_stored(&stored);
+        self.rebuild_net_clients(proxy, None)
     }
 
     pub fn get_proxy_config(&self) -> Result<StoredProxyConfig, CoreError> {

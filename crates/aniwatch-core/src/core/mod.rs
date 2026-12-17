@@ -201,6 +201,7 @@ pub struct AppCore {
     pub(super) anilist_blocked_until_ms: AtomicU64,
     pub(super) search_cancel: Mutex<Option<CancellationToken>>,
     pub(super) detail_flight: Singleflight<MediaId, MediaDetail>,
+    pub(super) shiki_enrich_flight: Singleflight<MediaId, ()>,
     pub(super) airing_flight: Singleflight<(CatalogSource, bool), AiringTable>,
     pub(super) video_sources: Mutex<HashMap<MediaId, VideoSourcesState>>,
     pub(super) video_sources_flight: Singleflight<MediaId, ()>,
@@ -292,7 +293,7 @@ pub(super) fn build_net_clients(
     }))
 }
 
-fn proxy_from_stored(stored: &StoredProxyConfig) -> ProxySettings {
+pub(super) fn proxy_from_stored(stored: &StoredProxyConfig) -> ProxySettings {
     let mode = match stored.mode {
         StoredProxyMode::None => ProxyMode::None,
         StoredProxyMode::System => ProxyMode::System,
@@ -390,6 +391,7 @@ impl AppCore {
             anilist_blocked_until_ms: AtomicU64::new(0),
             search_cancel: Mutex::new(None),
             detail_flight: Singleflight::new(),
+            shiki_enrich_flight: Singleflight::new(),
             airing_flight: Singleflight::new(),
             video_sources: Mutex::new(HashMap::new()),
             video_sources_flight: Singleflight::new(),
@@ -446,7 +448,8 @@ impl AppCore {
         }
     }
 
-    pub(super) fn trip_anilist_breaker(&self) {
+    #[doc(hidden)]
+    pub fn trip_anilist_breaker(&self) {
         let until = now_unix_ms().saturating_add(ANILIST_CIRCUIT_COOLDOWN_MS);
         self.anilist_blocked_until_ms.store(until, Ordering::Relaxed);
         self.emit(CoreEvent::NetHealthChanged(self.net_health()));
@@ -604,6 +607,10 @@ impl CoreHandle {
             }
             CoreCommand::ResetAniListCircuitBreaker => {
                 self.reset_anilist_circuit_breaker();
+            }
+            CoreCommand::ResetNetwork => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || this.reset_network()).await??;
             }
             CoreCommand::LoadWatchHistory => {
                 self.load_watch_history().await?;

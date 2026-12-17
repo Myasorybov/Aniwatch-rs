@@ -46,8 +46,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.aniwatch.ui.theme.AniType
 import dev.aniwatch.ui.theme.LocalPalette
 import dev.aniwatch.ui.theme.Space
@@ -86,21 +88,23 @@ fun AniBottomBar(
         exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom),
         modifier = modifier,
     ) {
+        val barShape = RoundedCornerShape(20.dp)
+        val itemShape = RoundedCornerShape(16.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 6.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(
                 modifier = Modifier
                     .widthIn(max = 520.dp)
                     .fillMaxWidth()
-                    .clip(CircleShape)
+                    .clip(barShape)
                     .background(pal.surfaceCard)
-                    .border(BorderStroke(1.dp, pal.hairline), CircleShape)
-                    .heightIn(min = 60.dp)
+                    .border(BorderStroke(1.dp, pal.hairline), barShape)
+                    .heightIn(min = 58.dp)
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
@@ -111,30 +115,30 @@ fun AniBottomBar(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 52.dp)
-                            .clip(CircleShape)
+                            .heightIn(min = 50.dp)
+                            .clip(itemShape)
                             .background(if (selected) pal.link.copy(alpha = 0.12f) else Color.Transparent)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = { onSelect(tab) },
                             )
-                            .padding(vertical = 4.dp),
+                            .padding(horizontal = 2.dp, vertical = 5.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                     ) {
                         Box(contentAlignment = Alignment.TopEnd) {
                             Box(
                                 modifier = Modifier
-                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(tab.icon, contentDescription = null, tint = fg, modifier = Modifier.size(22.dp))
+                                Icon(tab.icon, contentDescription = null, tint = fg, modifier = Modifier.size(21.dp))
                             }
                             if (tab == AppTab.Library && activeDownloads > 0) {
                                 Box(
                                     modifier = Modifier
-                                        .padding(top = 2.dp, end = 6.dp)
+                                        .padding(top = 0.dp, end = 2.dp)
                                         .size(8.dp)
                                         .clip(CircleShape)
                                         .background(pal.accent),
@@ -143,9 +147,15 @@ fun AniBottomBar(
                         }
                         Text(
                             text = tab.label,
-                            style = AniType.finePrint,
+                            style = AniType.finePrint.copy(
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                letterSpacing = (-0.25).sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
                             color = fg,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }

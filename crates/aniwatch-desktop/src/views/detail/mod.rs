@@ -36,6 +36,8 @@ pub struct DetailView {
     pub(super) prefer_russian: bool,
     pub(super) description_expanded: bool,
     pub(super) loading_id: Option<MediaId>,
+    pub(super) detail_loading: bool,
+    pub(super) detail_error: Option<SmolStr>,
     pub(super) detail: Option<MediaDetail>,
     pub(super) cleaned_description: String,
 
@@ -76,6 +78,8 @@ impl DetailView {
             prefer_russian,
             description_expanded: false,
             loading_id: None,
+            detail_loading: false,
+            detail_error: None,
             detail: None,
             cleaned_description: String::new(),
             edit_status: WatchStatus::Planning,
@@ -123,6 +127,8 @@ impl DetailView {
         cache: &mut L1ImageCache,
     ) {
         self.loading_id = Some(id);
+        self.detail_loading = true;
+        self.detail_error = None;
         self.detail = None;
         self.translations.clear();
         self.episodes = EpisodeTable::default();
@@ -170,6 +176,7 @@ impl DetailView {
             warm_detail_header_textures(&cached, LoadPriority::Visible, cache, bridge);
             self.apply_detail(cached, bridge);
         }
+        self.detail_loading = self.detail.is_none();
 
         bridge.dispatch(CoreCommand::LoadDetail(id));
         bridge.dispatch(CoreCommand::LoadDownloads);
@@ -179,6 +186,8 @@ impl DetailView {
         if self.loading_id != Some(detail.card.id) {
             return;
         }
+        self.detail_loading = false;
+        self.detail_error = None;
         let media_id = detail.card.id;
         self.cleaned_description = strip_html_text(&detail.description);
 
@@ -232,6 +241,84 @@ impl DetailView {
         }
         self.comments_loading = false;
         self.comments_error = Some(message);
+    }
+
+    pub fn apply_error(&mut self, message: SmolStr) {
+        if self.detail.is_none() && self.detail_loading {
+            self.detail_loading = false;
+            self.detail_error = Some(message);
+        }
+        if self.sources_loading {
+            self.sources_loading = false;
+        }
+    }
+
+    pub(super) fn retry_detail(&mut self, bridge: &CoreBridge) {
+        let Some(id) = self.loading_id else {
+            return;
+        };
+        self.detail_loading = true;
+        self.detail_error = None;
+        bridge.reset_network_and_reload(vec![CoreCommand::LoadDetail(id)]);
+    }
+
+    pub(super) fn retry_sources(&mut self, bridge: &CoreBridge) {
+        let Some(ref detail) = self.detail else {
+            return;
+        };
+        self.sources_loading = true;
+        bridge.reset_network_and_reload(vec![CoreCommand::LoadVideoSources {
+            media_id: detail.card.id,
+            mal_id: detail.card.mal_id,
+            title: detail.card.title.clone(),
+        }]);
+    }
+
+    #[must_use]
+    pub fn needs_recovery(&self) -> bool {
+        if self.loading_id.is_none() {
+            return false;
+        }
+        if self.detail.is_none() {
+            return !self.detail_loading;
+        }
+        (self.translations.is_empty() && !self.sources_loading)
+            || (self.comments_error.is_some() && !self.comments_loading)
+    }
+
+    pub fn prepare_recovery(&mut self, cmds: &mut Vec<CoreCommand>) {
+        let Some(id) = self.loading_id else {
+            return;
+        };
+        if self.detail.is_none() {
+            if !self.detail_loading {
+                self.detail_loading = true;
+                self.detail_error = None;
+                cmds.push(CoreCommand::LoadDetail(id));
+            }
+            return;
+        }
+        let Some(ref detail) = self.detail else {
+            return;
+        };
+        if self.translations.is_empty() && !self.sources_loading {
+            self.sources_loading = true;
+            cmds.push(CoreCommand::LoadVideoSources {
+                media_id: id,
+                mal_id: detail.card.mal_id,
+                title: detail.card.title.clone(),
+            });
+        }
+        if (self.comments_error.is_some() || self.comments.is_empty()) && !self.comments_loading {
+            self.comments_loading = true;
+            self.comments_error = None;
+            cmds.push(CoreCommand::LoadComments {
+                media_id: id,
+                mal_id: detail.card.mal_id,
+                page: 1,
+                desc: self.comments_desc,
+            });
+        }
     }
 
     pub(super) fn request_comments_page(&mut self, page: u16, bridge: &CoreBridge) {
@@ -590,17 +677,54 @@ impl DetailView {
 }
 
 pub(crate) fn strip_html_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    if raw.is_empty() {
+        return String::new();
+    }
+    let normalized = raw
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR>", "\n")
+        .replace("</p>", "\n");
+    let mut stripped = String::with_capacity(normalized.len());
     let mut in_tag = false;
-    for ch in raw.chars() {
+    for ch in normalized.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
+            _ if !in_tag => stripped.push(ch),
             _ => {}
         }
     }
-    out.trim().to_owned()
+    let decoded = stripped
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»");
+
+    let mut out = String::with_capacity(decoded.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in decoded.trim().chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                out.push('\n');
+            }
+        } else {
+            consecutive_newlines = 0;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -619,6 +743,10 @@ mod tests {
     #[test]
     fn strip_html_removes_tags() {
         assert_eq!(strip_html_text("<p>Привет <b>мир</b></p>"), "Привет мир");
+        assert_eq!(
+            strip_html_text("<p>Line 1 &amp; &quot;2&quot;</p><br/><br><br>It&#039;s ok"),
+            "Line 1 & \"2\"\n\nIt's ok"
+        );
     }
 
     #[test]
@@ -957,5 +1085,24 @@ mod tests {
         assert!(has_continue_after);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn detail_view_recovery_reloads_failed_detail_and_sources() {
+        let media_id = MediaId::new(NonZeroU32::new(77).unwrap());
+        let mut view = DetailView::new(false);
+        view.loading_id = Some(media_id);
+        view.detail_loading = true;
+        view.sources_loading = true;
+
+        view.apply_error(SmolStr::new_static("network error"));
+        assert!(!view.detail_loading);
+        assert!(!view.sources_loading);
+        assert!(view.needs_recovery());
+
+        let mut cmds = Vec::new();
+        view.prepare_recovery(&mut cmds);
+        assert_eq!(cmds, vec![aniwatch_core::CoreCommand::LoadDetail(media_id)]);
+        assert!(view.detail_loading);
     }
 }

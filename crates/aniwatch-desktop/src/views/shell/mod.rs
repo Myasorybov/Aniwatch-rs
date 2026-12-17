@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use aniwatch_core::CoreCommand;
 use aniwatch_types::{MediaId, NetHealth, ThemeSkin, WatchStatus};
@@ -112,6 +113,8 @@ pub struct AniwatchApp {
     pub(super) net_health: NetHealth,
     pub(super) active_downloads: usize,
     pub(super) player_state: PlayerState,
+    window_focused: bool,
+    last_recovery_at: Option<Instant>,
 
     pub(super) home: HomeView,
     pub(super) catalog: CatalogView,
@@ -168,6 +171,8 @@ impl AniwatchApp {
             net_health,
             active_downloads: 0,
             player_state,
+            window_focused: true,
+            last_recovery_at: None,
             home,
             catalog,
             library,
@@ -176,6 +181,37 @@ impl AniwatchApp {
             player,
             settings,
         }
+    }
+
+    fn has_recoverable_failure(&self) -> bool {
+        !self.net_health.online
+            || self.net_health.anilist_blocked
+            || self.home.needs_recovery()
+            || self.catalog.needs_recovery()
+            || self.calendar.needs_recovery()
+            || (self.nav.detail_open && self.detail.needs_recovery())
+    }
+
+    fn recover_network(&mut self, ctx: &mut Context, force: bool) {
+        let now = Instant::now();
+        if !force
+            && self
+                .last_recovery_at
+                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.last_recovery_at = Some(now);
+
+        let mut cmds = Vec::new();
+        self.home.prepare_recovery(&mut cmds);
+        self.catalog.prepare_recovery(&mut cmds);
+        self.calendar.prepare_recovery(&mut cmds);
+        if self.nav.detail_open {
+            self.detail.prepare_recovery(&mut cmds);
+        }
+        self.bridge.reset_network_and_reload(cmds);
+        ctx.request_repaint();
     }
 
     pub(super) fn open_detail(&mut self, id: MediaId) {
@@ -226,6 +262,7 @@ impl AniwatchApp {
     fn draw_header(&mut self, ctx: &mut Context, pal: ApplePalette) {
         let bar = rect(0.0, 0.0, ctx.screen.width(), HEADER_HEIGHT);
         let mut cycle_theme = false;
+        let mut trigger_network_recovery = false;
         region(ctx, "desktop-header", bar, |ui| {
             let compact = bar.width() < 1120.0;
             let mid = bar.center().y;
@@ -303,9 +340,23 @@ impl AniwatchApp {
                 ui.horizontal_right(|ui| {
                     ui.spacing = 8.0;
                     if !self.net_health.online {
-                        ui.styled_text("Офлайн", AppleType::caption_strong(), pal.red);
+                        ui.ctx.theme.accent = pal.red;
+                        if ui
+                            .add(Button::new("Офлайн").small().plain())
+                            .on_hover_text(ui, "Сбросить сеть и обновить")
+                            .clicked()
+                        {
+                            trigger_network_recovery = true;
+                        }
                     } else if self.net_health.anilist_blocked {
-                        ui.styled_text("Shikimori", AppleType::caption_strong(), pal.orange);
+                        ui.ctx.theme.accent = pal.orange;
+                        if ui
+                            .add(Button::new("Shikimori").small().plain())
+                            .on_hover_text(ui, "Сбросить сеть и попробовать AniList снова")
+                            .clicked()
+                        {
+                            trigger_network_recovery = true;
+                        }
                     } else if self.net_health.anilist_rate_limited {
                         ui.styled_text("Лимит API", AppleType::caption_strong(), pal.orange);
                     }
@@ -345,6 +396,9 @@ impl AniwatchApp {
         if cycle_theme {
             self.cycle_theme(ctx);
         }
+        if trigger_network_recovery {
+            self.recover_network(ctx, true);
+        }
     }
 }
 
@@ -366,6 +420,13 @@ impl App for AniwatchApp {
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
         for ev in self.bridge.drain_events() {
             self.handle_core_event(ev, ctx);
+        }
+
+        let net_changed = self.bridge.take_network_changed();
+        let regained_focus = !self.window_focused && ctx.input.focused;
+        self.window_focused = ctx.input.focused;
+        if net_changed || (regained_focus && self.has_recoverable_failure()) {
+            self.recover_network(ctx, net_changed);
         }
 
         let (decoded, has_more) = self.bridge.drain_decoded_images(12);

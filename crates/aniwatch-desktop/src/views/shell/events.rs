@@ -161,6 +161,9 @@ impl AniwatchApp {
             }
             CoreEvent::Error(err) => {
                 let msg = err.to_string();
+                self.home.apply_error();
+                self.catalog.apply_error(err.clone());
+                self.detail.apply_error(err.clone());
                 self.calendar.apply_error(err);
                 self.settings.apply_error(msg.clone());
                 ctx.toast(Some(Icon::Warning), msg);

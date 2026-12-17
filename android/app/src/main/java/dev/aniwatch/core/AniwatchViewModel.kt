@@ -1,6 +1,10 @@
 package dev.aniwatch.core
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.time.Instant
@@ -159,9 +163,42 @@ data class AniwatchUiState(
     val playbackHud: PlaybackProgressHud = PlaybackProgressHud(),
 
     val imageVariantPaths: Map<Pair<UInt, FfiImageVariant>, String> = emptyMap(),
+    val networkGeneration: Int = 0,
     val errorMessage: String? = null,
     val infoMessage: String? = null,
 )
+
+internal data class NetworkSignature(
+    val networkHandle: Long,
+    val hasVpn: Boolean,
+    val hasInternet: Boolean,
+    val validated: Boolean,
+)
+
+internal fun shouldTriggerNetworkRecovery(
+    previous: NetworkSignature?,
+    current: NetworkSignature?,
+): Boolean {
+    if (previous == null || current == null || !current.hasInternet) return false
+    return previous.networkHandle != current.networkHandle ||
+        previous.hasVpn != current.hasVpn ||
+        (!previous.hasInternet && current.hasInternet) ||
+        (!previous.validated && current.validated)
+}
+
+internal fun hasRecoverableFailure(state: AniwatchUiState): Boolean =
+    state.homeLoadFailed ||
+        (state.home == null && !state.homeRefreshing) ||
+        (state.home != null && state.homeFeedCards.isEmpty() && !state.homeFeedLoading) ||
+        (state.searchResults == null && state.searchCards.isEmpty() && !state.searchLoading) ||
+        (state.airing.isEmpty() && !state.airingLoading) ||
+        !state.netHealth.online ||
+        state.netHealth.anilistBlocked ||
+        (state.activeDetailId != null && (
+            (state.selectedDetail == null && !state.detailLoading) ||
+                (state.translations.isEmpty() && !state.sourcesLoading) ||
+                state.commentsError != null
+            ))
 
 // Keep viewport preloading and Compose on the same BlobStore key.
 val FfiMediaCard.posterVariant: FfiImageVariant
@@ -480,11 +517,20 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<AniwatchUiState> = _uiState.asStateFlow()
 
     private var searchDebounceJob: Job? = null
+    private var networkRecoveryJob: Job? = null
+    private var activeDetailMalId: UInt? = null
+    private var activeDetailTitle: String = ""
+    private var lastNetworkSignature: NetworkSignature? = null
+    private val connectivityManager =
+        application.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val spotlightLoadedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<UInt>()
     private val warmingImageKeys =
         java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<UInt, FfiImageVariant>>()
 
     init {
+        lastNetworkSignature = currentNetworkSignature()
+        registerNetworkObserver()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val settings = repo.getSettings()
@@ -544,11 +590,126 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun loadHome() = requestHome(refresh = false)
+    private fun currentNetworkSignature(): NetworkSignature? {
+        val cm = connectivityManager ?: return null
+        val active = cm.activeNetwork ?: return NetworkSignature(0L, hasVpn = false, hasInternet = false, validated = false)
+        val caps = cm.getNetworkCapabilities(active) ?: return NetworkSignature(
+            active.networkHandle,
+            hasVpn = false,
+            hasInternet = false,
+            validated = false,
+        )
+        return NetworkSignature(
+            networkHandle = active.networkHandle,
+            hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
+    }
 
-    fun refreshHome() = requestHome(refresh = true)
+    private fun registerNetworkObserver() {
+        val cm = connectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                handleNetworkUpdate()
+            }
 
-    private fun requestHome(refresh: Boolean) {
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                handleNetworkUpdate()
+            }
+
+            override fun onLost(network: Network) {
+                val cur = currentNetworkSignature()
+                lastNetworkSignature = cur ?: NetworkSignature(0L, hasVpn = false, hasInternet = false, validated = false)
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }
+    }
+
+    private fun handleNetworkUpdate() {
+        val prev = lastNetworkSignature
+        val next = currentNetworkSignature() ?: return
+        lastNetworkSignature = next
+        if (shouldTriggerNetworkRecovery(prev, next)) {
+            scheduleNetworkRecovery(debounceMs = 350L)
+        }
+    }
+
+    fun onAppForegrounded() {
+        val prev = lastNetworkSignature
+        val current = currentNetworkSignature()
+        if (current != null) {
+            lastNetworkSignature = current
+        }
+        if (shouldTriggerNetworkRecovery(prev, current) || hasRecoverableFailure(_uiState.value)) {
+            scheduleNetworkRecovery(debounceMs = 0L)
+        }
+    }
+
+    private fun scheduleNetworkRecovery(debounceMs: Long) {
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = viewModelScope.launch(Dispatchers.IO) {
+            if (debounceMs > 0L) delay(debounceMs)
+            runCatching { repo.resetNetwork() }
+            val health = runCatching { repo.netHealth() }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    networkGeneration = it.networkGeneration + 1,
+                    netHealth = health ?: it.netHealth,
+                    errorMessage = null,
+                )
+            }
+            val st = _uiState.value
+            spotlightLoadedIds.retainAll(st.spotlightDetails.keys)
+
+            if (st.home == null || st.homeLoadFailed || st.home.shelves.isEmpty() || st.home.fromCache) {
+                requestHome(refresh = true, resetNet = false)
+            } else {
+                st.spotlightIds.forEach { ensureSpotlightLoaded(it) }
+                if (st.homeFeedCards.isEmpty() && !st.homeFeedLoading) {
+                    loadHomeFeedPage(1u)
+                }
+            }
+
+            if (st.searchCards.isEmpty() && !st.searchLoading) {
+                dispatchSearch(page = 1u)
+            }
+            if (st.airing.isEmpty() && !st.airingLoading) {
+                loadAiringSchedule()
+            }
+
+            val detailId = st.activeDetailId
+            if (detailId != null) {
+                if (st.selectedDetail == null && !st.detailLoading) {
+                    openMedia(detailId, activeDetailMalId, activeDetailTitle)
+                } else {
+                    if (st.translations.isEmpty() && !st.sourcesLoading) {
+                        retryActiveSources(resetNet = false)
+                    }
+                    if ((st.commentsError != null || st.comments.isEmpty()) && !st.commentsLoading) {
+                        retryComments()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+        super.onCleared()
+    }
+
+    fun loadHome() = requestHome(refresh = false, resetNet = false)
+
+    fun refreshHome() = requestHome(refresh = true, resetNet = true)
+
+    private fun requestHome(refresh: Boolean, resetNet: Boolean = refresh) {
         if (_uiState.value.homeRefreshing) return
         _uiState.update {
             val nextSeed = if (refresh) {
@@ -559,6 +720,17 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             it.copy(homeRefreshing = refresh, homeLoadFailed = false, spotlightSeed = nextSeed)
         }
         viewModelScope.launch(Dispatchers.IO) {
+            val cur = _uiState.value
+            if (refresh && resetNet && (cur.home == null || cur.homeLoadFailed || !cur.netHealth.online || cur.netHealth.anilistBlocked)) {
+                runCatching { repo.resetNetwork() }
+                val health = runCatching { repo.netHealth() }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        networkGeneration = it.networkGeneration + 1,
+                        netHealth = health ?: it.netHealth,
+                    )
+                }
+            }
             runCatching { if (refresh) repo.refreshHome() else repo.loadHome() }
                 .onFailure { err ->
                     _uiState.update {
@@ -787,6 +959,8 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openMedia(mediaId: UInt, malId: UInt?, title: String) {
+        activeDetailMalId = malId
+        activeDetailTitle = title
         val cachedSpotlight = _uiState.value.spotlightDetails[mediaId]
         _uiState.update {
             it.copy(
@@ -836,6 +1010,47 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     runCatching { repo.loadThemes(mediaId, effectiveMal) }
                 }
             }
+        }
+    }
+
+    fun retryActiveDetail() {
+        val mediaId = _uiState.value.activeDetailId ?: return
+        val malId = activeDetailMalId
+        val title = activeDetailTitle
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.resetNetwork() }
+            val health = runCatching { repo.netHealth() }.getOrNull()
+            _uiState.update {
+                it.copy(
+                    networkGeneration = it.networkGeneration + 1,
+                    netHealth = health ?: it.netHealth,
+                    errorMessage = null,
+                )
+            }
+            openMedia(mediaId, malId, title)
+        }
+    }
+
+    fun retryActiveSources(resetNet: Boolean = true) {
+        val st = _uiState.value
+        val mediaId = st.activeDetailId ?: return
+        val detail = st.selectedDetail
+        val effectiveMal = detail?.card?.malId ?: activeDetailMalId
+        val effectiveTitle = detail?.card?.title ?: activeDetailTitle
+        _uiState.update { it.copy(sourcesLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (resetNet) {
+                runCatching { repo.resetNetwork() }
+                val health = runCatching { repo.netHealth() }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        networkGeneration = it.networkGeneration + 1,
+                        netHealth = health ?: it.netHealth,
+                    )
+                }
+            }
+            runCatching { repo.loadVideoSources(mediaId, effectiveMal, effectiveTitle) }
+                .onFailure { _uiState.update { it.copy(sourcesLoading = false) } }
         }
     }
 

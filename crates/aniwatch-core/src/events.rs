@@ -92,6 +92,7 @@ pub enum CoreCommand {
     SyncDataset,
     TestProxy,
     ResetAniListCircuitBreaker,
+    ResetNetwork,
     LoadWatchHistory,
     ConnectAccount(Box<ConnectAccountRequest>),
     DisconnectAccount(OAuthProvider),

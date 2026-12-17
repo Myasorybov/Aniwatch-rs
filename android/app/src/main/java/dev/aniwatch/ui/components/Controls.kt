@@ -169,15 +169,17 @@ fun SegmentedControl(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val pal = LocalPalette.current
     val outer = RoundedCornerShape(Radius.MD.dp)
+    val itemMinHeight = if (compact) 36.dp else 48.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(outer)
             .background(pal.surfacePearl)
-            .padding(3.dp),
+            .padding(if (compact) 2.dp else 3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         options.forEachIndexed { i, label ->
@@ -185,7 +187,7 @@ fun SegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 48.dp)
+                    .heightIn(min = itemMinHeight)
                     .clip(RoundedCornerShape(Radius.MD.dp - 3.dp))
                     .background(if (sel) pal.accent else Color.Transparent)
                     .clickable(
@@ -216,22 +218,33 @@ fun PrimaryButton(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    loading: Boolean = false,
     container: Color = LocalPalette.current.accent,
     content: Color = LocalPalette.current.onAccent,
 ) {
     val shape = RoundedCornerShape(50)
+    val interactive = enabled && !loading
+    val effectiveContent = if (interactive) content else content.copy(alpha = 0.72f)
     Row(
         modifier = modifier
             .heightIn(min = 48.dp)
             .clip(shape)
-            .background(if (enabled) container else container.copy(alpha = 0.4f))
-            .clickable(enabled = enabled, onClick = onClick)
+            .background(if (interactive) container else container.copy(alpha = 0.4f))
+            .clickable(enabled = interactive, onClick = onClick)
             .padding(horizontal = 22.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
-        if (icon != null) Icon(icon, null, tint = content, modifier = Modifier.size(20.dp))
-        Text(label, style = AniType.bodyStrong, color = content, maxLines = 1)
+        if (loading) {
+            CircularProgressIndicator(
+                color = effectiveContent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp),
+            )
+        } else if (icon != null) {
+            Icon(icon, null, tint = effectiveContent, modifier = Modifier.size(20.dp))
+        }
+        Text(label, style = AniType.bodyStrong, color = effectiveContent, maxLines = 1)
     }
 }
 

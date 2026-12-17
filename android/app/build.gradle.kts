@@ -37,8 +37,8 @@ android {
         applicationId = "dev.aniwatch"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1-beta"
+        versionCode = 3
+        versionName = "0.1.2-beta"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

@@ -1,16 +1,26 @@
 package dev.aniwatch
 
+import android.content.pm.ActivityInfo
 import dev.aniwatch.core.AniwatchUiState
+import dev.aniwatch.core.NetworkSignature
 import dev.aniwatch.core.computeViewportRange
+import dev.aniwatch.core.hasRecoverableFailure
 import dev.aniwatch.core.reduceUiState
 import dev.aniwatch.core.posterTarget
 import dev.aniwatch.core.posterVariant
+import dev.aniwatch.core.shouldTriggerNetworkRecovery
 import dev.aniwatch.ui.components.syntheticMediaId
 import dev.aniwatch.ui.player.AndroidUpscaleModes
+import dev.aniwatch.ui.player.computeOpeningSegmentRange
 import dev.aniwatch.ui.player.computeUpscaleOutputSize
 import dev.aniwatch.ui.player.nextAndroidUpscaleMode
 import dev.aniwatch.ui.player.normalizeAndroidUpscaleMode
+import dev.aniwatch.ui.player.resolvePlayerRequestedOrientation
+import dev.aniwatch.ui.player.shouldShowPlayerControls
 import dev.aniwatch.ui.player.upscaleModeLabel
+import dev.aniwatch.ui.screens.resolveInitialEpisodeScrollIndex
+import dev.aniwatch.ui.screens.resolveWatchButtonState
+import dev.aniwatch.ui.screens.stripHtmlTags
 import dev.aniwatch.ui.util.formatClock
 import dev.aniwatch.ui.util.formatCountdown
 import dev.aniwatch.ui.util.metaLine
@@ -30,6 +40,7 @@ import uniffi.aniwatch_ffi.FfiComment
 import uniffi.aniwatch_ffi.FfiCommentsPage
 import uniffi.aniwatch_ffi.FfiDownloadStatus
 import uniffi.aniwatch_ffi.FfiDownloadedEpisode
+import uniffi.aniwatch_ffi.FfiEpisodeRow
 import uniffi.aniwatch_ffi.FfiEvent
 import uniffi.aniwatch_ffi.FfiHomeFeedPage
 import uniffi.aniwatch_ffi.FfiImageVariant
@@ -40,6 +51,7 @@ import uniffi.aniwatch_ffi.FfiPlayerUpscaleMode
 import uniffi.aniwatch_ffi.FfiServiceProbe
 import uniffi.aniwatch_ffi.FfiShelfKind
 import uniffi.aniwatch_ffi.FfiShelfSnapshot
+import uniffi.aniwatch_ffi.FfiTranslationOption
 import uniffi.aniwatch_ffi.FfiVideoQuality
 import uniffi.aniwatch_ffi.FfiVideoSourceKind
 
@@ -288,5 +300,149 @@ class UiStateReducerTest {
             FfiEvent.SettingsUpdated(initial.settings.copy(playerUpscale = FfiPlayerUpscaleMode.ANIME4K_FAST)),
         )
         assertEquals(FfiPlayerUpscaleMode.ANIME4K_FAST, updated.settings.playerUpscale)
+    }
+
+    @Test
+    fun watchButtonStateCoversLoadingReadyAndEmptyStates() {
+        val ep1 = FfiEpisodeRow(1u, "Ep 1", 1440u, 0u, false, null, null, true, true, true)
+        val ep3 = FfiEpisodeRow(3u, "Ep 3", 1440u, 320u, false, null, null, true, true, true)
+        val tr = FfiTranslationOption("alib", "AniLiberty", FfiVideoSourceKind.ANILIBERTY, 12u)
+
+        val loadingState = resolveWatchButtonState(
+            sourcesLoading = true,
+            hasTranslations = false,
+            continueTarget = null,
+            selectedTranslation = null,
+        )
+        assertEquals("Смотреть", loadingState.label)
+        assertFalse(loadingState.enabled)
+        assertTrue(loadingState.loading)
+
+        val selectingTranslationState = resolveWatchButtonState(
+            sourcesLoading = false,
+            hasTranslations = true,
+            continueTarget = ep1 to false,
+            selectedTranslation = null,
+        )
+        assertEquals("Смотреть", selectingTranslationState.label)
+        assertFalse(selectingTranslationState.enabled)
+        assertTrue(selectingTranslationState.loading)
+
+        val readyUnwatched = resolveWatchButtonState(
+            sourcesLoading = false,
+            hasTranslations = true,
+            continueTarget = ep1 to false,
+            selectedTranslation = tr,
+        )
+        assertEquals("Смотреть", readyUnwatched.label)
+        assertTrue(readyUnwatched.enabled)
+        assertFalse(readyUnwatched.loading)
+
+        val readyContinue = resolveWatchButtonState(
+            sourcesLoading = false,
+            hasTranslations = true,
+            continueTarget = ep3 to true,
+            selectedTranslation = tr,
+        )
+        assertEquals("Продолжить просмотр", readyContinue.label)
+        assertTrue(readyContinue.enabled)
+        assertFalse(readyContinue.loading)
+
+        val emptySources = resolveWatchButtonState(
+            sourcesLoading = false,
+            hasTranslations = false,
+            continueTarget = null,
+            selectedTranslation = null,
+        )
+        assertEquals("Источники не найдены", emptySources.label)
+        assertFalse(emptySources.enabled)
+        assertFalse(emptySources.loading)
+    }
+
+    @Test
+    fun playerControlsHiddenInPictureInPictureMode() {
+        assertFalse(shouldShowPlayerControls(hudVisible = true, inPictureInPicture = true))
+        assertTrue(shouldShowPlayerControls(hudVisible = true, inPictureInPicture = false))
+        assertFalse(shouldShowPlayerControls(hudVisible = false, inPictureInPicture = false))
+    }
+
+    @Test
+    fun playerOrientationFollowsFullscreenToggleMinimizeAndPip() {
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            resolvePlayerRequestedOrientation(minimized = false, inPictureInPicture = false, forcePortrait = false),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            resolvePlayerRequestedOrientation(minimized = false, inPictureInPicture = false, forcePortrait = true),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            resolvePlayerRequestedOrientation(minimized = true, inPictureInPicture = false, forcePortrait = false),
+        )
+        assertEquals(
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            resolvePlayerRequestedOrientation(minimized = false, inPictureInPicture = true, forcePortrait = false),
+        )
+    }
+
+    @Test
+    fun networkRecoveryTriggersOnVpnOrNetworkChangeAndDetectsRecoverableFailures() {
+        val noVpn = NetworkSignature(networkHandle = 10L, hasVpn = false, hasInternet = true, validated = true)
+        val withVpn = NetworkSignature(networkHandle = 20L, hasVpn = true, hasInternet = true, validated = true)
+        val offline = NetworkSignature(networkHandle = 0L, hasVpn = false, hasInternet = false, validated = false)
+
+        assertFalse(shouldTriggerNetworkRecovery(null, noVpn))
+        assertFalse(shouldTriggerNetworkRecovery(withVpn, offline))
+        assertFalse(shouldTriggerNetworkRecovery(noVpn, noVpn))
+        assertTrue(shouldTriggerNetworkRecovery(withVpn, noVpn))
+        assertTrue(shouldTriggerNetworkRecovery(noVpn, withVpn))
+        assertTrue(shouldTriggerNetworkRecovery(offline, noVpn))
+
+        assertTrue(hasRecoverableFailure(AniwatchUiState(homeLoadFailed = true)))
+        assertTrue(
+            hasRecoverableFailure(
+                AniwatchUiState(
+                    activeDetailId = 1u,
+                    detailLoading = false,
+                    selectedDetail = null,
+                ),
+            ),
+        )
+        assertTrue(
+            hasRecoverableFailure(
+                AniwatchUiState(
+                    netHealth = FfiNetHealth(
+                        online = true,
+                        anilistRateLimited = false,
+                        anilistBlocked = true,
+                        activeSource = FfiCatalogSource.SHIKIMORI,
+                        retryAfterSecs = 0u,
+                        inFlight = 0u,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun openingSegmentRangeEpisodeScrollAndHtmlDecodingWork() {
+        val opRange = computeOpeningSegmentRange(90u, 180u, 1_440_000L)
+        assertEquals(90_000f / 1_440_000f, opRange!!.first, 0.0001f)
+        assertEquals(180_000f / 1_440_000f, opRange.second, 0.0001f)
+        assertEquals(null, computeOpeningSegmentRange(100u, 100u, 1_000_000L))
+        assertEquals(null, computeOpeningSegmentRange(0u, 90u, 0L))
+
+        val eps = (1..10).map { n ->
+            FfiEpisodeRow(n.toUShort(), "Ep $n", 1440u, 0u, n < 6, null, null, true, true, true)
+        }
+        assertEquals(4, resolveInitialEpisodeScrollIndex(eps, 6u, queryBlank = true))
+        assertEquals(0, resolveInitialEpisodeScrollIndex(eps, 6u, queryBlank = false))
+        assertEquals(0, resolveInitialEpisodeScrollIndex(eps, 1u, queryBlank = true))
+
+        assertEquals(
+            "Line 1 & \"2\"\n\nIt's ok",
+            stripHtmlTags("<p>Line 1 &amp; &quot;2&quot;</p><br/><br><br>It&#039;s ok"),
+        )
     }
 }

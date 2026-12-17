@@ -1,6 +1,8 @@
 package dev.aniwatch
 
 import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,6 +39,7 @@ import dev.aniwatch.core.AniwatchViewModel
 import dev.aniwatch.core.activeCount
 import dev.aniwatch.ui.components.AniBottomBar
 import dev.aniwatch.ui.components.AppTab
+import dev.aniwatch.ui.components.LocalNetworkGeneration
 import dev.aniwatch.ui.components.NowPlayingBar
 import dev.aniwatch.ui.components.isImeOpen
 import dev.aniwatch.ui.player.Media3PlayerSlot
@@ -57,6 +61,28 @@ private const val ROUTE_DETAIL = "detail"
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AniwatchViewModel by viewModels()
+    private var inPictureInPicture by mutableStateOf(false)
+    private var hasResumedOnce = false
+
+    private fun buildPlayerPipParams(autoEnter: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder
+                .setAutoEnterEnabled(autoEnter)
+                .setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun enterPlayerPip(): Boolean {
+        val params = buildPlayerPipParams(autoEnter = true)
+        val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+        if (entered) {
+            inPictureInPicture = true
+        }
+        return entered
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -93,6 +119,14 @@ class MainActivity : ComponentActivity() {
                 val playback = state.activePlayback
                 val showFullPlayer = playback != null && !state.playbackMinimized
 
+                LaunchedEffect(showFullPlayer) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        runCatching {
+                            setPictureInPictureParams(buildPlayerPipParams(autoEnter = showFullPlayer))
+                        }
+                    }
+                }
+
                 fun navigateTab(tab: AppTab) {
                     navController.navigate(tab.route) {
                         popUpTo(AppTab.Home.route) { saveState = true }
@@ -108,6 +142,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                CompositionLocalProvider(LocalNetworkGeneration provides state.networkGeneration) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -235,6 +270,8 @@ class MainActivity : ComponentActivity() {
                                         onToggleCommentsOrder = viewModel::toggleCommentsOrder,
                                         onLoadMoreComments = viewModel::loadMoreComments,
                                         onRetryComments = viewModel::retryComments,
+                                        onRetryDetail = viewModel::retryActiveDetail,
+                                        onRetrySources = { viewModel.retryActiveSources() },
                                     )
                                 }
                             }
@@ -265,6 +302,7 @@ class MainActivity : ComponentActivity() {
                         Media3PlayerSlot(
                             playback = playback,
                             minimized = state.playbackMinimized,
+                            inPictureInPicture = inPictureInPicture,
                             autoSkipOpening = state.settings.autoSkipOpening,
                             autoNextEpisode = state.settings.autoNextEpisode,
                             upscaleMode = state.settings.playerUpscale,
@@ -277,41 +315,61 @@ class MainActivity : ComponentActivity() {
                             onUpdateHud = viewModel::updatePlaybackHud,
                             onSavePosition = viewModel::saveWatchPosition,
                             onSwitchEpisode = viewModel::switchPlaybackEpisode,
+                            onEnterPictureInPicture = { enterPlayerPip() },
                             onMinimize = viewModel::minimizePlayback,
                             onClose = viewModel::closePlayback,
                         )
                     }
 
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .imePadding()
-                            .windowInsetsPadding(WindowInsets.navigationBars)
-                            .padding(bottom = if (onMainTab && !imeOpen) 72.dp else 12.dp),
-                    )
-
-                    if (!showFullPlayer) {
-                        SystemBarScrims(
-                            palette = pal,
-                            controller = systemBars,
-                            bottomColor = if (onMainTab && !imeOpen) pal.surfaceCard.copy(alpha = 0.96f) else pal.canvas,
+                    if (!inPictureInPicture) {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .imePadding()
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                                .padding(bottom = if (onMainTab && !imeOpen) 72.dp else 12.dp),
                         )
+
+                        if (!showFullPlayer) {
+                            SystemBarScrims(
+                                palette = pal,
+                                controller = systemBars,
+                                bottomColor = if (onMainTab && !imeOpen) pal.surfaceCard.copy(alpha = 0.96f) else pal.canvas,
+                            )
+                        }
                     }
+                }
                 }
             }
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        inPictureInPicture = isInPictureInPictureMode
+        if (hasResumedOnce) {
+            viewModel.onAppForegrounded()
+        } else {
+            hasResumedOnce = true
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPicture = isInPictureInPictureMode
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        val st = viewModel.uiState.value
-        if (st.activePlayback != null && !st.playbackMinimized) {
-            enterPictureInPictureMode(
-                PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build(),
-            )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            val st = viewModel.uiState.value
+            if (st.activePlayback != null && !st.playbackMinimized) {
+                enterPlayerPip()
+            }
         }
     }
 }

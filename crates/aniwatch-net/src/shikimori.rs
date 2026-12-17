@@ -902,9 +902,9 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         .genres
         .iter()
         .filter_map(|g| {
-            g.russian
+            g.name
                 .as_deref()
-                .or(g.name.as_deref())
+                .or(g.russian.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(SmolStr::from)
@@ -1421,6 +1421,10 @@ mod tests {
             "История Фрирен после победы над Королём демонов."
         );
         assert_eq!(detail.studios.as_slice(), &[SmolStr::new_static("Madhouse")]);
+        assert_eq!(
+            detail.card.genres.as_ref(),
+            &[SmolStr::new_static("Adventure")]
+        );
         assert_eq!(
             detail.banner_url.as_ref().map(|u| u.as_str()),
             Some("https://shikimori.one/uploads/screenshot/animes/52991/original-hero.jpg")

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +51,8 @@ import uniffi.aniwatch_ffi.FfiCollectionItem
 import uniffi.aniwatch_ffi.FfiImageVariant
 import uniffi.aniwatch_ffi.FfiMediaCard
 import uniffi.aniwatch_ffi.FfiWatchStatus
+
+val LocalNetworkGeneration = compositionLocalOf { 0 }
 
 /** Deterministic synthetic `MediaId` (top bit set) mirroring desktop `synthetic_image_media_id`. */
 fun syntheticMediaId(url: String): UInt {
@@ -78,9 +81,10 @@ fun LocalBlobImage(
         Box(Modifier.fillMaxSize().background(LocalPalette.current.tile2))
     },
 ) {
+    val networkGeneration = LocalNetworkGeneration.current
     var resolvedPath by remember(mediaId, variant, url, cachedPath) { mutableStateOf(cachedPath) }
-    LaunchedEffect(mediaId, variant, url, cachedPath) {
-        if (cachedPath == null && !url.isNullOrBlank()) {
+    LaunchedEffect(mediaId, variant, url, cachedPath, networkGeneration) {
+        if (resolvedPath == null && cachedPath == null && !url.isNullOrBlank()) {
             resolvedPath = resolveImage(mediaId, variant, url)
         }
     }
@@ -115,12 +119,14 @@ fun MediaCardItem(
     }
     val score = remember(card.score) { scoreText(card.score) }
     val posterShape = RoundedCornerShape(Radius.CARD_ART.dp)
+    val cardTopShape = RoundedCornerShape(topStart = Radius.CARD_ART.dp, topEnd = Radius.CARD_ART.dp)
 
     Column(
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(Radius.LG.dp))
-            .clickable(onClick = onClick),
+            .clip(cardTopShape)
+            .clickable(onClick = onClick)
+            .padding(bottom = 2.dp),
     ) {
         Box(
             modifier = Modifier

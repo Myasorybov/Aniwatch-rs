@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,9 +41,12 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -138,6 +142,8 @@ fun DetailScreen(
     onToggleCommentsOrder: () -> Unit,
     onLoadMoreComments: () -> Unit,
     onRetryComments: () -> Unit,
+    onRetryDetail: () -> Unit,
+    onRetrySources: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -158,10 +164,30 @@ fun DetailScreen(
                 onClick = onBack,
                 background = pal.surfacePearl,
             )
-            LoadingBox(
-                label = "Загрузка тайтла…",
-                modifier = Modifier.align(Alignment.Center),
-            )
+            if (state.detailLoading) {
+                LoadingBox(
+                    label = "Загрузка тайтла…",
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.SM.dp),
+                ) {
+                    EmptyState(
+                        title = "Не удалось загрузить тайтл",
+                        subtitle = "Проверьте подключение или отключите VPN и попробуйте снова.",
+                    )
+                    PrimaryButton(
+                        label = "Повторить",
+                        icon = Icons.Default.Refresh,
+                        onClick = onRetryDetail,
+                    )
+                }
+            }
         }
         return
     }
@@ -179,6 +205,9 @@ fun DetailScreen(
     val collectionItem = remember(state.collection, mediaId) {
         state.collection.firstOrNull { it.mediaId == mediaId }
     }
+    val continueTarget = remember(state.episodes, collectionItem?.progress) {
+        resolveContinueTarget(state.episodes, collectionItem?.progress ?: 0u)
+    }
     val listState = rememberLazyListState()
     val heroAtTop by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 }
@@ -187,6 +216,7 @@ fun DetailScreen(
 
     var statusSheetOpen by remember { mutableStateOf(false) }
     var translationSheetOpen by remember { mutableStateOf(false) }
+    var qualityMenuOpen by remember(mediaId) { mutableStateOf(false) }
 
     // Video sources & episodes state
     var selectedSource by remember(mediaId) { mutableStateOf(FfiVideoSourceKind.ANILIBERTY) }
@@ -221,7 +251,7 @@ fun DetailScreen(
     var epQuery by remember(mediaId) { mutableStateOf("") }
     var epReverse by remember(mediaId) { mutableStateOf(false) }
     var epBlock by remember(mediaId) { mutableIntStateOf(0) }
-    var epGridMode by remember(mediaId) { mutableIntStateOf(0) }
+    var userPickedBlock by remember(mediaId) { mutableStateOf(false) }
 
     val downloadsByEp = remember(state.downloads, mediaId) {
         state.downloads.filter { it.mediaId == mediaId }.associateBy { it.episode }
@@ -243,6 +273,15 @@ fun DetailScreen(
             1
         }
     }
+    val targetEpNum = continueTarget?.first?.number
+    LaunchedEffect(mediaId, selectedTranslation?.kind, selectedTranslation?.id, filteredEpisodes.size, targetEpNum) {
+        if (!userPickedBlock && epQuery.isBlank() && blocksCount > 1 && targetEpNum != null) {
+            val targetIdx = filteredEpisodes.indexOfFirst { it.number == targetEpNum }
+            if (targetIdx >= 0) {
+                epBlock = targetIdx / EPISODE_BLOCK_SIZE
+            }
+        }
+    }
     val safeBlock = epBlock.coerceIn(0, (blocksCount - 1).coerceAtLeast(0))
     val visibleEpisodes = remember(filteredEpisodes, safeBlock, blocksCount) {
         if (blocksCount <= 1) {
@@ -252,9 +291,6 @@ fun DetailScreen(
             val to = (from + EPISODE_BLOCK_SIZE).coerceAtMost(filteredEpisodes.size)
             filteredEpisodes.subList(from, to)
         }
-    }
-    val epGridRows = remember(visibleEpisodes, epGridMode) {
-        if (epGridMode == 1) visibleEpisodes.chunked(5) else emptyList()
     }
 
     // Comments UI toggles
@@ -283,6 +319,8 @@ fun DetailScreen(
                 collectionStatus = collectionItem?.status,
                 collectionProgress = collectionItem?.progress ?: 0u,
                 episodes = state.episodes,
+                sourcesLoading = state.sourcesLoading,
+                hasTranslations = state.translations.isNotEmpty(),
                 selectedTranslation = selectedTranslation,
                 imageVariantPaths = state.imageVariantPaths,
                 resolveImage = resolveImage,
@@ -321,14 +359,26 @@ fun DetailScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = Space.MD.dp),
-                verticalArrangement = Arrangement.spacedBy(Space.SM.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Серии", style = AniType.displayMd, color = pal.ink)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Серии", style = AniType.displayMd, color = pal.ink)
+                        if (state.episodes.isNotEmpty()) {
+                            Text(
+                                "${visibleEpisodes.size}/${state.episodes.size}",
+                                style = AniType.caption,
+                                color = pal.inkMuted,
+                            )
+                        }
+                    }
                     if (state.episodes.isNotEmpty() && selectedTranslation != null) {
                         SecondaryButton(
                             label = "Скачать сезон",
@@ -350,78 +400,134 @@ fun DetailScreen(
                         subtitle = "Попробуйте позже или настройте прокси в Настройках.",
                         padding = PaddingValues(0.dp),
                     )
+                    SecondaryButton(
+                        label = "Повторить поиск",
+                        icon = Icons.Default.Refresh,
+                        onClick = onRetrySources,
+                    )
                 } else {
                     val hasAlib = state.translations.any { it.kind == FfiVideoSourceKind.ANILIBERTY }
                     val hasKodik = state.translations.any { it.kind == FfiVideoSourceKind.KODIK }
                     if (hasAlib && hasKodik) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            AniChip(
-                                label = "AniLiberty",
-                                selected = selectedSource == FfiVideoSourceKind.ANILIBERTY,
-                                onClick = {
-                                    selectedSource = FfiVideoSourceKind.ANILIBERTY
-                                    state.translations.firstOrNull { it.kind == FfiVideoSourceKind.ANILIBERTY }?.let { tr ->
-                                        selectedTranslation = tr
-                                        onSelectTranslation(mediaId, tr.kind, tr.id)
-                                    }
-                                },
-                            )
-                            AniChip(
-                                label = "Kodik",
-                                selected = selectedSource == FfiVideoSourceKind.KODIK,
-                                onClick = {
-                                    selectedSource = FfiVideoSourceKind.KODIK
-                                    state.translations.firstOrNull { it.kind == FfiVideoSourceKind.KODIK }?.let { tr ->
-                                        selectedTranslation = tr
-                                        onSelectTranslation(mediaId, tr.kind, tr.id)
-                                    }
-                                },
-                            )
-                        }
+                        SegmentedControl(
+                            options = listOf("AniLiberty", "Kodik"),
+                            selectedIndex = if (selectedSource == FfiVideoSourceKind.ANILIBERTY) 0 else 1,
+                            compact = true,
+                            onSelect = { idx ->
+                                val nextKind = if (idx == 0) FfiVideoSourceKind.ANILIBERTY else FfiVideoSourceKind.KODIK
+                                selectedSource = nextKind
+                                state.translations.firstOrNull { it.kind == nextKind }?.let { tr ->
+                                    selectedTranslation = tr
+                                    onSelectTranslation(mediaId, tr.kind, tr.id)
+                                }
+                            },
+                        )
                     }
 
                     val sourceTranslations = state.translations.filter { it.kind == selectedSource }
-                    if (sourceTranslations.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LazyRow(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    val activeTr = selectedTranslation?.takeIf { it.kind == selectedSource }
+                        ?: sourceTranslations.firstOrNull()
+                    val activeQualityLabel = QualityOptions.firstOrNull { it.first == selectedQuality }?.second ?: "1080p"
+                    val selectorShape = RoundedCornerShape(Radius.MD.dp)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (activeTr != null) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .clip(selectorShape)
+                                    .background(pal.surfacePearl)
+                                    .border(BorderStroke(1.dp, pal.hairline), selectorShape)
+                                    .let { mod ->
+                                        if (sourceTranslations.size > 1) {
+                                            mod.clickable { translationSheetOpen = true }
+                                        } else {
+                                            mod
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                items(sourceTranslations, key = { "${it.kind.name}:${it.id}" }) { tr ->
-                                    AniChip(
-                                        label = "${tr.title} (${tr.episodesCount})",
-                                        selected = selectedTranslation?.id == tr.id && selectedTranslation?.kind == tr.kind,
+                                Text(
+                                    text = "${activeTr.title} (${activeTr.episodesCount})",
+                                    style = AniType.captionStrong,
+                                    color = pal.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (sourceTranslations.size > 1) {
+                                    Icon(
+                                        imageVector = Icons.Default.ExpandMore,
+                                        contentDescription = "Выбрать озвучку",
+                                        tint = pal.inkMuted,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 42.dp)
+                                    .clip(selectorShape)
+                                    .background(pal.surfacePearl)
+                                    .border(BorderStroke(1.dp, pal.hairline), selectorShape)
+                                    .clickable { qualityMenuOpen = true }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = activeQualityLabel,
+                                    style = AniType.captionStrong,
+                                    color = pal.ink,
+                                    maxLines = 1,
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ExpandMore,
+                                    contentDescription = "Выбрать качество",
+                                    tint = pal.inkMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = qualityMenuOpen,
+                                onDismissRequest = { qualityMenuOpen = false },
+                                containerColor = pal.surfaceCard,
+                            ) {
+                                QualityOptions.forEach { (q, label) ->
+                                    val selected = q == selectedQuality
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = label,
+                                                style = AniType.bodyStrong,
+                                                color = if (selected) pal.accent else pal.ink,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            { Icon(Icons.Default.Check, null, tint = pal.accent, modifier = Modifier.size(18.dp)) }
+                                        } else {
+                                            null
+                                        },
                                         onClick = {
-                                            selectedTranslation = tr
-                                            onSelectTranslation(mediaId, tr.kind, tr.id)
+                                            selectedQuality = q
+                                            onChangePreferredQuality(q)
+                                            qualityMenuOpen = false
                                         },
                                     )
                                 }
                             }
-                            if (sourceTranslations.size > 3) {
-                                AniChip(
-                                    label = "Все (${sourceTranslations.size})",
-                                    selected = false,
-                                    onClick = { translationSheetOpen = true },
-                                )
-                            }
                         }
                     }
-
-                    val qIdx = QualityOptions.indexOfFirst { it.first == selectedQuality }.coerceAtLeast(0)
-                    SegmentedControl(
-                        options = QualityOptions.map { it.second },
-                        selectedIndex = qIdx,
-                        onSelect = { idx ->
-                            val picked = QualityOptions[idx].first
-                            selectedQuality = picked
-                            onChangePreferredQuality(picked)
-                        },
-                    )
 
                     if (state.episodes.isNotEmpty()) {
                         Row(
@@ -453,12 +559,6 @@ fun DetailScreen(
                             )
                         }
 
-                        SegmentedControl(
-                            options = listOf("Список (${visibleEpisodes.size}/${state.episodes.size})", "Сетка"),
-                            selectedIndex = epGridMode,
-                            onSelect = { epGridMode = it },
-                        )
-
                         if (blocksCount > 1) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(blocksCount, key = { "ep_blk_$it" }) { b ->
@@ -468,7 +568,10 @@ fun DetailScreen(
                                     AniChip(
                                         label = label,
                                         selected = safeBlock == b,
-                                        onClick = { epBlock = b },
+                                        onClick = {
+                                            userPickedBlock = true
+                                            epBlock = b
+                                        },
                                     )
                                 }
                             }
@@ -478,171 +581,51 @@ fun DetailScreen(
             }
         }
 
-        // 4. Episodes List or 5-column Phone Grid
-        if (state.episodes.isNotEmpty() && selectedTranslation != null) {
+        // 4. Separately scrollable Episodes List Card
+        val tr = selectedTranslation
+        if (state.episodes.isNotEmpty() && tr != null) {
             if (visibleEpisodes.isEmpty()) {
                 item(key = "detail_ep_empty") {
                     EmptyState(title = "Серии по запросу не найдены")
                 }
-            } else if (epGridMode == 1) {
-                items(
-                    count = epGridRows.size,
-                    key = { idx -> "ep_grid_row_$idx" },
-                ) { rowIdx ->
-                    val rowEps = epGridRows[rowIdx]
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Space.MD.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        rowEps.forEach { ep ->
-                            val bg = when {
-                                ep.watched -> pal.green.copy(alpha = 0.2f)
-                                ep.positionSec > 0u -> pal.accent.copy(alpha = 0.22f)
-                                else -> pal.surfaceCard
-                            }
-                            val border = when {
-                                ep.watched -> pal.green
-                                ep.positionSec > 0u -> pal.accent
-                                else -> pal.hairline
-                            }
-                            val fg = when {
-                                ep.watched -> pal.green
-                                ep.positionSec > 0u -> pal.accent
-                                else -> pal.ink
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(Radius.MD.dp))
-                                    .background(bg)
-                                    .border(BorderStroke(1.dp, border), RoundedCornerShape(Radius.MD.dp))
-                                    .clickable {
-                                        selectedTranslation?.let { tr ->
-                                            onPlayEpisode(mediaId, title, tr, ep, selectedQuality, state.episodes)
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (ep.watched) "${ep.number} ✓" else ep.number.toString(),
-                                    style = AniType.captionStrong,
-                                    color = fg,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        repeat(5 - rowEps.size) {
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
             } else {
-                items(
-                    items = visibleEpisodes,
-                    key = { "ep_row_${it.number}" },
-                ) { ep ->
-                    val dl = downloadsByEp[ep.number]
-                    val tr = selectedTranslation!!
-                    val pct = if (ep.durationSec > 0u) {
-                        (ep.positionSec.toFloat() / ep.durationSec.toFloat()).coerceIn(0f, 1f)
-                    } else {
-                        0f
+                item(key = "detail_episodes_list") {
+                    val epListState = rememberLazyListState()
+                    LaunchedEffect(mediaId, tr.kind, tr.id, epReverse, safeBlock, epQuery, targetEpNum) {
+                        val scrollIdx = resolveInitialEpisodeScrollIndex(
+                            visibleEpisodes = visibleEpisodes,
+                            targetEpisodeNumber = targetEpNum,
+                            queryBlank = epQuery.isBlank(),
+                        )
+                        epListState.scrollToItem(scrollIdx)
                     }
-                    val epLabel = if (ep.title.isBlank() ||
-                        ep.title.equals("Серия ${ep.number}", ignoreCase = true) ||
-                        ep.title == ep.number.toString()
-                    ) {
-                        "Серия ${ep.number}"
-                    } else {
-                        "Серия ${ep.number}  ·  ${ep.title}"
-                    }
-                    val subLabel = when {
-                        dl?.status == FfiDownloadStatus.COMPLETED -> "Офлайн готово"
-                        dl?.status == FfiDownloadStatus.DOWNLOADING -> "Загрузка ${dl.progressPct}%"
-                        dl?.status == FfiDownloadStatus.QUEUED -> "В очереди загрузки"
-                        ep.watched -> "Просмотрено"
-                        ep.positionSec > 0u && ep.durationSec > 0u -> "${ep.positionSec / 60u} / ${ep.durationSec / 60u} мин"
-                        else -> null
-                    }
-
                     AppCard(
-                        onClick = { onPlayEpisode(mediaId, title, tr, ep, selectedQuality, state.episodes) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = Space.MD.dp),
                     ) {
-                        Row(
+                        LazyColumn(
+                            state = epListState,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                .heightIn(max = 360.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "Смотреть",
-                                tint = if (ep.watched) pal.green else pal.accent,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Text(
-                                    text = epLabel,
-                                    style = AniType.bodyStrong,
-                                    color = pal.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                            itemsIndexed(
+                                items = visibleEpisodes,
+                                key = { _, ep -> "ep_row_${ep.number}" },
+                            ) { index, ep ->
+                                EpisodeListRow(
+                                    ep = ep,
+                                    downloadStatus = downloadsByEp[ep.number]?.status,
+                                    downloadProgressPct = downloadsByEp[ep.number]?.progressPct,
+                                    onPlay = { onPlayEpisode(mediaId, title, tr, ep, selectedQuality, state.episodes) },
+                                    onDownload = { onDownloadEpisode(detail, tr, ep, selectedQuality) },
+                                    onCancelDownload = { onCancelDownload(mediaId, ep.number) },
+                                    onDeleteDownload = { onDeleteDownload(mediaId, ep.number) },
                                 )
-                                if (subLabel != null) {
-                                    Text(
-                                        text = subLabel,
-                                        style = AniType.finePrint,
-                                        color = if (ep.watched || dl?.status == FfiDownloadStatus.COMPLETED) pal.green else pal.inkMuted,
-                                    )
+                                if (index < visibleEpisodes.lastIndex) {
+                                    HairlineDivider(inset = 44.dp)
                                 }
-                                if (pct > 0f) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(3.dp)
-                                            .clip(CircleShape)
-                                            .background(pal.dividerSoft),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxHeight()
-                                                .fillMaxWidth(pct)
-                                                .clip(CircleShape)
-                                                .background(pal.accent),
-                                        )
-                                    }
-                                }
-                            }
-                            when (dl?.status) {
-                                FfiDownloadStatus.COMPLETED -> IconAction(
-                                    icon = Icons.Default.DeleteOutline,
-                                    contentDescription = "Удалить загрузку",
-                                    onClick = { onDeleteDownload(mediaId, ep.number) },
-                                    tint = pal.red,
-                                )
-                                FfiDownloadStatus.QUEUED, FfiDownloadStatus.DOWNLOADING -> IconAction(
-                                    icon = Icons.Default.Close,
-                                    contentDescription = "Отменить загрузку",
-                                    onClick = { onCancelDownload(mediaId, ep.number) },
-                                    tint = pal.orange,
-                                )
-                                else -> IconAction(
-                                    icon = Icons.Default.Download,
-                                    contentDescription = "Скачать серию",
-                                    onClick = { onDownloadEpisode(detail, tr, ep, selectedQuality) },
-                                    tint = pal.inkMuted,
-                                )
                             }
                         }
                     }
@@ -722,7 +705,7 @@ fun DetailScreen(
                             Column(
                                 modifier = Modifier
                                     .width(126.dp)
-                                    .clip(RoundedCornerShape(Radius.CARD_ART.dp))
+                                    .clip(RoundedCornerShape(topStart = Radius.CARD_ART.dp, topEnd = Radius.CARD_ART.dp))
                                     .clickable { onOpenRelated(rel.id, rel.malId, rel.title) }
                                     .padding(2.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1011,6 +994,135 @@ fun DetailScreen(
     }
 }
 
+internal data class WatchButtonState(
+    val label: String,
+    val enabled: Boolean,
+    val loading: Boolean,
+)
+
+internal fun resolveWatchButtonState(
+    sourcesLoading: Boolean,
+    hasTranslations: Boolean,
+    continueTarget: Pair<FfiEpisodeRow, Boolean>?,
+    selectedTranslation: FfiTranslationOption?,
+): WatchButtonState {
+    if (continueTarget != null && selectedTranslation != null) {
+        val label = if (continueTarget.second) "Продолжить просмотр" else "Смотреть"
+        return WatchButtonState(label = label, enabled = true, loading = false)
+    }
+    if (sourcesLoading || (hasTranslations && selectedTranslation == null)) {
+        return WatchButtonState(label = "Смотреть", enabled = false, loading = true)
+    }
+    return WatchButtonState(label = "Источники не найдены", enabled = false, loading = false)
+}
+
+@Composable
+private fun EpisodeListRow(
+    ep: FfiEpisodeRow,
+    downloadStatus: FfiDownloadStatus?,
+    downloadProgressPct: UByte?,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDeleteDownload: () -> Unit,
+) {
+    val pal = LocalPalette.current
+    val pct = if (ep.durationSec > 0u) {
+        (ep.positionSec.toFloat() / ep.durationSec.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val epLabel = if (ep.title.isBlank() ||
+        ep.title.equals("Серия ${ep.number}", ignoreCase = true) ||
+        ep.title == ep.number.toString()
+    ) {
+        "Серия ${ep.number}"
+    } else {
+        "Серия ${ep.number}  ·  ${ep.title}"
+    }
+    val subLabel = when {
+        downloadStatus == FfiDownloadStatus.COMPLETED -> "Офлайн готово"
+        downloadStatus == FfiDownloadStatus.DOWNLOADING -> "Загрузка ${downloadProgressPct ?: 0u}%"
+        downloadStatus == FfiDownloadStatus.QUEUED -> "В очереди загрузки"
+        ep.watched -> "Просмотрено"
+        ep.positionSec > 0u && ep.durationSec > 0u -> "${ep.positionSec / 60u} / ${ep.durationSec / 60u} мин"
+        else -> null
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .clickable(onClick = onPlay)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Default.PlayArrow,
+            contentDescription = "Смотреть",
+            tint = if (ep.watched) pal.green else pal.accent,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = epLabel,
+                style = AniType.bodyStrong,
+                color = pal.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subLabel != null) {
+                Text(
+                    text = subLabel,
+                    style = AniType.finePrint,
+                    color = if (ep.watched || downloadStatus == FfiDownloadStatus.COMPLETED) pal.green else pal.inkMuted,
+                )
+            }
+            if (pct > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(pal.dividerSoft),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(pct)
+                            .clip(CircleShape)
+                            .background(pal.accent),
+                    )
+                }
+            }
+        }
+        when (downloadStatus) {
+            FfiDownloadStatus.COMPLETED -> IconAction(
+                icon = Icons.Default.DeleteOutline,
+                contentDescription = "Удалить загрузку",
+                onClick = onDeleteDownload,
+                tint = pal.red,
+            )
+            FfiDownloadStatus.QUEUED, FfiDownloadStatus.DOWNLOADING -> IconAction(
+                icon = Icons.Default.Close,
+                contentDescription = "Отменить загрузку",
+                onClick = onCancelDownload,
+                tint = pal.orange,
+            )
+            else -> IconAction(
+                icon = Icons.Default.Download,
+                contentDescription = "Скачать серию",
+                onClick = onDownload,
+                tint = pal.inkMuted,
+            )
+        }
+    }
+}
+
 @Composable
 private fun DetailHeroSection(
     detail: FfiMediaDetail,
@@ -1019,6 +1131,8 @@ private fun DetailHeroSection(
     collectionStatus: FfiWatchStatus?,
     collectionProgress: UShort,
     episodes: List<FfiEpisodeRow>,
+    sourcesLoading: Boolean,
+    hasTranslations: Boolean,
     selectedTranslation: FfiTranslationOption?,
     imageVariantPaths: Map<Pair<UInt, FfiImageVariant>, String>,
     resolveImage: suspend (UInt, FfiImageVariant, String) -> String?,
@@ -1157,19 +1271,20 @@ private fun DetailHeroSection(
                 .padding(horizontal = Space.MD.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (continueTarget != null && selectedTranslation != null) {
-                val label = if (continueTarget.second) {
-                    "Продолжить просмотр"
-                } else {
-                    "Смотреть"
-                }
-                PrimaryButton(
-                    label = label,
-                    icon = Icons.Default.PlayArrow,
-                    onClick = onPlayNext,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            val watchBtn = resolveWatchButtonState(
+                sourcesLoading = sourcesLoading,
+                hasTranslations = hasTranslations,
+                continueTarget = continueTarget,
+                selectedTranslation = selectedTranslation,
+            )
+            PrimaryButton(
+                label = watchBtn.label,
+                icon = Icons.Default.PlayArrow,
+                enabled = watchBtn.enabled,
+                loading = watchBtn.loading,
+                onClick = onPlayNext,
+                modifier = Modifier.fillMaxWidth(),
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1441,16 +1556,58 @@ private fun CommentCard(
     }
 }
 
-private fun stripHtmlTags(raw: String): String {
+internal fun resolveInitialEpisodeScrollIndex(
+    visibleEpisodes: List<FfiEpisodeRow>,
+    targetEpisodeNumber: UShort?,
+    queryBlank: Boolean,
+): Int {
+    if (!queryBlank || targetEpisodeNumber == null || visibleEpisodes.isEmpty()) return 0
+    val idx = visibleEpisodes.indexOfFirst { it.number == targetEpisodeNumber }
+    return if (idx > 0) (idx - 1).coerceAtLeast(0) else 0
+}
+
+internal fun stripHtmlTags(raw: String): String {
     if (raw.isEmpty()) return ""
-    val sb = StringBuilder(raw.length)
+    val normalized = raw
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR>", "\n")
+        .replace("</p>", "\n")
+    val sb = StringBuilder(normalized.length)
     var inTag = false
-    for (ch in raw) {
+    for (ch in normalized) {
         when (ch) {
             '<' -> inTag = true
             '>' -> inTag = false
             else -> if (!inTag) sb.append(ch)
         }
     }
-    return sb.toString().trim()
+    val decoded = sb.toString()
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»")
+        .trim()
+    val out = StringBuilder(decoded.length)
+    var newlines = 0
+    for (ch in decoded) {
+        if (ch == '\n') {
+            newlines++
+            if (newlines <= 2) out.append('\n')
+        } else {
+            newlines = 0
+            out.append(ch)
+        }
+    }
+    return out.toString()
 }

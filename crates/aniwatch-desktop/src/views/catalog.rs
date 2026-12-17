@@ -55,6 +55,7 @@ pub struct CatalogView {
     page: u16,
     has_more: bool,
     loading: bool,
+    error: Option<SmolStr>,
     prefetched: HashSet<MediaId>,
 }
 
@@ -86,6 +87,7 @@ impl CatalogView {
             page: 1,
             has_more: false,
             loading: false,
+            error: None,
             prefetched: HashSet::new(),
         };
         view.dispatch_search(1, bridge);
@@ -164,12 +166,8 @@ impl CatalogView {
         }
     }
 
-    fn dispatch_search(&mut self, page: u16, bridge: &CoreBridge) {
-        self.loading = true;
-        if page == 1 {
-            self.pending_debounce = None;
-        }
-        let filter = SearchFilter {
+    fn build_filter(&self, page: u16) -> SearchFilter {
+        SearchFilter {
             query: SmolStr::from(self.query.trim()),
             genres: self.selected_genres.clone(),
             year: self.selected_year,
@@ -177,12 +175,21 @@ impl CatalogView {
             format: self.selected_format,
             sort: self.selected_sort(),
             page,
-        };
-        bridge.dispatch(CoreCommand::Search(Box::new(filter)));
+        }
+    }
+
+    fn dispatch_search(&mut self, page: u16, bridge: &CoreBridge) {
+        self.loading = true;
+        self.error = None;
+        if page == 1 {
+            self.pending_debounce = None;
+        }
+        bridge.dispatch(CoreCommand::Search(Box::new(self.build_filter(page))));
     }
 
     pub fn apply_results(&mut self, res: &SearchResults) {
         self.loading = false;
+        self.error = None;
         self.page = res.page;
         self.has_more = res.has_more;
 
@@ -194,6 +201,27 @@ impl CatalogView {
             &res.cards,
             self.hide_completed.then_some(&self.completed_ids),
         );
+    }
+
+    pub fn apply_error(&mut self, message: SmolStr) {
+        self.loading = false;
+        if self.grid.is_empty() {
+            self.error = Some(message);
+        }
+    }
+
+    #[must_use]
+    pub fn needs_recovery(&self) -> bool {
+        self.error.is_some() || (self.grid.is_empty() && !self.loading && self.query.is_empty())
+    }
+
+    pub fn prepare_recovery(&mut self, cmds: &mut Vec<CoreCommand>) {
+        if self.needs_recovery() {
+            self.loading = true;
+            self.error = None;
+            self.pending_debounce = None;
+            cmds.push(CoreCommand::Search(Box::new(self.build_filter(1))));
+        }
     }
 
     fn rebuild_cards(&mut self) {
@@ -376,17 +404,40 @@ impl CatalogView {
                 ui.space(4.0);
 
                 if self.grid.is_empty() && !self.loading && !self.has_more {
+                    let mut retry = false;
+                    let err_msg = self.error.clone();
                     ui.card(|ui| {
                         ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
-                            ui.styled_text("Ничего не найдено", AppleType::body_strong(), pal.ink);
-                            ui.space(4.0);
-                            ui.styled_text(
-                                "Попробуйте изменить запрос или сбросить фильтры.",
-                                AppleType::caption(),
-                                pal.ink_muted,
-                            );
+                            if let Some(ref err) = err_msg {
+                                ui.styled_text(
+                                    "Не удалось загрузить каталог",
+                                    AppleType::body_strong(),
+                                    pal.ink,
+                                );
+                                ui.space(4.0);
+                                ui.styled_text(err.as_str(), AppleType::caption(), pal.ink_muted);
+                                ui.space(SPACE_SM);
+                                if ui.add(Button::new("Повторить").small()).clicked() {
+                                    retry = true;
+                                }
+                            } else {
+                                ui.styled_text("Ничего не найдено", AppleType::body_strong(), pal.ink);
+                                ui.space(4.0);
+                                ui.styled_text(
+                                    "Попробуйте изменить запрос или сбросить фильтры.",
+                                    AppleType::caption(),
+                                    pal.ink_muted,
+                                );
+                            }
                         });
                     });
+                    if retry {
+                        self.error = None;
+                        self.loading = true;
+                        bridge.reset_network_and_reload(vec![CoreCommand::Search(Box::new(
+                            self.build_filter(1),
+                        ))]);
+                    }
                     return;
                 }
 

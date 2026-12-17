@@ -39,6 +39,7 @@ pub(super) fn draw_episodes_section(
             }
 
             if view.translations.is_empty() {
+                let mut retry = false;
                 ui.card(|ui| {
                     ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
                         ui.styled_text(
@@ -52,8 +53,15 @@ pub(super) fn draw_episodes_section(
                             AppleType::caption(),
                             pal.ink_muted,
                         );
+                        ui.space(SPACE_SM);
+                        if ui.add(Button::new("Повторить поиск").small()).clicked() {
+                            retry = true;
+                        }
                     });
                 });
+                if retry {
+                    view.retry_sources(bridge);
+                }
                 return;
             }
 

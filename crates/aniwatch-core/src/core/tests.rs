@@ -457,6 +457,58 @@ async fn empty_video_sources_are_filtered_and_cache_hits_on_repeat() {
 }
 
 #[tokio::test]
+async fn empty_video_sources_are_not_cached() {
+    let dir = tempdir().unwrap();
+    let alib_hits = Arc::new(AtomicUsize::new(0));
+    let kodik_hits = Arc::new(AtomicUsize::new(0));
+
+    let alib_base = spawn_http_json_mock(r#"[]"#, Arc::clone(&alib_hits)).await;
+    let kodik_base = spawn_http_json_mock(r#"{"results":[]}"#, Arc::clone(&kodik_hits)).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+    assert_eq!(alib_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(kodik_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn reset_network_clears_breaker_and_video_caches() {
+    let dir = tempdir().unwrap();
+    let alib_hits = Arc::new(AtomicUsize::new(0));
+    let alib_body = r#"[{"id":1,"alias":"frieren","name":{"main":"Frieren"},"episodes":[{"ordinal":1,"name":"Ep 1","duration":1440,"hls_720":"https://cache.libria.fun/1/720.m3u8"}]}]"#;
+    let kodik_body = r#"{"results":[]}"#;
+
+    let alib_base = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+    let kodik_base = spawn_http_json_mock(kodik_body, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_base.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+    assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+
+    handle.inner().trip_anilist_breaker();
+    assert!(handle.net_health().anilist_blocked);
+
+    handle.reset_network().unwrap();
+    assert!(!handle.net_health().anilist_blocked);
+
+    handle.load_video_sources(id, None, "Frieren").await.unwrap();
+    assert_eq!(alib_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn prefetch_stream_warms_cache_silently_for_resolve_stream() {
     let dir = tempdir().unwrap();
     let alib_hits = Arc::new(AtomicUsize::new(0));
@@ -514,6 +566,59 @@ async fn prefetch_stream_warms_cache_silently_for_resolve_stream() {
         recv_event_timeout(&mut rx, Duration::from_millis(50)).await,
         Some(CoreEvent::StreamResolved { .. })
     ));
+}
+
+#[tokio::test]
+async fn anilist_detail_is_enriched_with_russian_description_from_shikimori() {
+    let dir = tempdir().unwrap();
+    let anilist_body = r#"{"data":{"Media":{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/s.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV","bannerImage":null,"description":"English synopsis","studios":{"nodes":[{"name":"Madhouse"}]},"tags":[],"duration":24,"season":"FALL","isAdult":false}}}"#;
+    let shiki_body = r#"{"id":52991,"name":"Sousou no Frieren","russian":"Провожающая в последний путь Фрирен","kind":"tv","score":"9.28","episodes":28,"aired_on":"2023-09-29","description":"Русское описание истории [character=1]Фрирен[/character].","genres":[],"studios":[],"screenshots":[]}"#;
+
+    let anilist_url = spawn_http_json_mock(anilist_body, Arc::new(AtomicUsize::new(0))).await;
+    let shiki_base = spawn_http_json_mock(shiki_body, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(anilist_url.into_boxed_str());
+    cfg.shikimori_base = Some(shiki_base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    let mut rx = handle.subscribe();
+    let initial = handle.load_detail(id).await.unwrap();
+    assert_eq!(initial.description.as_ref(), "English synopsis");
+
+    let mut enriched = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(CoreEvent::MediaLoaded(detail)) =
+            recv_event_timeout(&mut rx, Duration::from_millis(200)).await
+        {
+            if detail.description.contains("Русское описание") {
+                enriched = Some(detail);
+                break;
+            }
+        }
+    }
+    let enriched = enriched.expect("expected enriched MediaLoaded with Russian description");
+    assert_eq!(
+        enriched.description.as_ref(),
+        "Русское описание истории Фрирен."
+    );
+    assert!(enriched.shiki_score.is_some());
+
+    let cached = handle.get_cached_detail(id).unwrap().unwrap();
+    assert_eq!(
+        cached.description.as_ref(),
+        "Русское описание истории Фрирен."
+    );
+
+    // Subsequent load_detail must keep the Russian description instead of overwriting with English.
+    let reloaded = handle.load_detail(id).await.unwrap();
+    assert_eq!(
+        reloaded.description.as_ref(),
+        "Русское описание истории Фрирен."
+    );
 }
 
 #[tokio::test]

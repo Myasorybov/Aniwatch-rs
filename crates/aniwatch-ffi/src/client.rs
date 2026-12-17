@@ -299,6 +299,12 @@ impl AniwatchClient {
         self.core.reset_anilist_circuit_breaker();
     }
 
+    pub fn reset_network(&self) -> Result<(), AniwatchFfiError> {
+        let _guard = self.rt()?.enter();
+        self.core.reset_network()?;
+        Ok(())
+    }
+
     pub fn get_media_translation_pref(
         &self,
         media_id: u32,

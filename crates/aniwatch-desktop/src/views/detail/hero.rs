@@ -46,13 +46,46 @@ pub(super) fn draw_hero(
 ) -> super::DetailAction {
     let mut action = super::DetailAction::None;
     let Some(ref detail) = view.detail else {
-        ui.padded(vec2(SPACE_LG, 100.0), |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.space(SPACE_SM);
-                ui.styled_text("Загрузка тайтла…", AppleType::body(), pal.ink_muted);
+        if view.detail_loading {
+            ui.padded(vec2(SPACE_LG, 100.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.space(SPACE_SM);
+                    ui.styled_text("Загрузка тайтла…", AppleType::body(), pal.ink_muted);
+                });
             });
-        });
+        } else {
+            let err_msg = view.detail_error.clone();
+            let mut retry = false;
+            ui.with_max_width(1140.0, |ui| {
+                ui.padded(vec2(SPACE_LG, 48.0), |ui| {
+                    ui.card(|ui| {
+                        ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
+                            ui.styled_text(
+                                "Не удалось загрузить тайтл",
+                                AppleType::body_strong(),
+                                pal.ink,
+                            );
+                            ui.space(4.0);
+                            ui.styled_text(
+                                err_msg
+                                    .as_deref()
+                                    .unwrap_or("Проверьте подключение или отключите VPN и попробуйте снова."),
+                                AppleType::caption(),
+                                pal.ink_muted,
+                            );
+                            ui.space(SPACE_SM);
+                            if ui.add(Button::new("Повторить").small()).clicked() {
+                                retry = true;
+                            }
+                        });
+                    });
+                });
+            });
+            if retry {
+                view.retry_detail(bridge);
+            }
+        }
         return action;
     };
 
@@ -187,20 +220,32 @@ pub(super) fn draw_hero(
                     // Primary Watch + Collection Controls
                     ui.horizontal(|ui| {
                         ui.spacing = 10.0;
-                        if let Some(target) = primary_watch {
-                            if view.selected_translation.is_some() {
-                                let label = if target.is_continue {
-                                    "Продолжить просмотр"
-                                } else {
-                                    "Смотреть"
-                                };
-                                if ui
-                                    .add(Button::new(label).icon(Icon::Play).prominent().large())
-                                    .clicked()
-                                {
-                                    action = view.play_episode(target.episode, false, bridge);
-                                }
+                        if let Some(target) = primary_watch.filter(|_| view.selected_translation.is_some()) {
+                            let label = if target.is_continue {
+                                "Продолжить просмотр"
+                            } else {
+                                "Смотреть"
+                            };
+                            if ui
+                                .add(Button::new(label).icon(Icon::Play).prominent().large())
+                                .clicked()
+                            {
+                                action = view.play_episode(target.episode, false, bridge);
                             }
+                        } else if view.sources_loading {
+                            ui.add_enabled(false, |ui| {
+                                ui.add(Button::new("Смотреть…").prominent().large())
+                            });
+                            ui.spinner();
+                        } else {
+                            ui.add_enabled(false, |ui| {
+                                ui.add(
+                                    Button::new("Нет источников")
+                                        .icon(Icon::Play)
+                                        .prominent()
+                                        .large(),
+                                )
+                            });
                         }
 
                         let mut status_idx = WATCH_STATUS_OPTIONS

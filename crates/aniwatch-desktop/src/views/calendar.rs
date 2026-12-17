@@ -153,10 +153,28 @@ impl CalendarView {
     }
 
     fn trigger_refresh(&mut self, bridge: &CoreBridge) {
+        let reset_net = self.error.is_some() || self.airing.is_empty();
         self.loading = true;
         self.error = None;
-        bridge.clear_image_cooldowns();
-        bridge.dispatch(CoreCommand::RefreshAiringSchedule);
+        if reset_net {
+            bridge.reset_network_and_reload(vec![CoreCommand::RefreshAiringSchedule]);
+        } else {
+            bridge.clear_image_cooldowns();
+            bridge.dispatch(CoreCommand::RefreshAiringSchedule);
+        }
+    }
+
+    #[must_use]
+    pub fn needs_recovery(&self) -> bool {
+        self.error.is_some() || (self.airing.is_empty() && !self.loading)
+    }
+
+    pub fn prepare_recovery(&mut self, cmds: &mut Vec<CoreCommand>) {
+        if self.needs_recovery() {
+            self.loading = true;
+            self.error = None;
+            cmds.push(CoreCommand::RefreshAiringSchedule);
+        }
     }
 
     fn preload_thumb(

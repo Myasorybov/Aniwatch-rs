@@ -174,7 +174,11 @@ impl CoreHandle {
                     fetched_at_ms: now_unix_ms(),
                     complete: true,
                 };
-                insert_video_source_bounded(&self.0.video_sources, media_id, final_state.clone());
+                if final_state.aniliberty.is_some() || !final_state.kodik.is_empty() {
+                    insert_video_source_bounded(&self.0.video_sources, media_id, final_state.clone());
+                } else {
+                    self.0.video_sources.lock().remove(&media_id);
+                }
 
                 if emit_events
                     && (!emitted_first

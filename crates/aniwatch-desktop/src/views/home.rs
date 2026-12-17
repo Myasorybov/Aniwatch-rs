@@ -63,6 +63,7 @@ pub struct HomeView {
     feed_page: u16,
     feed_has_more: bool,
     feed_loading: bool,
+    load_failed: bool,
     prefetched: HashSet<MediaId>,
 }
 
@@ -84,6 +85,7 @@ impl HomeView {
             feed_page: 0,
             feed_has_more: true,
             feed_loading: false,
+            load_failed: false,
             prefetched: HashSet::new(),
         }
     }
@@ -117,6 +119,7 @@ impl HomeView {
     }
 
     pub fn apply_home_snapshot(&mut self, snap: &HomeSnapshot, bridge: &CoreBridge) {
+        self.load_failed = false;
         self.shelves.clear();
 
         for shelf in snap.shelves.iter() {
@@ -487,6 +490,32 @@ impl HomeView {
         action
     }
 
+    pub fn apply_error(&mut self) {
+        self.feed_loading = false;
+        self.load_failed = true;
+        self.spotlight_requested
+            .retain(|id| self.spotlight_details.contains_key(id));
+    }
+
+    #[must_use]
+    pub fn needs_recovery(&self) -> bool {
+        self.shelves.is_empty()
+            || self.load_failed
+            || (self.feed.is_empty() && !self.feed_loading)
+    }
+
+    pub fn prepare_recovery(&mut self, cmds: &mut Vec<CoreCommand>) {
+        self.spotlight_requested
+            .retain(|id| self.spotlight_details.contains_key(id));
+        if self.shelves.is_empty() || self.load_failed {
+            self.load_failed = false;
+            cmds.push(CoreCommand::RefreshHome);
+        } else if self.feed.is_empty() && !self.feed_loading {
+            self.feed_loading = true;
+            cmds.push(CoreCommand::LoadHomeFeedPage { page: 1 });
+        }
+    }
+
     fn draw_spotlight_hero(
         &mut self,
         ui: &mut Ui,
@@ -501,7 +530,8 @@ impl HomeView {
                     ui.horizontal(|ui| {
                         ui.styled_text("Нет данных каталога", AppleType::body_strong(), pal.ink);
                         if ui.button("Обновить").clicked() {
-                            bridge.dispatch(CoreCommand::RefreshHome);
+                            self.load_failed = false;
+                            bridge.reset_network_and_reload(vec![CoreCommand::RefreshHome]);
                         }
                     });
                 });
