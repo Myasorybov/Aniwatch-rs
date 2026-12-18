@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
@@ -23,6 +24,22 @@ fn parse_format(raw: Option<&str>) -> MediaFormat {
         Some("ONA") => MediaFormat::Ona,
         Some("MUSIC") => MediaFormat::Music,
         _ => MediaFormat::Unknown,
+    }
+}
+
+/// Canonical sort rank for related/franchise entries so prequels and sequels appear first.
+#[must_use]
+pub fn relation_sort_rank(relation: &str) -> u8 {
+    match relation {
+        "PREQUEL" => 0,
+        "SEQUEL" => 1,
+        "PARENT" => 2,
+        "SIDE_STORY" => 3,
+        "ALTERNATIVE" => 4,
+        "SPIN_OFF" => 5,
+        "SUMMARY" | "COMPILATION" | "CONTAINS" => 6,
+        "FRANCHISE" => 7,
+        _ => 8,
     }
 }
 
@@ -218,7 +235,10 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
     let related: Box<[RelatedMedia]> = raw
         .relations
         .map(|conn| {
-            conn.edges
+            let mut seen = HashSet::with_capacity(conn.edges.len() + 1);
+            seen.insert(card.id);
+            let mut items: Vec<RelatedMedia> = conn
+                .edges
                 .into_iter()
                 .filter_map(|edge| {
                     let node = edge.node?;
@@ -226,6 +246,9 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
                         return None;
                     }
                     let id = MediaId::try_from(node.id).ok()?;
+                    if !seen.insert(id) {
+                        return None;
+                    }
                     let mal_id = node.id_mal.and_then(|v| MalId::try_from(v).ok());
                     let title = pick_title(node.title.as_ref()).unwrap_or("Untitled");
                     let thumb_url = node
@@ -233,17 +256,24 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
                         .as_ref()
                         .and_then(|c| c.medium.as_deref())
                         .and_then(|u| SafeImageUrl::try_from(u).ok());
+                    let cover_url = node
+                        .cover_image
+                        .as_ref()
+                        .and_then(|c| c.extra_large.as_deref().or(c.large.as_deref()))
+                        .and_then(|u| SafeImageUrl::try_from(u).ok());
                     Some(RelatedMedia {
                         id,
                         mal_id,
                         title: SmolStr::from(title),
+                        russian_title: None,
                         relation: SmolStr::from(edge.relation_type.as_deref().unwrap_or("RELATED")),
                         thumb_url,
+                        cover_url,
                     })
                 })
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
+                .collect();
+            items.sort_by_key(|r| relation_sort_rank(r.relation.as_str()));
+            items.into_boxed_slice()
         })
         .unwrap_or_else(|| Box::new([]));
 

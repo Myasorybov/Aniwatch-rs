@@ -33,6 +33,9 @@ impl From<CoreError> for AniwatchFfiError {
         match err {
             CoreError::Cancelled => Self::Cancelled,
             CoreError::Validation(v) => Self::Validation { msg: v.to_string() },
+            CoreError::InvalidMagicLink(m) => Self::Validation {
+                msg: (*m).to_owned(),
+            },
             CoreError::Store(s) => Self::Store { msg: s.to_string() },
             CoreError::Net(n) => Self::Network { msg: n.to_string() },
             other => Self::Internal {

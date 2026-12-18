@@ -26,6 +26,7 @@ import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
 import uniffi.aniwatch_ffi.FfiImageVariant
 import uniffi.aniwatch_ffi.FfiLoadPriority
+import uniffi.aniwatch_ffi.FfiMagicLink
 import uniffi.aniwatch_ffi.FfiMediaDetail
 import uniffi.aniwatch_ffi.FfiNetHealth
 import uniffi.aniwatch_ffi.FfiOAuthProvider
@@ -34,6 +35,8 @@ import uniffi.aniwatch_ffi.FfiProxyMode
 import uniffi.aniwatch_ffi.FfiResolvedStream
 import uniffi.aniwatch_ffi.FfiSearchFilter
 import uniffi.aniwatch_ffi.FfiSearchResults
+import uniffi.aniwatch_ffi.FfiSharedCollectionEntry
+import uniffi.aniwatch_ffi.FfiSharedCollectionSnapshot
 import uniffi.aniwatch_ffi.FfiTranslationPref
 import uniffi.aniwatch_ffi.FfiVideoQuality
 import uniffi.aniwatch_ffi.FfiVideoSourceKind
@@ -156,4 +159,20 @@ class AniwatchRepository(context: Context) {
 
     suspend fun syncAccount(provider: FfiOAuthProvider): FfiAccountSyncSummary =
         client.syncAccount(provider)
+
+    fun buildAnimeMagicLink(mediaId: UInt, malId: UInt?): String =
+        client.buildAnimeMagicLink(mediaId, malId)
+
+    fun buildCollectionMagicLink(title: String, statusFilter: FfiWatchStatus?): String =
+        client.buildCollectionMagicLink(title, statusFilter)
+
+    fun parseMagicLink(url: String): FfiMagicLink = client.parseMagicLink(url)
+
+    suspend fun resolveSharedCollection(url: String): FfiSharedCollectionSnapshot =
+        client.resolveSharedCollection(url)
+
+    fun importSharedCollection(
+        entries: List<FfiSharedCollectionEntry>,
+        overwriteExisting: Boolean,
+    ): UInt = client.importSharedCollection(entries, overwriteExisting)
 }

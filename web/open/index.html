@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Открыть в Aniwatch</title>
+  <meta property="og:title" content="Aniwatch — Открыть ссылку" />
+  <meta property="og:description" content="Нажмите, чтобы открыть аниме или общую коллекцию прямо в приложении Aniwatch." />
+  <meta property="og:type" content="website" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #08090d;
+      --card: rgba(255, 255, 255, 0.06);
+      --border: rgba(255, 255, 255, 0.14);
+      --ink: #f5f7ff;
+      --muted: #9da6bd;
+      --accent: #6c8cff;
+      --accent-2: #8a7dff;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background:
+        radial-gradient(640px 420px at 20% 10%, rgba(108, 140, 255, 0.22), transparent 60%),
+        radial-gradient(540px 380px at 85% 90%, rgba(138, 125, 255, 0.18), transparent 60%),
+        var(--bg);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: min(440px, 100%);
+      padding: 28px;
+      border-radius: 24px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(108, 140, 255, 0.16);
+      border: 1px solid rgba(108, 140, 255, 0.35);
+      color: #c8d4ff;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 24px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+    p {
+      margin: 0 0 22px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    a.btn, button.btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 13px 18px;
+      font-size: 15px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--ink);
+      background: rgba(255, 255, 255, 0.08);
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.12s ease;
+    }
+    a.btn:active, button.btn:active { transform: scale(0.98); }
+    a.btn.primary {
+      border-color: transparent;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #fff;
+    }
+    .hint {
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">Aniwatch</div>
+    <h1 id="title">Открываем Aniwatch…</h1>
+    <p id="desc">Если приложение не открылось автоматически, нажмите кнопку ниже или скопируйте ссылку и вставьте её в Aniwatch.</p>
+    <div class="actions">
+      <a id="openBtn" class="btn primary hidden" href="#">Открыть в Aniwatch</a>
+      <button id="copyBtn" class="btn" type="button">Скопировать ссылку</button>
+      <a class="btn" href="https://github.com/Myasorybov/Aniwatch-rs/releases" rel="noopener">Скачать Aniwatch</a>
+    </div>
+    <div id="status" class="hint"></div>
+  </main>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var a = params.get("a");
+      var m = params.get("m");
+      var c = params.get("c");
+
+      var titleEl = document.getElementById("title");
+      var descEl = document.getElementById("desc");
+      var openBtn = document.getElementById("openBtn");
+      var copyBtn = document.getElementById("copyBtn");
+      var statusEl = document.getElementById("status");
+
+      var deepLink = null;
+      if (c && /^[A-Za-z0-9_-]{1,8192}$/.test(c)) {
+        deepLink = "aniwatch://collection?c=" + c;
+        titleEl.textContent = "Общая коллекция Aniwatch";
+        descEl.textContent = "Нажмите кнопку ниже, чтобы открыть предпросмотр коллекции и при желании добавить тайтлы в свои списки.";
+      } else if (a && /^\d+$/.test(a)) {
+        deepLink = "aniwatch://anime/" + a + (m && /^\d+$/.test(m) ? "?m=" + m : "");
+        titleEl.textContent = "Открыть аниме в Aniwatch";
+        descEl.textContent = "Нажмите кнопку ниже, чтобы открыть страницу этого тайтла прямо в приложении.";
+      } else {
+        titleEl.textContent = "Некорректная ссылка";
+        descEl.textContent = "Не удалось распознать ссылку на аниме или коллекцию Aniwatch.";
+      }
+
+      if (deepLink) {
+        openBtn.href = deepLink;
+        openBtn.classList.remove("hidden");
+        setTimeout(function () {
+          window.location.href = deepLink;
+        }, 120);
+      }
+
+      copyBtn.addEventListener("click", function () {
+        var text = window.location.href;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            statusEl.textContent = "Ссылка скопирована в буфер обмена";
+          }).catch(function () {
+            statusEl.textContent = "Не удалось скопировать ссылку";
+          });
+        } else {
+          statusEl.textContent = text;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

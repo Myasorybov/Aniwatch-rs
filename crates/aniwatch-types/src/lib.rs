@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod ids;
+pub mod links;
 pub mod media;
 pub mod soa;
 pub mod ui;
@@ -12,6 +13,10 @@ pub use auth::{
 };
 pub use ids::{
     EpisodeNumber, ImageId, MalId, MediaId, OAuthToken, SafeImageUrl, Score100, ValidationError,
+};
+pub use links::{
+    MagicLink, SharedCollectionEntry, SharedCollectionItem, SharedCollectionPayload,
+    SharedCollectionSnapshot,
 };
 pub use media::{
     AiringEntry, CatalogSort, CharacterCard, CollectionEntry, ImageKey, ImageVariant,

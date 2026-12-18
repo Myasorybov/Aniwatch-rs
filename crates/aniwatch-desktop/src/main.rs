@@ -55,6 +55,7 @@ fn main() -> Result<(), String> {
     init_tracing();
 
     let mut args = std::env::args().skip(1);
+    let mut positional = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--capture" {
             let dir = args
@@ -63,7 +64,16 @@ fn main() -> Result<(), String> {
             let mut app = AniwatchApp::new();
             return app.capture_ui_screens(std::path::Path::new(&dir));
         }
+        positional.push(arg);
     }
+
+    let initial_link = aniwatch_desktop::deeplink::extract_cli_link(positional);
+    if let Some(ref url) = initial_link {
+        if aniwatch_desktop::deeplink::try_forward_to_running_instance(url) {
+            return Ok(());
+        }
+    }
+    aniwatch_desktop::deeplink::register_url_scheme_handler();
 
     let options = Options {
         title: "Aniwatch".into(),
@@ -75,7 +85,7 @@ fn main() -> Result<(), String> {
         ..Default::default()
     };
 
-    run(options, AniwatchApp::new())
+    run(options, AniwatchApp::new_with_link(initial_link))
 }
 
 #[cfg(test)]

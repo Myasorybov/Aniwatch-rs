@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use aniwatch_types::{AiringTable, MalId, MediaCardTable, MediaId};
+use aniwatch_types::{AiringTable, MalId, MediaCardTable, MediaId, RelatedMedia};
 use rusqlite::{params, OptionalExtension};
 use smol_str::SmolStr;
 
@@ -14,6 +14,46 @@ pub struct DatasetStats {
     pub titles_count: u32,
     pub pairs_count: u32,
     pub built_at: Option<String>,
+}
+
+/// Ranked AniList `MediaId` matches returned by local Russian dataset search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RussianTitleMatches {
+    pub media_ids: Vec<MediaId>,
+    pub exact_ids: Vec<MediaId>,
+    pub total_matches: usize,
+    pub dataset_non_empty: bool,
+}
+
+fn normalize_search_text_into(input: &str, out: &mut String) {
+    out.clear();
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(if lc == 'ё' { 'е' } else { lc });
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+}
+
+fn contains_phrase_at_word_boundary(haystack: &str, needle: &str) -> bool {
+    if haystack.starts_with(needle) {
+        return true;
+    }
+    for (idx, b) in haystack.bytes().enumerate() {
+        if b == b' ' && haystack[idx + 1..].starts_with(needle) {
+            return true;
+        }
+    }
+    false
 }
 
 impl SqliteStore {
@@ -254,6 +294,91 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Populates `russian_titles` (and missing `mal_ids`) on a slice of `RelatedMedia`
+    /// using chunked batch queries.
+    pub fn enrich_related_with_russian_titles(
+        &self,
+        related: &mut [RelatedMedia],
+    ) -> Result<(), StoreError> {
+        if related.is_empty() {
+            return Ok(());
+        }
+
+        let mut missing_anilist: Vec<i64> = Vec::new();
+        for item in related.iter() {
+            if item.mal_id.is_none() {
+                missing_anilist.push(i64::from(item.id.get()));
+            }
+        }
+
+        let conn = self.conn.lock();
+        if !missing_anilist.is_empty() {
+            let mut resolved_mal: HashMap<u32, MalId> =
+                HashMap::with_capacity(missing_anilist.len());
+            for chunk in missing_anilist.chunks(ID_BATCH_SIZE) {
+                let mut stmt = prepare_id_query(
+                    &conn,
+                    "SELECT anilist_id, mal_id FROM dataset_mal_map WHERE anilist_id",
+                    chunk.len(),
+                )?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = rows.next()? {
+                    let ani_raw: i64 = row.get(0)?;
+                    let mal_raw: i64 = row.get(1)?;
+                    if let (Ok(ani), Ok(mal)) = (u32::try_from(ani_raw), MalId::try_from(mal_raw)) {
+                        resolved_mal.insert(ani, mal);
+                    }
+                }
+            }
+            for item in related.iter_mut() {
+                if item.mal_id.is_none() {
+                    if let Some(&mal) = resolved_mal.get(&item.id.get()) {
+                        item.mal_id = Some(mal);
+                    }
+                }
+            }
+        }
+
+        let mut needed_mal: Vec<i64> = Vec::new();
+        for item in related.iter() {
+            if item.russian_title.is_none() {
+                if let Some(m) = item.mal_id {
+                    needed_mal.push(i64::from(m.get()));
+                }
+            }
+        }
+        if !needed_mal.is_empty() {
+            let mut ru_by_mal: HashMap<u32, SmolStr> = HashMap::with_capacity(needed_mal.len());
+            for chunk in needed_mal.chunks(ID_BATCH_SIZE) {
+                let mut stmt = prepare_id_query(
+                    &conn,
+                    "SELECT mal_id, ru_title FROM dataset_titles WHERE mal_id",
+                    chunk.len(),
+                )?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                while let Some(row) = rows.next()? {
+                    let mal_raw: i64 = row.get(0)?;
+                    let ru: String = row.get(1)?;
+                    if !ru.is_empty() {
+                        if let Ok(mal) = u32::try_from(mal_raw) {
+                            ru_by_mal.insert(mal, SmolStr::from(ru));
+                        }
+                    }
+                }
+            }
+            for item in related.iter_mut() {
+                if item.russian_title.is_none() {
+                    if let Some(m) = item.mal_id {
+                        if let Some(ru) = ru_by_mal.get(&m.get()) {
+                            item.russian_title = Some(ru.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Populates `russian_titles` on an `AiringTable` from `dataset_mal_map` + `dataset_titles`
     /// using chunked batch queries.
     pub fn enrich_airing_with_russian_titles(
@@ -303,5 +428,101 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    /// Searches locally indexed Russian titles (Unicode case-insensitive, `ё`→`е`,
+    /// punctuation-stripped) and returns ranked AniList `MediaId` matches.
+    pub fn search_russian_titles(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<RussianTitleMatches, StoreError> {
+        let mut norm_query = String::with_capacity(query.len());
+        normalize_search_text_into(query, &mut norm_query);
+        let tokens: Vec<&str> = norm_query.split(' ').filter(|s| !s.is_empty()).collect();
+
+        let conn = self.conn.lock();
+        if tokens.is_empty() || max_results == 0 {
+            let mut stmt = conn.prepare_cached(
+                "SELECT 1 FROM dataset_titles dt JOIN dataset_mal_map dm ON dm.mal_id = dt.mal_id LIMIT 1",
+            )?;
+            let dataset_non_empty = stmt.query([])?.next()?.is_some();
+            return Ok(RussianTitleMatches {
+                media_ids: Vec::new(),
+                exact_ids: Vec::new(),
+                total_matches: 0,
+                dataset_non_empty,
+            });
+        }
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT dm.anilist_id, dt.ru_title
+             FROM dataset_titles dt
+             JOIN dataset_mal_map dm ON dm.mal_id = dt.mal_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut norm_title = String::with_capacity(128);
+        let mut matched: Vec<(u8, u16, MediaId)> = Vec::new();
+        let mut dataset_non_empty = false;
+
+        while let Some(row) = rows.next()? {
+            dataset_non_empty = true;
+            let ani_raw: i64 = row.get(0)?;
+            let ru_title = row.get_ref(1)?.as_str().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let Ok(media_id) = MediaId::try_from(ani_raw) else {
+                continue;
+            };
+            normalize_search_text_into(ru_title, &mut norm_title);
+            if norm_title.is_empty() {
+                continue;
+            }
+            let rank = if norm_title == norm_query {
+                Some(0u8)
+            } else if norm_title.starts_with(&norm_query) {
+                Some(1u8)
+            } else if contains_phrase_at_word_boundary(&norm_title, &norm_query) {
+                Some(2u8)
+            } else if tokens
+                .iter()
+                .all(|tok| norm_title.split(' ').any(|w| w.starts_with(tok)))
+            {
+                Some(3u8)
+            } else if tokens.iter().all(|tok| norm_title.contains(tok)) {
+                Some(4u8)
+            } else {
+                None
+            };
+            if let Some(rank) = rank {
+                let len_key = u16::try_from(norm_title.len()).unwrap_or(u16::MAX);
+                matched.push((rank, len_key, media_id));
+            }
+        }
+
+        let total_matches = matched.len();
+        matched.sort_unstable_by_key(|&(rank, len, id)| (rank, len, id.get()));
+        let exact_ids = matched
+            .iter()
+            .filter(|&&(rank, _, _)| rank == 0)
+            .take(max_results)
+            .map(|&(_, _, id)| id)
+            .collect();
+        let media_ids = matched
+            .into_iter()
+            .take(max_results)
+            .map(|(_, _, id)| id)
+            .collect();
+
+        Ok(RussianTitleMatches {
+            media_ids,
+            exact_ids,
+            total_matches,
+            dataset_non_empty,
+        })
     }
 }

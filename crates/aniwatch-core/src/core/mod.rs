@@ -756,6 +756,14 @@ impl CoreHandle {
                     }
                 }
             }
+            CoreCommand::ResolveSharedCollection {
+                source_url,
+                payload,
+            } => {
+                let _ = self
+                    .resolve_shared_collection(&source_url, *payload)
+                    .await?;
+            }
         }
         Ok(())
     }

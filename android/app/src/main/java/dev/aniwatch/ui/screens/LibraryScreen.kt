@@ -26,10 +26,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,6 +92,8 @@ fun LibraryScreen(
     onCancelDownload: (UInt, UShort) -> Unit,
     onRetryDownload: (UInt, UShort) -> Unit,
     onDeleteDownload: (UInt, UShort) -> Unit,
+    onShareCollection: (String, FfiWatchStatus?) -> Unit,
+    onOpenMagicLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -115,6 +122,8 @@ fun LibraryScreen(
                 onIncrementProgress = onIncrementProgress,
                 onDeleteCollection = onDeleteCollection,
                 onOpenMedia = onOpenMedia,
+                onShareCollection = onShareCollection,
+                onOpenMagicLink = onOpenMagicLink,
                 modifier = Modifier.weight(1f),
             )
             2 -> DownloadsTab(
@@ -139,11 +148,15 @@ private fun ListsTab(
     onIncrementProgress: (FfiCollectionItem) -> Unit,
     onDeleteCollection: (UInt) -> Unit,
     onOpenMedia: (UInt, UInt?, String) -> Unit,
+    onShareCollection: (String, FfiWatchStatus?) -> Unit,
+    onOpenMagicLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
     var selectedStatus by remember { mutableStateOf(FfiWatchStatus.WATCHING) }
     var sortByTitle by remember { mutableStateOf(false) }
+    var linkDialogOpen by remember { mutableStateOf(false) }
+    var linkInput by remember { mutableStateOf("") }
 
     val counts = remember(state.collection) {
         state.collection.groupingBy { it.status }.eachCount()
@@ -182,6 +195,54 @@ private fun ListsTab(
                     onClick = { sortByTitle = !sortByTitle },
                 )
             }
+            if (filtered.isNotEmpty()) {
+                item(key = "list_share") {
+                    AniChip(
+                        label = "Поделиться",
+                        selected = false,
+                        leading = Icons.Default.Share,
+                        onClick = {
+                            onShareCollection(watchStatusLabel(selectedStatus), selectedStatus)
+                        },
+                    )
+                }
+            }
+            item(key = "list_open_link") {
+                AniChip(
+                    label = "Открыть ссылку",
+                    selected = false,
+                    leading = Icons.Default.Link,
+                    onClick = { linkDialogOpen = true },
+                )
+            }
+        }
+
+        if (linkDialogOpen) {
+            AlertDialog(
+                onDismissRequest = { linkDialogOpen = false },
+                title = { Text("Открыть ссылку Aniwatch") },
+                text = {
+                    OutlinedTextField(
+                        value = linkInput,
+                        onValueChange = { linkInput = it },
+                        placeholder = { Text("aniwatch:// или https://…") },
+                        singleLine = true,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val raw = linkInput.trim()
+                            linkDialogOpen = false
+                            linkInput = ""
+                            if (raw.isNotEmpty()) onOpenMagicLink(raw)
+                        },
+                    ) { Text("Открыть") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { linkDialogOpen = false }) { Text("Отмена") }
+                },
+            )
         }
 
         if (filtered.isEmpty()) {

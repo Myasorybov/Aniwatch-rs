@@ -5,7 +5,8 @@ use aniwatch_core::{CoreConfig, CoreEvent, CoreHandle, ImageTarget};
 use aniwatch_net::{ProxyMode, ProxySettings};
 use aniwatch_types::{
     now_unix_ms, CollectionEntry, ConnectAccountRequest, DownloadEpisodeRequest, EpisodeNumber,
-    ImageVariant, MalId, MediaId, OAuthToken, SafeImageUrl, Score100, ViewportRange,
+    ImageVariant, MagicLink, MalId, MediaId, OAuthToken, SafeImageUrl, Score100,
+    SharedCollectionEntry, ViewportRange,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, Mutex};
@@ -17,9 +18,10 @@ use crate::types::{
     FfiAccountProfile, FfiAccountSyncSummary, FfiAiringEntry, FfiAnimeThemesList, FfiAppSettings,
     FfiAuthStatus, FfiBlobStats, FfiCollectionItem, FfiCommentsPage, FfiConnectAccountRequest,
     FfiDatasetStats, FfiDownloadEpisodeRequest, FfiDownloadedEpisode, FfiEvent, FfiHomeFeedPage,
-    FfiHomeSnapshot, FfiImageTarget, FfiImageVariant, FfiLoadPriority, FfiMediaDetail,
-    FfiNetHealth, FfiOAuthProvider, FfiProxyConfig, FfiProxyMode, FfiResolvedStream,
-    FfiSearchFilter, FfiSearchResults, FfiTranslationPref, FfiVideoQuality, FfiVideoSourceKind,
+    FfiHomeSnapshot, FfiImageTarget, FfiImageVariant, FfiLoadPriority, FfiMagicLink,
+    FfiMediaDetail, FfiNetHealth, FfiOAuthProvider, FfiProxyConfig, FfiProxyMode,
+    FfiResolvedStream, FfiSearchFilter, FfiSearchResults, FfiSharedCollectionEntry,
+    FfiSharedCollectionSnapshot, FfiTranslationPref, FfiVideoQuality, FfiVideoSourceKind,
     FfiViewportRange, FfiWatchHistoryEntry, FfiWatchStatus,
 };
 
@@ -575,6 +577,73 @@ impl AniwatchClient {
         Ok(sum.into())
     }
 
+    pub fn build_anime_magic_link(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+    ) -> Result<String, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        Ok(self.core.build_anime_magic_link(id, mal)?)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn build_collection_magic_link(
+        &self,
+        title: String,
+        status_filter: Option<FfiWatchStatus>,
+    ) -> Result<String, AniwatchFfiError> {
+        Ok(self
+            .core
+            .build_collection_magic_link(&title, status_filter.map(Into::into))?)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn parse_magic_link(&self, url: String) -> Result<FfiMagicLink, AniwatchFfiError> {
+        let parsed = aniwatch_core::parse_magic_link(&url)?;
+        let mapped = match parsed {
+            MagicLink::Anime { media_id, mal_id } => FfiMagicLink::Anime {
+                media_id: self.core.resolve_magic_link_media_id(media_id, mal_id).get(),
+                mal_id: mal_id.map(MalId::get),
+            },
+            other => other.into(),
+        };
+        Ok(mapped)
+    }
+
+    pub async fn resolve_shared_collection(
+        &self,
+        url: String,
+    ) -> Result<FfiSharedCollectionSnapshot, AniwatchFfiError> {
+        let parsed = aniwatch_core::parse_magic_link(&url)?;
+        let MagicLink::Collection(payload) = parsed else {
+            return Err(AniwatchFfiError::Validation {
+                msg: "link is not a collection magic link".to_owned(),
+            });
+        };
+        let core = self.core.clone();
+        let snap = self
+            .rt()?
+            .spawn(async move { core.resolve_shared_collection(&url, payload).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&snap).into())
+    }
+
+    pub fn import_shared_collection(
+        &self,
+        entries: Vec<FfiSharedCollectionEntry>,
+        overwrite_existing: bool,
+    ) -> Result<u32, AniwatchFfiError> {
+        let mapped: Vec<SharedCollectionEntry> = entries
+            .into_iter()
+            .map(SharedCollectionEntry::try_from)
+            .collect::<Result<_, _>>()?;
+        Ok(self
+            .core
+            .import_shared_collection(&mapped, overwrite_existing)?)
+    }
+
     pub async fn load_home_feed_page(
         &self,
         page: u16,
@@ -744,6 +813,9 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiEvent> {
         },
         CoreEvent::WatchHistoryLoaded(entries) => FfiEvent::WatchHistoryLoaded {
             entries: entries.iter().map(Into::into).collect(),
+        },
+        CoreEvent::SharedCollectionLoaded(snapshot) => FfiEvent::SharedCollectionLoaded {
+            snapshot: snapshot.as_ref().into(),
         },
         CoreEvent::Error(msg) => FfiEvent::Error {
             message: msg.to_string(),

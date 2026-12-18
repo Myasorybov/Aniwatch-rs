@@ -12,6 +12,8 @@ pub enum CoreError {
     Net(NetError),
     #[error("validation error: {0}")]
     Validation(#[from] ValidationError),
+    #[error("invalid magic link: {0}")]
+    InvalidMagicLink(&'static str),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("operation cancelled")]

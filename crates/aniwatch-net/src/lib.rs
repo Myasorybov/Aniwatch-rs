@@ -22,7 +22,7 @@ pub use aniliberty::{
 pub use anilist::{
     decode_airing_schedule, decode_home_shelves, decode_media_detail, decode_search_results,
     encode_graphql_body_into, parse_rate_limit_headers, rate_limit_error_from_headers,
-    AniListClient, RateLimitHeaders, ANILIST_GRAPHQL_ENDPOINT,
+    relation_sort_rank, AniListClient, RateLimitHeaders, ANILIST_GRAPHQL_ENDPOINT,
 };
 pub use animethemes::{
     decode_animethemes_response, AnimeThemesClient, ANIMETHEMES_GRAPHQL_ENDPOINT,
@@ -52,6 +52,7 @@ pub use oauth::{
 pub use scheduler::{PriorityScheduler, RequestLane};
 pub use shikimori::{
     decode_shiki_calendar, decode_shiki_cards, decode_shiki_comments, decode_shiki_detail,
-    strip_shikimori_bbcode, ShikimoriClient, SHIKIMORI_MIRRORS,
+    decode_shiki_franchise, decode_shiki_related, strip_shikimori_bbcode, ShikimoriClient,
+    ShikimoriFranchiseNode, SHIKIMORI_MIRRORS,
 };
 pub use singleflight::Singleflight;

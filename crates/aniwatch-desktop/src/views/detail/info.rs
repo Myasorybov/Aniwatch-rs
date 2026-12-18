@@ -233,6 +233,25 @@ pub(super) fn draw_characters_section(
     });
 }
 
+fn format_relation_label(raw: &str) -> &str {
+    match raw {
+        "PREQUEL" => "Предыстория",
+        "SEQUEL" => "Продолжение",
+        "PARENT" => "Основная история",
+        "SIDE_STORY" => "Побочная история",
+        "ALTERNATIVE" => "Альтернатива",
+        "SPIN_OFF" => "Спин-офф",
+        "SUMMARY" => "Пересказ",
+        "COMPILATION" => "Компиляция",
+        "CONTAINS" => "Содержит",
+        "FRANCHISE" => "Франшиза",
+        "CHARACTER" => "Персонажи",
+        "OTHER" => "Другое",
+        "ADAPTATION" => "Адаптация",
+        _ => raw,
+    }
+}
+
 pub(super) fn draw_extras_section(
     view: &mut DetailView,
     ui: &mut Ui,
@@ -263,7 +282,7 @@ pub(super) fn draw_extras_section(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing = 14.0;
-                            for rel in detail.related.iter().take(12) {
+                            for rel in &detail.related {
                                 let card_rect = ui.allocate(vec2(142.0, 240.0));
                                 let resp = ui.interact(
                                     ui.make_id(("detail-rel", rel.id.get())),
@@ -273,26 +292,32 @@ pub(super) fn draw_extras_section(
                                 if resp.clicked() {
                                     action = DetailAction::OpenDetail(rel.id);
                                 }
-                                let tex = rel.thumb_url.as_ref().and_then(|url| {
+                                let (variant, url) = match rel.cover_url.as_ref() {
+                                    Some(cover) => (ImageVariant::Cover, Some(cover)),
+                                    None => (ImageVariant::Thumb, rel.thumb_url.as_ref()),
+                                };
+                                let tex = url.and_then(|url| {
                                     bridge.cached_image(
                                         cache,
-                                        DecodedImageKey::new(
-                                            rel.id,
-                                            ImageVariant::Thumb,
-                                            220,
-                                            310,
-                                        ),
+                                        DecodedImageKey::new(rel.id, variant, 320, 448),
                                         Some(url),
-                                        LoadPriority::Preload,
+                                        LoadPriority::Visible,
                                     )
                                 });
 
                                 let poster_rect =
                                     Rect::from_min_size(card_rect.min, vec2(142.0, 196.0));
-                                let t_s = truncate_text(rel.title.as_str(), 22);
+                                let display_title = rel
+                                    .russian_title
+                                    .as_deref()
+                                    .filter(|s| view.prefer_russian && !s.trim().is_empty())
+                                    .unwrap_or(rel.title.as_str());
+                                let t_s = truncate_text(display_title, 22);
                                 let t_l = ui.layout_text(&t_s, &AppleType::caption_strong());
-                                let r_l =
-                                    ui.layout_text(rel.relation.as_str(), &AppleType::fine_print());
+                                let r_l = ui.layout_text(
+                                    format_relation_label(rel.relation.as_str()),
+                                    &AppleType::fine_print(),
+                                );
 
                                 let mut p = ui.painter();
                                 draw_product_shadow(&mut p, poster_rect, RADIUS_CARD_ART, pal);

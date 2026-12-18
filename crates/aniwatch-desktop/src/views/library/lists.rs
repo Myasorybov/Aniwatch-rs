@@ -53,6 +53,44 @@ pub(super) fn draw_lists_tab(
             view.sort_by_title = !view.sort_by_title;
             view.cached_rows_dirty = true;
         }
+        let total_count = view.collection.as_ref().map_or(0, |t| t.len());
+        if !view.cached_rows.is_empty()
+            && ui
+                .add(Button::new("Поделиться").icon(Icon::Share).small())
+                .on_hover_text(ui, "Скопировать ссылку на этот список")
+                .clicked()
+        {
+            let title = format_watch_status_short(view.active_status);
+            match bridge
+                .core()
+                .build_collection_magic_link(title, Some(view.active_status))
+            {
+                Ok(link) => {
+                    ui.ctx.copy_text(link);
+                    ui.ctx.toast(Some(Icon::Check), "Ссылка на список скопирована");
+                }
+                Err(err) => {
+                    ui.ctx.toast(Some(Icon::Warning), err.to_string());
+                }
+            }
+        }
+        if total_count > view.cached_rows.len()
+            && ui
+                .add(Button::new("Вся коллекция").small())
+                .on_hover_text(ui, "Скопировать ссылку на все списки")
+                .clicked()
+        {
+            match bridge.core().build_collection_magic_link("Моя коллекция", None) {
+                Ok(link) => {
+                    ui.ctx.copy_text(link);
+                    ui.ctx
+                        .toast(Some(Icon::Check), "Ссылка на коллекцию скопирована");
+                }
+                Err(err) => {
+                    ui.ctx.toast(Some(Icon::Warning), err.to_string());
+                }
+            }
+        }
     });
 
     ui.space(SPACE_MD);

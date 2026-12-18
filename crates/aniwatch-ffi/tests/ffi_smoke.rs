@@ -121,4 +121,32 @@ fn ffi_settings_proxy_dataset_and_downloads_roundtrip() {
     assert_eq!(after_cancel[0].status, FfiDownloadStatus::Cancelled);
     client.delete_download(1535, 1).unwrap();
     assert!(client.list_downloads().unwrap().is_empty());
+
+    // Magic links smoke test
+    let anime_link = client
+        .build_anime_magic_link(154587, Some(52991))
+        .unwrap();
+    match client.parse_magic_link(anime_link).unwrap() {
+        aniwatch_ffi::FfiMagicLink::Anime { media_id, mal_id } => {
+            assert_eq!(media_id, 154587);
+            assert_eq!(mal_id, Some(52991));
+        }
+        other => panic!("unexpected parsed link: {other:?}"),
+    }
+
+    client
+        .set_watch_status(154587, FfiWatchStatus::Completed, 28)
+        .unwrap();
+    let col_link = client
+        .build_collection_magic_link("Избранное".to_owned(), None)
+        .unwrap();
+    match client.parse_magic_link(col_link).unwrap() {
+        aniwatch_ffi::FfiMagicLink::Collection { title, entries } => {
+            assert_eq!(title, "Избранное");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].media_id, 154587);
+            assert_eq!(entries[0].progress, 28);
+        }
+        other => panic!("unexpected parsed collection link: {other:?}"),
+    }
 }

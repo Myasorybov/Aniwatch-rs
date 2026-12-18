@@ -8,7 +8,7 @@ pub mod vault;
 pub use blob::{BlobStats, BlobStore, DEFAULT_BLOB_BUDGET_BYTES, MAX_SINGLE_BLOB_BYTES};
 pub use error::StoreError;
 pub use sqlite::{
-    CacheLookup, DatasetStats, SqliteStore, StoredMediaTranslation, StoredPlayerState,
-    StoredProxyConfig, StoredProxyMode,
+    CacheLookup, DatasetStats, RussianTitleMatches, SqliteStore, StoredMediaTranslation,
+    StoredPlayerState, StoredProxyConfig, StoredProxyMode,
 };
 pub use vault::TokenVault;

@@ -90,6 +90,7 @@ pub(super) fn draw_hero(
     };
 
     let media_id = detail.card.id;
+    let mal_id = detail.card.mal_id;
     let banner_rect = Rect::from_min_size(ui.cursor, vec2(ui.available_width(), 336.0));
     ui.space(36.0);
 
@@ -287,6 +288,26 @@ pub(super) fn draw_hero(
                             view.in_collection = false;
                             view.edit_progress = 0;
                             bridge.dispatch(aniwatch_core::CoreCommand::DeleteCollection(media_id));
+                        }
+
+                        if ui
+                            .add(Button::icon_only(Icon::Share))
+                            .on_hover_text(ui, "Поделиться ссылкой")
+                            .clicked()
+                        {
+                            match bridge.core().build_anime_magic_link(media_id, mal_id)
+                            {
+                                Ok(link) => {
+                                    ui.ctx.copy_text(link);
+                                    ui.ctx.toast(
+                                        Some(Icon::Check),
+                                        "Ссылка на аниме скопирована",
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.ctx.toast(Some(Icon::Warning), err.to_string());
+                                }
+                            }
                         }
                     });
                 });

@@ -14,4 +14,5 @@ pub use client::{
 };
 pub use decode::{
     decode_airing_schedule, decode_home_shelves, decode_media_detail, decode_search_results,
+    relation_sort_rank,
 };

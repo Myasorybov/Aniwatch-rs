@@ -95,8 +95,10 @@ pub struct RelatedMedia {
     pub id: MediaId,
     pub mal_id: Option<MalId>,
     pub title: SmolStr,
+    pub russian_title: Option<SmolStr>,
     pub relation: SmolStr,
     pub thumb_url: Option<SafeImageUrl>,
+    pub cover_url: Option<SafeImageUrl>,
 }
 
 /// Character + voice actor card on a `MediaDetail` page.

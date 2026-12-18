@@ -1,6 +1,7 @@
 package dev.aniwatch
 
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
@@ -50,6 +51,7 @@ import dev.aniwatch.ui.screens.DetailScreen
 import dev.aniwatch.ui.screens.HomeScreen
 import dev.aniwatch.ui.screens.LibraryScreen
 import dev.aniwatch.ui.screens.SettingsScreen
+import dev.aniwatch.ui.screens.SharedCollectionScreen
 import dev.aniwatch.ui.theme.AniwatchTheme
 import dev.aniwatch.ui.theme.LocalPalette
 import dev.aniwatch.ui.theme.SystemBarScrims
@@ -58,6 +60,7 @@ import uniffi.aniwatch_ffi.FfiVideoQuality
 import uniffi.aniwatch_ffi.FfiWatchStatus
 
 private const val ROUTE_DETAIL = "detail"
+private const val ROUTE_SHARED_COLLECTION = "shared_collection"
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AniwatchViewModel by viewModels()
@@ -84,9 +87,27 @@ class MainActivity : ComponentActivity() {
         return entered
     }
 
+    private fun shareText(title: String, url: String) {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TEXT, url)
+        }
+        startActivity(Intent.createChooser(sendIntent, "Поделиться ссылкой"))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let(viewModel::openMagicLink)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            intent?.dataString?.let(viewModel::openMagicLink)
+        }
         setContent {
             val state by viewModel.uiState.collectAsState()
             val navController = rememberNavController()
@@ -114,8 +135,22 @@ class MainActivity : ComponentActivity() {
                 val pal = LocalPalette.current
                 val backStack by navController.currentBackStackEntryAsState()
                 val currentRoute = backStack?.destination?.route
-                val onMainTab = currentRoute != ROUTE_DETAIL
+                val onMainTab = currentRoute != ROUTE_DETAIL && currentRoute != ROUTE_SHARED_COLLECTION
                 val imeOpen = isImeOpen()
+
+                LaunchedEffect(state.pendingOpenMediaId, state.pendingOpenSharedCollection) {
+                    if (state.pendingOpenMediaId != null) {
+                        viewModel.consumePendingDeepLinkNavigation()
+                        if (currentRoute != ROUTE_DETAIL) {
+                            navController.navigate(ROUTE_DETAIL)
+                        }
+                    } else if (state.pendingOpenSharedCollection) {
+                        viewModel.consumePendingDeepLinkNavigation()
+                        if (currentRoute != ROUTE_SHARED_COLLECTION) {
+                            navController.navigate(ROUTE_SHARED_COLLECTION)
+                        }
+                    }
+                }
                 val playback = state.activePlayback
                 val showFullPlayer = playback != null && !state.playbackMinimized
 
@@ -207,6 +242,12 @@ class MainActivity : ComponentActivity() {
                                         onCancelDownload = viewModel::cancelDownload,
                                         onRetryDownload = viewModel::retryDownload,
                                         onDeleteDownload = viewModel::deleteDownload,
+                                        onShareCollection = { title, status ->
+                                            viewModel.buildCollectionMagicLink(title, status) { url ->
+                                                shareText(title, url)
+                                            }
+                                        },
+                                        onOpenMagicLink = viewModel::openMagicLink,
                                     )
                                 }
                                 composable(AppTab.Calendar.route) {
@@ -272,6 +313,21 @@ class MainActivity : ComponentActivity() {
                                         onRetryComments = viewModel::retryComments,
                                         onRetryDetail = viewModel::retryActiveDetail,
                                         onRetrySources = { viewModel.retryActiveSources() },
+                                        onShare = { id, malId, title ->
+                                            viewModel.buildAnimeMagicLink(id, malId) { url ->
+                                                shareText(title, url)
+                                            }
+                                        },
+                                    )
+                                }
+                                composable(ROUTE_SHARED_COLLECTION) {
+                                    SharedCollectionScreen(
+                                        state = state,
+                                        resolveImage = viewModel::resolveLocalImage,
+                                        onBack = { navController.popBackStack() },
+                                        onOpenMedia = ::openDetail,
+                                        onImportAll = { viewModel.importSharedCollection(false) },
+                                        onShare = ::shareText,
                                     )
                                 }
                             }

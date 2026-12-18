@@ -4,7 +4,7 @@ use smol_str::SmolStr;
 
 use crate::error::NetError;
 
-use super::queries::{HOME_SHELVES_QUERY, SEARCH_QUERY};
+use super::queries::{HOME_SHELVES_QUERY, MEDIA_DETAIL_QUERY, SEARCH_BY_IDS_QUERY, SEARCH_QUERY};
 use super::{
     decode_airing_schedule, decode_home_shelves, decode_media_detail,
     rate_limit_error_from_headers,
@@ -209,5 +209,92 @@ fn parses_429_rate_limit_headers() {
         NetError::RateLimited {
             retry_after_secs: 60
         }
+    );
+}
+
+#[test]
+fn search_by_ids_query_supports_id_in_and_id_mal_in() {
+    assert!(SEARCH_BY_IDS_QUERY.contains("$idIn: [Int]"));
+    assert!(SEARCH_BY_IDS_QUERY.contains("$idMalIn: [Int]"));
+    assert!(SEARCH_BY_IDS_QUERY.contains("$isAdult: Boolean"));
+    assert!(SEARCH_BY_IDS_QUERY.contains("id_in: $idIn"));
+    assert!(SEARCH_BY_IDS_QUERY.contains("idMal_in: $idMalIn"));
+}
+
+#[tokio::test]
+async fn search_by_ids_empty_slice_returns_empty_without_http() {
+    use std::sync::Arc;
+    use aniwatch_types::{CatalogSort, SearchFilter};
+    use tokio_util::sync::CancellationToken;
+
+    let cfg = crate::client::NetConfig {
+        https_only: false,
+        ..Default::default()
+    };
+    let net = Arc::new(crate::client::NetClient::new(&cfg).unwrap());
+    let client = super::AniListClient::with_endpoint(net, "http://127.0.0.1:1");
+    let filter = SearchFilter {
+        query: SmolStr::new_static("фрирен"),
+        format: None,
+        season: None,
+        year: None,
+        genres: smallvec::SmallVec::new(),
+        page: 2,
+        sort: CatalogSort::Popularity,
+    };
+    let res = client
+        .search_by_ids(&filter, &[], 24, true, &CancellationToken::new())
+        .await
+        .expect("empty ids should short-circuit without HTTP");
+    assert!(res.cards.is_empty());
+    assert!(!res.has_more);
+    assert_eq!(res.page, 2);
+    assert_eq!(res.query.as_str(), "фрирен");
+}
+
+#[test]
+fn media_detail_query_and_decoder_keep_all_unique_anime_relations_with_high_res_covers() {
+    assert!(MEDIA_DETAIL_QUERY.contains("coverImage { medium large extraLarge }"));
+
+    let mut edges = Vec::new();
+    // Self-link (should be skipped)
+    edges.push(r#"{"relationType":"OTHER","node":{"id":100,"idMal":100,"type":"ANIME","title":{"romaji":"Self","english":null,"native":null},"coverImage":{"medium":"https://s4.anilist.co/self_m.jpg","large":"https://s4.anilist.co/self_l.jpg","extraLarge":"https://s4.anilist.co/self_xl.jpg"}}}"#.to_owned());
+    // Manga (should be skipped)
+    edges.push(r#"{"relationType":"ADAPTATION","node":{"id":200,"idMal":200,"type":"MANGA","title":{"romaji":"Manga","english":null,"native":null},"coverImage":{"medium":"https://s4.anilist.co/m.jpg","large":null,"extraLarge":null}}}"#.to_owned());
+    // 15 unique anime relations (>12 cap) + 1 duplicate
+    for i in 1..=15u32 {
+        let rel = match i {
+            1 => "CHARACTER",
+            14 => "SEQUEL",
+            15 => "PREQUEL",
+            _ => "SIDE_STORY",
+        };
+        let id = 1000 + i;
+        edges.push(format!(
+            r#"{{"relationType":"{rel}","node":{{"id":{id},"idMal":{id},"type":"ANIME","title":{{"romaji":"Rel {i}","english":"Rel {i}","native":null}},"coverImage":{{"medium":"https://s4.anilist.co/m{i}.jpg","large":"https://s4.anilist.co/l{i}.jpg","extraLarge":"https://s4.anilist.co/xl{i}.jpg"}}}}}}"#
+        ));
+    }
+    edges.push(r#"{"relationType":"OTHER","node":{"id":1002,"idMal":1002,"type":"ANIME","title":{"romaji":"Dup","english":null,"native":null},"coverImage":{"medium":"https://s4.anilist.co/dup.jpg","large":null,"extraLarge":null}}}"#.to_owned());
+
+    let json = format!(
+        r#"{{"data":{{"Media":{{"id":100,"idMal":100,"title":{{"romaji":"Root","english":"Root","native":null}},"coverImage":{{"medium":null,"large":null,"extraLarge":null}},"genres":[],"episodes":12,"seasonYear":2024,"averageScore":80,"format":"TV","bannerImage":null,"description":"","studios":{{"nodes":[]}},"tags":[],"duration":24,"season":"FALL","isAdult":false,"relations":{{"edges":[{}]}}}}}}}}"#,
+        edges.join(",")
+    );
+
+    let detail = decode_media_detail(json.as_bytes()).expect("decode detail relations");
+    assert_eq!(detail.related.len(), 15);
+    assert_eq!(detail.related[0].relation.as_str(), "PREQUEL");
+    assert_eq!(detail.related[1].relation.as_str(), "SEQUEL");
+    assert_eq!(
+        detail.related.last().unwrap().relation.as_str(),
+        "CHARACTER"
+    );
+    assert_eq!(
+        detail.related[0].cover_url.as_ref().map(SafeImageUrl::as_str),
+        Some("https://s4.anilist.co/xl15.jpg")
+    );
+    assert_eq!(
+        detail.related[0].thumb_url.as_ref().map(SafeImageUrl::as_str),
+        Some("https://s4.anilist.co/m15.jpg")
     );
 }

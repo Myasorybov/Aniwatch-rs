@@ -7,4 +7,5 @@ pub mod home;
 pub mod library;
 pub mod player;
 pub mod settings;
+pub mod shared_collection;
 pub mod shell;

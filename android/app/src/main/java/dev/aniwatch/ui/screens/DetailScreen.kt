@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Visibility
@@ -92,6 +93,7 @@ import dev.aniwatch.ui.theme.Space
 import dev.aniwatch.ui.util.formatRelativeTime
 import dev.aniwatch.ui.util.genreLabelRu
 import dev.aniwatch.ui.util.pickTitle
+import dev.aniwatch.ui.util.relationLabel
 import dev.aniwatch.ui.util.scoreText
 import dev.aniwatch.ui.util.seasonLabel
 import dev.aniwatch.ui.util.watchStatusLabel
@@ -144,6 +146,7 @@ fun DetailScreen(
     onRetryComments: () -> Unit,
     onRetryDetail: () -> Unit,
     onRetrySources: () -> Unit,
+    onShare: (UInt, UInt?, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -338,6 +341,7 @@ fun DetailScreen(
                     val status = collectionItem?.status ?: FfiWatchStatus.WATCHING
                     onSetStatus(mediaId, status, nextProg)
                 },
+                onShare = { onShare(mediaId, detail.card.malId, title) },
             )
         }
 
@@ -702,21 +706,24 @@ fun DetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(Space.SM.dp),
                     ) {
                         items(detail.related, key = { it.id.toLong() }) { rel ->
+                            val relTitle = pickTitle(state.settings.preferRussianTitles, rel.title, rel.russianTitle)
+                            val relVariant = if (rel.coverUrl != null) FfiImageVariant.COVER else FfiImageVariant.THUMB
+                            val relUrl = rel.coverUrl ?: rel.thumbUrl
                             Column(
                                 modifier = Modifier
                                     .width(126.dp)
                                     .clip(RoundedCornerShape(topStart = Radius.CARD_ART.dp, topEnd = Radius.CARD_ART.dp))
-                                    .clickable { onOpenRelated(rel.id, rel.malId, rel.title) }
+                                    .clickable { onOpenRelated(rel.id, rel.malId, relTitle) }
                                     .padding(2.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 LocalBlobImage(
                                     mediaId = rel.id,
-                                    variant = FfiImageVariant.THUMB,
-                                    url = rel.thumbUrl,
-                                    cachedPath = state.imageVariantPaths[rel.id to FfiImageVariant.THUMB],
+                                    variant = relVariant,
+                                    url = relUrl,
+                                    cachedPath = state.imageVariantPaths[rel.id to relVariant],
                                     resolveImage = resolveImage,
-                                    contentDescription = rel.title,
+                                    contentDescription = relTitle,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(174.dp)
@@ -726,8 +733,8 @@ fun DetailScreen(
                                             RoundedCornerShape(Radius.CARD_ART.dp),
                                         ),
                                 )
-                                Text(rel.title, style = AniType.captionStrong, color = pal.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text(rel.relationType, style = AniType.finePrint, color = pal.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(relTitle, style = AniType.captionStrong, color = pal.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(relationLabel(rel.relationType), style = AniType.finePrint, color = pal.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -1140,6 +1147,7 @@ private fun DetailHeroSection(
     onPlayNext: () -> Unit,
     onOpenCollectionSheet: () -> Unit,
     onStepProgress: (UShort) -> Unit,
+    onShare: () -> Unit,
 ) {
     val pal = LocalPalette.current
     val mediaId = detail.card.id
@@ -1220,6 +1228,17 @@ private fun DetailHeroSection(
                 tint = Color.White,
                 background = Color.Black.copy(alpha = 0.42f),
                 modifier = Modifier
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = Space.SM.dp, vertical = 8.dp),
+            )
+            IconAction(
+                icon = Icons.Default.Share,
+                contentDescription = "Поделиться ссылкой",
+                onClick = onShare,
+                tint = Color.White,
+                background = Color.Black.copy(alpha = 0.42f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
                     .windowInsetsPadding(WindowInsets.statusBars)
                     .padding(horizontal = Space.SM.dp, vertical = 8.dp),
             )

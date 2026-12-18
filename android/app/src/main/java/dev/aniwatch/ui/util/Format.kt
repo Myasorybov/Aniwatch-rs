@@ -79,6 +79,23 @@ fun genreLabelRu(raw: String): String =
     GenreLabelsRu.firstOrNull { it.first == raw }?.second
         ?: if (raw == "Hentai") "Хентай" else raw
 
+fun relationLabel(raw: String): String = when (raw) {
+    "PREQUEL" -> "Предыстория"
+    "SEQUEL" -> "Продолжение"
+    "PARENT" -> "Основная история"
+    "SIDE_STORY" -> "Побочная история"
+    "ALTERNATIVE" -> "Альтернатива"
+    "SPIN_OFF" -> "Спин-офф"
+    "SUMMARY" -> "Пересказ"
+    "COMPILATION" -> "Компиляция"
+    "CONTAINS" -> "Содержит"
+    "FRANCHISE" -> "Франшиза"
+    "CHARACTER" -> "Персонажи"
+    "OTHER" -> "Другое"
+    "ADAPTATION" -> "Адаптация"
+    else -> raw
+}
+
 private val DaysRu = listOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 fun dayLabelRu(index: Int): String = DaysRu[index.mod(7)]
 val DayLabelsRu: List<String> get() = DaysRu

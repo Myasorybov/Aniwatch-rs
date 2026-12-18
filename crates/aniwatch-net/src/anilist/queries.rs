@@ -78,6 +78,40 @@ query SearchAnime(
 "#
 );
 
+pub(super) const SEARCH_BY_IDS_QUERY: &str = with_card_fragment!(
+    r#"
+query SearchAnimeByIds(
+  $idIn: [Int],
+  $idMalIn: [Int],
+  $format: MediaFormat,
+  $season: MediaSeason,
+  $seasonYear: Int,
+  $genreIn: [String],
+  $isAdult: Boolean,
+  $sort: [MediaSort],
+  $page: Int,
+  $perPage: Int
+) {
+  Page(page: $page, perPage: $perPage) {
+    pageInfo { hasNextPage }
+    media(
+      type: ANIME,
+      id_in: $idIn,
+      idMal_in: $idMalIn,
+      format: $format,
+      season: $season,
+      seasonYear: $seasonYear,
+      genre_in: $genreIn,
+      isAdult: $isAdult,
+      sort: $sort
+    ) {
+      ...CardFields
+    }
+  }
+}
+"#
+);
+
 pub(super) const MEDIA_DETAIL_QUERY: &str = with_card_fragment!(
     r#"
 query MediaDetail($id: Int!) {
@@ -100,7 +134,7 @@ query MediaDetail($id: Int!) {
           idMal
           type
           title { romaji english native }
-          coverImage { medium }
+          coverImage { medium large extraLarge }
         }
       }
     }

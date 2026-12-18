@@ -6,6 +6,7 @@ use aniwatch_types::{MediaId, NetHealth, ThemeSkin, WatchStatus};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
+use crate::deeplink::{start_deeplink_listener, DeepLinkInbox};
 use crate::image_cache::L1ImageCache;
 use crate::player::PlayerState;
 use crate::runtime::CoreBridge;
@@ -17,6 +18,7 @@ use crate::views::home::{HomeAction, HomeView};
 use crate::views::library::{LibraryAction, LibraryView};
 use crate::views::player::PlayerView;
 use crate::views::settings::SettingsView;
+use crate::views::shared_collection::{SharedCollectionAction, SharedCollectionView};
 
 mod events;
 mod now_playing;
@@ -31,6 +33,7 @@ pub enum NavSection {
     Settings = 4,
     Detail = 5,
     Player = 6,
+    SharedCollection = 7,
 }
 
 impl NavSection {
@@ -44,6 +47,7 @@ impl NavSection {
             Self::Settings => "Настройки",
             Self::Detail => "О тайтле",
             Self::Player => "Плеер",
+            Self::SharedCollection => "Коллекция",
         }
     }
 }
@@ -61,6 +65,7 @@ const PRIMARY_TABS: [NavSection; 5] = [
 struct Navigation {
     tab: NavSection,
     detail_open: bool,
+    shared_collection_open: bool,
     player_open: bool,
 }
 
@@ -69,6 +74,7 @@ impl Navigation {
         Self {
             tab: NavSection::Home,
             detail_open: false,
+            shared_collection_open: false,
             player_open: false,
         }
     }
@@ -78,6 +84,8 @@ impl Navigation {
             NavSection::Player
         } else if self.detail_open {
             NavSection::Detail
+        } else if self.shared_collection_open {
+            NavSection::SharedCollection
         } else {
             self.tab
         }
@@ -88,9 +96,14 @@ impl Navigation {
         match section {
             NavSection::Player => {}
             NavSection::Detail => self.detail_open = true,
+            NavSection::SharedCollection => {
+                self.shared_collection_open = true;
+                self.detail_open = false;
+            }
             tab => {
                 self.tab = tab;
                 self.detail_open = false;
+                self.shared_collection_open = false;
             }
         }
     }
@@ -98,8 +111,10 @@ impl Navigation {
     fn back(&mut self) {
         if self.player_open {
             self.player_open = false;
-        } else {
+        } else if self.detail_open {
             self.detail_open = false;
+        } else {
+            self.shared_collection_open = false;
         }
     }
 }
@@ -115,6 +130,11 @@ pub struct AniwatchApp {
     pub(super) player_state: PlayerState,
     window_focused: bool,
     last_recovery_at: Option<Instant>,
+    deeplink_inbox: DeepLinkInbox,
+    pending_link: Option<String>,
+    link_bar_open: bool,
+    link_input: String,
+    link_focus_requested: bool,
 
     pub(super) home: HomeView,
     pub(super) catalog: CatalogView,
@@ -123,6 +143,7 @@ pub struct AniwatchApp {
     pub(super) detail: DetailView,
     pub(super) player: PlayerView,
     pub(super) settings: SettingsView,
+    pub(super) shared_collection: SharedCollectionView,
 }
 
 impl Default for AniwatchApp {
@@ -134,6 +155,11 @@ impl Default for AniwatchApp {
 impl AniwatchApp {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_link(None)
+    }
+
+    #[must_use]
+    pub fn new_with_link(initial_link: Option<String>) -> Self {
         let bridge = CoreBridge::start().expect("start aniwatch-core bridge");
         let saved_settings = bridge.core().get_settings().unwrap_or_default();
         let theme_skin = saved_settings.theme_skin;
@@ -159,6 +185,7 @@ impl AniwatchApp {
         let detail = DetailView::new(prefer_ru);
         let player = PlayerView::new(&bridge);
         let settings = SettingsView::new(&bridge, saved_settings);
+        let shared_collection = SharedCollectionView::new(prefer_ru);
         let player_state = bridge.latest_player_state();
         let net_health = bridge.core().net_health();
 
@@ -173,6 +200,11 @@ impl AniwatchApp {
             player_state,
             window_focused: true,
             last_recovery_at: None,
+            deeplink_inbox: DeepLinkInbox::new(),
+            pending_link: initial_link,
+            link_bar_open: false,
+            link_input: String::new(),
+            link_focus_requested: false,
             home,
             catalog,
             library,
@@ -180,6 +212,34 @@ impl AniwatchApp {
             detail,
             player,
             settings,
+            shared_collection,
+        }
+    }
+
+    pub(super) fn open_magic_link(&mut self, raw: &str, ctx: &mut Context) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match aniwatch_core::parse_magic_link(trimmed) {
+            Ok(aniwatch_types::MagicLink::Anime { media_id, mal_id }) => {
+                let target_id = self
+                    .bridge
+                    .core()
+                    .resolve_magic_link_media_id(media_id, mal_id);
+                self.open_detail(target_id);
+            }
+            Ok(aniwatch_types::MagicLink::Collection(payload)) => {
+                self.nav.open(NavSection::SharedCollection);
+                self.shared_collection.begin_loading();
+                self.bridge.dispatch(CoreCommand::ResolveSharedCollection {
+                    source_url: trimmed.into(),
+                    payload: Box::new(payload),
+                });
+            }
+            Err(err) => {
+                ctx.toast(Some(Icon::Warning), format!("Не удалось открыть ссылку: {err}"));
+            }
         }
     }
 
@@ -254,7 +314,13 @@ impl AniwatchApp {
             } else if ctx.input.take_key(Key::Char('5')) || ctx.input.take_key(Key::Char(',')) {
                 self.nav.open(NavSection::Settings);
             }
-        } else if self.nav.active() == NavSection::Detail && ctx.input.take_key(Key::Escape) {
+        } else if self.link_bar_open && ctx.input.take_key(Key::Escape) {
+            self.link_bar_open = false;
+        } else if matches!(
+            self.nav.active(),
+            NavSection::Detail | NavSection::SharedCollection
+        ) && ctx.input.take_key(Key::Escape)
+        {
             self.nav.back();
         }
     }
@@ -275,7 +341,7 @@ impl AniwatchApp {
             );
 
             let left = rect(24.0, 0.0, 160.0, HEADER_HEIGHT);
-            if self.nav.detail_open {
+            if self.nav.detail_open || self.nav.shared_collection_open {
                 ui.ctx.theme.accent = pal.link;
                 ui.row_in_rect("back", left, |ui| {
                     if ui
@@ -384,6 +450,16 @@ impl AniwatchApp {
                         self.nav.open(NavSection::Catalog);
                         self.catalog.focus_search();
                     }
+                    if ui
+                        .add(Button::icon_only(Icon::Link).plain())
+                        .on_hover_text(ui, "Открыть ссылку")
+                        .clicked()
+                    {
+                        self.link_bar_open = !self.link_bar_open;
+                        if self.link_bar_open {
+                            self.link_focus_requested = true;
+                        }
+                    }
                     let icon = if pal.is_dark { Icon::Moon } else { Icon::Sun };
                     cycle_theme = ui
                         .add(Button::icon_only(icon).plain())
@@ -405,6 +481,9 @@ impl AniwatchApp {
 impl App for AniwatchApp {
     fn setup(&mut self, ctx: &mut Context) {
         self.bridge.attach_waker(ctx.waker());
+        if let Some(waker) = ctx.waker() {
+            start_deeplink_listener(self.deeplink_inbox.clone(), waker);
+        }
         apply_skin(
             self.theme_skin,
             self.settings.glass_tint,
@@ -415,11 +494,17 @@ impl App for AniwatchApp {
         self.bridge.dispatch(CoreCommand::LoadAiringSchedule);
         self.bridge.dispatch(CoreCommand::LoadDownloads);
         self.bridge.dispatch(CoreCommand::LoadWatchHistory);
+        if let Some(link) = self.pending_link.take() {
+            self.open_magic_link(&link, ctx);
+        }
     }
 
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
         for ev in self.bridge.drain_events() {
             self.handle_core_event(ev, ctx);
+        }
+        while let Some(link) = self.deeplink_inbox.pop() {
+            self.open_magic_link(&link, ctx);
         }
 
         let net_changed = self.bridge.take_network_changed();
@@ -514,6 +599,15 @@ impl App for AniwatchApp {
                 NavSection::Settings => {
                     next_skin = self.settings.show(ui, &self.bridge, &mut self.cache, pal);
                 }
+                NavSection::SharedCollection => {
+                    match self
+                        .shared_collection
+                        .show(ui, &self.bridge, &mut self.cache, pal)
+                    {
+                        SharedCollectionAction::None => {}
+                        SharedCollectionAction::OpenDetail(id) => next_open_detail = Some(id),
+                    }
+                }
                 NavSection::Player => {}
             }
         });
@@ -553,6 +647,40 @@ impl App for AniwatchApp {
         }
 
         self.draw_header(ctx, pal);
+        if self.link_bar_open {
+            let mut submit_link: Option<String> = None;
+            let bar_w = 460.0_f32.min((screen.width() - 48.0).max(240.0));
+            let pop = rect(screen.max.x - bar_w - 24.0, HEADER_HEIGHT + 8.0, bar_w, 56.0);
+            region(ctx, "magic-link-bar", pop, |ui| {
+                ui.card(|ui| {
+                    ui.padded(vec2(10.0, 8.0), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing = 8.0;
+                            let input_w = (ui.available_width() - 104.0).max(120.0);
+                            let resp = ui.add(
+                                TextEdit::new(&mut self.link_input)
+                                    .hint("Вставьте ссылку aniwatch:// или https://…")
+                                    .width(input_w),
+                            );
+                            if self.link_focus_requested {
+                                self.link_focus_requested = false;
+                                ui.ctx.set_focus(Some(resp.id));
+                            }
+                            let enter = ui.ctx.shows_focus(resp.id)
+                                && ui.ctx.input.take_key(Key::Enter);
+                            if enter || ui.add(Button::new("Открыть").small().prominent()).clicked() {
+                                submit_link = Some(self.link_input.trim().to_owned());
+                            }
+                        });
+                    });
+                });
+            });
+            if let Some(url) = submit_link {
+                self.link_input.clear();
+                self.link_bar_open = false;
+                self.open_magic_link(&url, ctx);
+            }
+        }
         let np_center = vec2(screen.center().x, screen.max.y - 44.0);
         if let now_playing::NowPlayingAction::OpenPlayer = now_playing::draw_now_playing_capsule(
             &self.player_state,

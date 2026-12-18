@@ -38,6 +38,9 @@ impl AniwatchApp {
             CoreEvent::CommentsFailed { media_id, message } => {
                 self.detail.apply_comments_error(media_id, message);
             }
+            CoreEvent::SharedCollectionLoaded(snapshot) => {
+                self.shared_collection.apply_snapshot(snapshot);
+            }
             CoreEvent::CollectionUpdated(table) => {
                 let completed: HashSet<MediaId> = table
                     .media_ids
@@ -112,6 +115,7 @@ impl AniwatchApp {
                 self.library.set_prefer_russian(prefer_ru);
                 self.calendar.set_prefer_russian(prefer_ru);
                 self.detail.set_prefer_russian(prefer_ru);
+                self.shared_collection.set_prefer_russian(prefer_ru);
                 self.player.set_preferred_upscale(upscale);
                 if self.censorship_enabled != settings.censorship_enabled {
                     self.censorship_enabled = settings.censorship_enabled;
@@ -164,7 +168,8 @@ impl AniwatchApp {
                 self.home.apply_error();
                 self.catalog.apply_error(err.clone());
                 self.detail.apply_error(err.clone());
-                self.calendar.apply_error(err);
+                self.calendar.apply_error(err.clone());
+                self.shared_collection.apply_error(err);
                 self.settings.apply_error(msg.clone());
                 ctx.toast(Some(Icon::Warning), msg);
             }

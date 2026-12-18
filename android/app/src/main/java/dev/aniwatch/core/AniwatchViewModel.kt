@@ -38,6 +38,7 @@ import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
 import uniffi.aniwatch_ffi.FfiImageVariant
 import uniffi.aniwatch_ffi.FfiLoadPriority
+import uniffi.aniwatch_ffi.FfiMagicLink
 import uniffi.aniwatch_ffi.FfiMediaCard
 import uniffi.aniwatch_ffi.FfiMediaDetail
 import uniffi.aniwatch_ffi.FfiMediaFormat
@@ -51,6 +52,7 @@ import uniffi.aniwatch_ffi.FfiResolvedStream
 import uniffi.aniwatch_ffi.FfiSearchFilter
 import uniffi.aniwatch_ffi.FfiSearchResults
 import uniffi.aniwatch_ffi.FfiServiceProbe
+import uniffi.aniwatch_ffi.FfiSharedCollectionSnapshot
 import uniffi.aniwatch_ffi.FfiShelfKind
 import uniffi.aniwatch_ffi.FfiShelfSnapshot
 import uniffi.aniwatch_ffi.FfiThemeSkin
@@ -164,6 +166,11 @@ data class AniwatchUiState(
 
     val imageVariantPaths: Map<Pair<UInt, FfiImageVariant>, String> = emptyMap(),
     val networkGeneration: Int = 0,
+    val sharedCollection: FfiSharedCollectionSnapshot? = null,
+    val sharedCollectionLoading: Boolean = false,
+    val sharedCollectionError: String? = null,
+    val pendingOpenMediaId: UInt? = null,
+    val pendingOpenSharedCollection: Boolean = false,
     val errorMessage: String? = null,
     val infoMessage: String? = null,
 )
@@ -383,6 +390,12 @@ fun reduceUiState(state: AniwatchUiState, event: FfiEvent): AniwatchUiState = wh
     is FfiEvent.DownloadsUpdated -> state.copy(downloads = event.items)
 
     is FfiEvent.WatchHistoryLoaded -> state.copy(watchHistory = event.entries)
+
+    is FfiEvent.SharedCollectionLoaded -> state.copy(
+        sharedCollection = event.snapshot,
+        sharedCollectionLoading = false,
+        sharedCollectionError = null,
+    )
 
     is FfiEvent.SettingsUpdated -> state.copy(settings = event.settings)
 
@@ -1577,6 +1590,97 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
 
     fun clearInfo() {
         _uiState.update { it.copy(infoMessage = null) }
+    }
+
+    fun buildAnimeMagicLink(mediaId: UInt, malId: UInt?, onReady: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.buildAnimeMagicLink(mediaId, malId) }
+                .onSuccess { link -> viewModelScope.launch(Dispatchers.Main) { onReady(link) } }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun buildCollectionMagicLink(
+        title: String,
+        statusFilter: FfiWatchStatus?,
+        onReady: (String) -> Unit,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.buildCollectionMagicLink(title, statusFilter) }
+                .onSuccess { link -> viewModelScope.launch(Dispatchers.Main) { onReady(link) } }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun openMagicLink(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.parseMagicLink(url) }
+                .onSuccess { parsed ->
+                    when (parsed) {
+                        is FfiMagicLink.Anime -> {
+                            openMedia(parsed.mediaId, parsed.malId, "")
+                            _uiState.update { it.copy(pendingOpenMediaId = parsed.mediaId) }
+                        }
+                        is FfiMagicLink.Collection -> {
+                            _uiState.update {
+                                it.copy(
+                                    sharedCollection = null,
+                                    sharedCollectionLoading = true,
+                                    sharedCollectionError = null,
+                                    pendingOpenSharedCollection = true,
+                                )
+                            }
+                            runCatching { repo.resolveSharedCollection(url) }
+                                .onSuccess { snap ->
+                                    _uiState.update {
+                                        it.copy(
+                                            sharedCollection = snap,
+                                            sharedCollectionLoading = false,
+                                            sharedCollectionError = null,
+                                        )
+                                    }
+                                }
+                                .onFailure { err ->
+                                    _uiState.update {
+                                        it.copy(
+                                            sharedCollectionLoading = false,
+                                            sharedCollectionError = err.message ?: "Ошибка загрузки",
+                                        )
+                                    }
+                                }
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(errorMessage = "Некорректная ссылка: ${err.message.orEmpty()}")
+                    }
+                }
+        }
+    }
+
+    fun importSharedCollection(overwriteExisting: Boolean = false) {
+        val entries = _uiState.value.sharedCollection?.items?.map { it.entry } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.importSharedCollection(entries, overwriteExisting) }
+                .onSuccess { added ->
+                    val msg = if (added > 0u) {
+                        "Добавлено тайтлов в коллекцию: $added"
+                    } else {
+                        "Все тайтлы уже есть в вашей коллекции"
+                    }
+                    _uiState.update { it.copy(infoMessage = msg) }
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun consumePendingDeepLinkNavigation() {
+        _uiState.update {
+            it.copy(pendingOpenMediaId = null, pendingOpenSharedCollection = false)
+        }
     }
 }
 

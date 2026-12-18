@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aniwatch_types::soa::AiringTable;
+use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
-    CatalogSort, CatalogSource, MediaDetail, MediaId, MediaSeason, NetHealth, SearchFilter,
+    CatalogSort, CatalogSource, MalId, MediaDetail, MediaId, MediaSeason, NetHealth, SearchFilter,
     SearchResults, ShelfSnapshot,
 };
 use reqwest::header::HeaderMap;
@@ -23,7 +23,7 @@ use super::decode::{
 };
 use super::queries::{
     format_to_gql, season_to_gql, AIRING_SCHEDULE_QUERY, HOME_SHELVES_QUERY, MEDIA_DETAIL_QUERY,
-    SEARCH_QUERY,
+    SEARCH_BY_IDS_QUERY, SEARCH_QUERY,
 };
 use super::ANILIST_GRAPHQL_ENDPOINT;
 
@@ -174,6 +174,116 @@ impl AniListClient {
         let mut results = decode_search_results(&bytes, filter.query.clone())?;
         results.page = page;
         Ok(results)
+    }
+
+    /// Searches AniList anime restricted to an explicit set of AniList `MediaId`s.
+    ///
+    /// Never passes `SEARCH_MATCH` in `sort`, since AniList requires `search` for that sort mode.
+    pub async fn search_by_ids(
+        &self,
+        filter: &SearchFilter,
+        ids: &[MediaId],
+        per_page: u8,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
+        let page = filter.page.max(1);
+        if ids.is_empty() {
+            return Ok(SearchResults {
+                query: filter.query.clone(),
+                cards: MediaCardTable::new(),
+                has_more: false,
+                page,
+            });
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vars<'a> {
+            id_in: &'a [u32],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            format: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            season: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            season_year: Option<u16>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            genre_in: Option<&'a [SmolStr]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            is_adult: Option<bool>,
+            sort: &'static [&'static str],
+            page: u16,
+            per_page: u8,
+        }
+
+        let raw_ids: Vec<u32> = ids.iter().map(|id| id.get()).collect();
+        let sort: &'static [&'static str] = match filter.sort {
+            CatalogSort::Popularity => &["POPULARITY_DESC"],
+            CatalogSort::Score => &["SCORE_DESC"],
+            CatalogSort::Trending => &["TRENDING_DESC"],
+            CatalogSort::Newest => &["START_DATE_DESC"],
+        };
+        let vars = Vars {
+            id_in: &raw_ids,
+            format: filter.format.and_then(format_to_gql),
+            season: filter.season.map(season_to_gql),
+            season_year: filter.year,
+            genre_in: (!filter.genres.is_empty()).then_some(filter.genres.as_slice()),
+            is_adult: censored.then_some(false),
+            sort,
+            page,
+            per_page: per_page.clamp(1, 50),
+        };
+
+        let bytes = self
+            .post_graphql(SEARCH_BY_IDS_QUERY, &vars, cancel)
+            .await?;
+        let mut results = decode_search_results(&bytes, filter.query.clone())?;
+        results.page = page;
+        Ok(results)
+    }
+
+    /// Resolves a batch of MAL IDs into AniList cards (always requesting `page: 1`).
+    pub async fn fetch_cards_by_mal_ids(
+        &self,
+        mal_ids: &[MalId],
+        season: Option<MediaSeason>,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<MediaCardTable, NetError> {
+        if mal_ids.is_empty() {
+            return Ok(MediaCardTable::new());
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vars<'a> {
+            id_mal_in: &'a [u32],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            season: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            is_adult: Option<bool>,
+            sort: &'static [&'static str],
+            page: u16,
+            per_page: u8,
+        }
+
+        let raw_mal_ids: Vec<u32> = mal_ids.iter().map(|id| id.get()).collect();
+        let per_page = u8::try_from(raw_mal_ids.len()).unwrap_or(50).clamp(1, 50);
+        let vars = Vars {
+            id_mal_in: &raw_mal_ids,
+            season: season.map(season_to_gql),
+            is_adult: censored.then_some(false),
+            sort: &["POPULARITY_DESC"],
+            page: 1,
+            per_page,
+        };
+
+        let bytes = self
+            .post_graphql(SEARCH_BY_IDS_QUERY, &vars, cancel)
+            .await?;
+        let results = decode_search_results(&bytes, SmolStr::default())?;
+        Ok(results.cards)
     }
 
     /// Fetches full details for a single anime by [`MediaId`].

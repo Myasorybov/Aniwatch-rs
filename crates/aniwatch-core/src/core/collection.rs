@@ -1,8 +1,15 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use aniwatch_types::soa::CollectionTable;
+use aniwatch_net::NetError;
+use aniwatch_types::soa::{CollectionTable, MediaCardTable};
 use aniwatch_types::video::WatchPosition;
-use aniwatch_types::{CollectionEntry, EpisodeNumber, MediaId, OAuthProvider, WatchStatus};
+use aniwatch_types::{
+    CatalogSort, CatalogSource, CollectionEntry, EpisodeNumber, MalId, MediaCard, MediaId,
+    OAuthProvider, SearchFilter, SharedCollectionEntry, SharedCollectionItem,
+    SharedCollectionPayload, SharedCollectionSnapshot, WatchStatus,
+};
+use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
@@ -157,5 +164,294 @@ impl CoreHandle {
         self.0
             .emit(CoreEvent::WatchHistoryLoaded(history.into_boxed_slice()));
         Ok(())
+    }
+
+    /// Builds a shareable HTTPS magic link for an anime, resolving `mal_id` and canonical AniList ID when known.
+    pub fn build_anime_magic_link(
+        &self,
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+    ) -> Result<String, CoreError> {
+        let active = self.0.catalog_route().active;
+        let effective_mal = match mal_id {
+            Some(m) => Some(m),
+            None => self.0.db.lookup_mal_id(media_id)?,
+        };
+        let canonical_id = if active == CatalogSource::Shikimori {
+            match effective_mal {
+                Some(m) => self
+                    .0
+                    .db
+                    .lookup_anilist_by_mal(m)?
+                    .unwrap_or(media_id),
+                None => media_id,
+            }
+        } else {
+            media_id
+        };
+        Ok(crate::links::encode_anime_magic_link(
+            canonical_id,
+            effective_mal,
+        ))
+    }
+
+    /// Builds a serverless HTTPS magic link containing the user's collection (optionally filtered by status).
+    pub fn build_collection_magic_link(
+        &self,
+        title: &str,
+        status_filter: Option<WatchStatus>,
+    ) -> Result<String, CoreError> {
+        let mut items = self.0.db.list_collection()?;
+        if let Some(status) = status_filter {
+            items.retain(|e| e.status == status);
+        }
+        items.sort_unstable_by_key(|b| std::cmp::Reverse(b.updated_at_ms));
+        if items.is_empty() {
+            return Err(CoreError::InvalidMagicLink("collection is empty"));
+        }
+
+        let active = self.0.catalog_route().active;
+        let mut entries = Vec::with_capacity(items.len());
+        for entry in items {
+            let effective_mal = match entry.mal_id {
+                Some(m) => Some(m),
+                None => self.0.db.lookup_mal_id(entry.media_id)?,
+            };
+            let canonical_id = if active == CatalogSource::Shikimori {
+                match effective_mal {
+                    Some(m) => self
+                        .0
+                        .db
+                        .lookup_anilist_by_mal(m)?
+                        .unwrap_or(entry.media_id),
+                    None => entry.media_id,
+                }
+            } else {
+                entry.media_id
+            };
+            entries.push(SharedCollectionEntry {
+                media_id: canonical_id,
+                mal_id: effective_mal,
+                status: entry.status,
+                progress: entry.progress,
+                score: entry.score,
+            });
+        }
+        let payload = SharedCollectionPayload {
+            title: SmolStr::from(title),
+            entries: entries.into_boxed_slice(),
+        };
+        crate::links::encode_collection_magic_link(&payload)
+    }
+
+    /// Maps a magic-link `(media_id, mal_id)` pair to the active catalog provider's `MediaId`.
+    #[must_use]
+    pub fn resolve_magic_link_media_id(&self, media_id: MediaId, mal_id: Option<MalId>) -> MediaId {
+        if self.0.catalog_route().active == CatalogSource::Shikimori {
+            return mal_id
+                .map(|m| MediaId::new(m.as_nonzero()))
+                .unwrap_or(media_id);
+        }
+        if let Some(m) = mal_id {
+            if media_id.get() == m.get() {
+                if let Ok(Some(ani)) = self.0.db.lookup_anilist_by_mal(m) {
+                    return ani;
+                }
+            }
+        }
+        media_id
+    }
+
+    /// Resolves metadata for a shared collection magic link in batches and emits [`CoreEvent::SharedCollectionLoaded`].
+    pub async fn resolve_shared_collection(
+        &self,
+        source_url: &str,
+        payload: SharedCollectionPayload,
+    ) -> Result<SharedCollectionSnapshot, CoreError> {
+        let route = self.0.catalog_route();
+        let clients = self.0.clients();
+        let cancel = CancellationToken::new();
+
+        let mut card_by_ani: HashMap<MediaId, (MediaCard, Option<SmolStr>)> = HashMap::new();
+        let mut card_by_mal: HashMap<MalId, (MediaCard, Option<SmolStr>)> = HashMap::new();
+
+        let empty_filter = SearchFilter {
+            query: SmolStr::new_static(""),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 1,
+            sort: CatalogSort::Popularity,
+        };
+
+        let mut use_shiki = route.active == CatalogSource::Shikimori;
+        if !use_shiki {
+            let ids: Vec<MediaId> = payload.entries.iter().map(|e| e.media_id).collect();
+            for chunk in ids.chunks(50) {
+                match clients
+                    .anilist
+                    .search_by_ids(&empty_filter, chunk, 50, route.censored, &cancel)
+                    .await
+                {
+                    Ok(res) => {
+                        record_cards(&res.cards, &mut card_by_ani, &mut card_by_mal);
+                    }
+                    Err(err) if route.auto && err.is_blocking_or_transport() => {
+                        tracing::warn!(%err, "AniList shared collection fetch failed, switching to Shikimori");
+                        self.0.trip_anilist_breaker();
+                        use_shiki = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            if !use_shiki {
+                let missing_mals: Vec<MalId> = payload
+                    .entries
+                    .iter()
+                    .filter(|e| !card_by_ani.contains_key(&e.media_id))
+                    .filter_map(|e| e.mal_id)
+                    .filter(|m| !card_by_mal.contains_key(m))
+                    .collect();
+                for chunk in missing_mals.chunks(50) {
+                    if let Ok(table) = clients
+                        .anilist
+                        .fetch_cards_by_mal_ids(chunk, None, route.censored, &cancel)
+                        .await
+                    {
+                        record_cards(&table, &mut card_by_ani, &mut card_by_mal);
+                    }
+                }
+            }
+        }
+
+        if use_shiki {
+            let mut mal_ids = Vec::with_capacity(payload.entries.len());
+            for entry in payload.entries.iter() {
+                let m = match entry.mal_id {
+                    Some(m) => m,
+                    None => self
+                        .0
+                        .db
+                        .lookup_mal_id(entry.media_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| MalId::new(entry.media_id.as_nonzero())),
+                };
+                mal_ids.push(m);
+            }
+            for chunk in mal_ids.chunks(50) {
+                match clients
+                    .shikimori
+                    .fetch_cards_by_ids(chunk, route.censored, &cancel)
+                    .await
+                {
+                    Ok(table) => {
+                        self.remember_shiki_mirror(&clients.shikimori).await;
+                        record_cards(&table, &mut card_by_ani, &mut card_by_mal);
+                    }
+                    Err(NetError::Cancelled) => return Err(CoreError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(%err, "Shikimori shared collection fetch failed");
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+
+        let mut merged = MediaCardTable::with_capacity(payload.entries.len());
+        let mut entry_card_idx: Vec<Option<usize>> = Vec::with_capacity(payload.entries.len());
+        for entry in payload.entries.iter() {
+            let found = card_by_ani
+                .get(&entry.media_id)
+                .or_else(|| entry.mal_id.and_then(|m| card_by_mal.get(&m)));
+            if let Some((card, ru)) = found {
+                let idx = merged.len();
+                merged.push(card.clone(), ru.clone());
+                entry_card_idx.push(Some(idx));
+            } else {
+                entry_card_idx.push(None);
+            }
+        }
+
+        let db = Arc::clone(&self.0.db);
+        let merged = tokio::task::spawn_blocking(move || {
+            db.enrich_cards_with_russian_titles(&mut merged)?;
+            db.apply_watch_statuses(&mut merged)?;
+            Ok::<_, aniwatch_store::StoreError>(merged)
+        })
+        .await??;
+
+        let mut items = Vec::with_capacity(payload.entries.len());
+        for (i, entry) in payload.entries.iter().enumerate() {
+            let (card, russian_title) = match entry_card_idx[i] {
+                Some(idx) => (merged.to_card(idx), merged.russian_titles[idx].clone()),
+                None => (None, None),
+            };
+            items.push(SharedCollectionItem {
+                entry: entry.clone(),
+                card,
+                russian_title,
+            });
+        }
+
+        let snapshot = SharedCollectionSnapshot {
+            title: payload.title,
+            source_url: source_url.into(),
+            items: items.into_boxed_slice(),
+        };
+        self.0
+            .emit(CoreEvent::SharedCollectionLoaded(Arc::new(snapshot.clone())));
+        Ok(snapshot)
+    }
+
+    /// Imports entries from a shared collection into local SQLite, skipping existing entries unless `overwrite_existing` is true.
+    pub fn import_shared_collection(
+        &self,
+        entries: &[SharedCollectionEntry],
+        overwrite_existing: bool,
+    ) -> Result<u32, CoreError> {
+        let now_ms = now_unix_ms();
+        let mut imported = 0u32;
+        for entry in entries {
+            let target_id = self.resolve_magic_link_media_id(entry.media_id, entry.mal_id);
+            if !overwrite_existing && self.0.db.get_collection_entry(target_id)?.is_some() {
+                continue;
+            }
+            let local = CollectionEntry {
+                media_id: target_id,
+                mal_id: entry.mal_id,
+                status: entry.status,
+                progress: entry.progress,
+                score: entry.score,
+                updated_at_ms: now_ms,
+            };
+            self.0.db.upsert_collection(&local)?;
+            imported = imported.saturating_add(1);
+        }
+        if imported > 0 {
+            let table = self.0.db.load_collection_table()?;
+            self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        }
+        Ok(imported)
+    }
+}
+
+fn record_cards(
+    table: &MediaCardTable,
+    by_ani: &mut HashMap<MediaId, (MediaCard, Option<SmolStr>)>,
+    by_mal: &mut HashMap<MalId, (MediaCard, Option<SmolStr>)>,
+) {
+    for i in 0..table.len() {
+        let Some(card) = table.to_card(i) else {
+            continue;
+        };
+        let ru = table.russian_titles[i].clone();
+        if let Some(mal) = card.mal_id {
+            by_mal.entry(mal).or_insert_with(|| (card.clone(), ru.clone()));
+        }
+        by_ani.entry(card.id).or_insert((card, ru));
     }
 }

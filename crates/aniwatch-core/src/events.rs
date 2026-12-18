@@ -11,7 +11,8 @@ use aniwatch_types::{
     AccountSyncSummary, AppSettings, AuthStatus, CollectionEntry, ConnectAccountRequest,
     DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, HomeFeedPage, HomeSnapshot, ImageKey,
     MalId, MediaDetail, MediaId, NetHealth, OAuthProvider, ProxyDiagnostics, SafeImageUrl,
-    SearchFilter, SearchResults, ShikimoriCommentsPage, UiCommand, ViewportRange, WatchStatus,
+    SearchFilter, SearchResults, SharedCollectionPayload, SharedCollectionSnapshot,
+    ShikimoriCommentsPage, UiCommand, ViewportRange, WatchStatus,
 };
 use smol_str::SmolStr;
 
@@ -127,6 +128,10 @@ pub enum CoreCommand {
         page: u16,
         desc: bool,
     },
+    ResolveSharedCollection {
+        source_url: Box<str>,
+        payload: Box<SharedCollectionPayload>,
+    },
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -198,6 +203,7 @@ pub enum CoreEvent {
         media_id: MediaId,
         message: SmolStr,
     },
+    SharedCollectionLoaded(Arc<SharedCollectionSnapshot>),
     Error(SmolStr),
 }
 

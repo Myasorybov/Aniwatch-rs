@@ -1404,3 +1404,456 @@ fn resolve_continue_episode_tracks_watched_and_in_progress_states() {
         })
     );
 }
+
+#[tokio::test]
+async fn cyrillic_search_uses_local_dataset_and_anilist_id_in() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let anilist_bodies: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let anilist_bodies_srv = Arc::clone(&anilist_bodies);
+    let shiki_hits = Arc::new(AtomicUsize::new(0));
+    let shiki_hits_srv = Arc::clone(&shiki_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if req.starts_with("GET /api/") {
+                shiki_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = "[]";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            anilist_bodies_srv.lock().unwrap().push(req.clone());
+            let body = if req.contains("154587") {
+                r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"}]}}}"#
+            } else {
+                // Intentionally return the non-exact match first to verify exact promotion.
+                r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[{"id":200019,"idMal":90001,"title":{"romaji":"Monster Next Door","english":"Monster Next Door","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Comedy"],"episodes":12,"seasonYear":2024,"averageScore":75,"format":"TV"},{"id":19,"idMal":19,"title":{"romaji":"Monster","english":"Monster","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Thriller"],"episodes":74,"seasonYear":2004,"averageScore":89,"format":"TV"}]}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    let base = format!("http://{addr}");
+    cfg.anilist_endpoint = Some(base.clone().into_boxed_str());
+    cfg.shikimori_base = Some(base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    handle
+        .inner()
+        .db()
+        .bulk_replace_dataset(
+            &[
+                (52991, "Провожающая в последний путь Фрирен"),
+                (19, "Монстр"),
+                (90001, "Монстр за соседней партой"),
+            ],
+            &[(52991, 154587), (19, 19), (90001, 200019)],
+            "v1",
+            None,
+        )
+        .unwrap();
+
+    let frieren = handle
+        .search(SearchFilter {
+            query: SmolStr::new_static("фрирен"),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 1,
+            sort: CatalogSort::Popularity,
+        })
+        .await
+        .unwrap();
+    assert_eq!(frieren.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(), vec![154587]);
+    assert_eq!(
+        frieren.cards.russian_titles[0].as_deref(),
+        Some("Провожающая в последний путь Фрирен")
+    );
+
+    let monster = handle
+        .search(SearchFilter {
+            query: SmolStr::new_static("монстр"),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 1,
+            sort: CatalogSort::Popularity,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        monster.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        vec![19, 200019]
+    );
+    assert_eq!(monster.cards.russian_titles[0].as_deref(), Some("Монстр"));
+
+    assert_eq!(shiki_hits.load(Ordering::SeqCst), 0);
+    let bodies = anilist_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for req in bodies.iter() {
+        assert!(req.contains("\"idIn\""), "expected idIn in AniList request: {req}");
+        assert!(!req.contains("\"search\":"), "unexpected search variable: {req}");
+        assert!(!req.contains("SEARCH_MATCH"), "unexpected SEARCH_MATCH sort: {req}");
+    }
+}
+
+#[tokio::test]
+async fn cyrillic_search_falls_back_to_shikimori_and_resolves_anilist_ids() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let shiki_reqs: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let shiki_reqs_srv = Arc::clone(&shiki_reqs);
+    let ani_reqs: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let ani_reqs_srv = Arc::clone(&ani_reqs);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if req.starts_with("GET /api/") {
+                shiki_reqs_srv.lock().unwrap().push(req);
+                let body = r#"[
+                  {"id":31240,"name":"Re:Zero","russian":"Re:Zero. Жизнь с нуля","kind":"tv","score":"8.2","episodes":25,"aired_on":"2016-04-04"},
+                  {"id":39587,"name":"Re:Zero 2","russian":"Re:Zero 2 сезон","kind":"tv","score":"8.3","episodes":13,"aired_on":"2020-07-08"}
+                ]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            } else {
+                ani_reqs_srv.lock().unwrap().push(req);
+                // Return in reverse order to verify Shikimori order restoration.
+                let body = r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[
+                  {"id":108632,"idMal":39587,"title":{"romaji":"Re:Zero 2","english":"Re:Zero 2","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Drama"],"episodes":13,"seasonYear":2020,"averageScore":83,"format":"TV"},
+                  {"id":21355,"idMal":31240,"title":{"romaji":"Re:Zero","english":"Re:Zero","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Drama"],"episodes":25,"seasonYear":2016,"averageScore":82,"format":"TV"}
+                ]}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    let base = format!("http://{addr}");
+    cfg.anilist_endpoint = Some(base.clone().into_boxed_str());
+    cfg.shikimori_base = Some(base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let res = handle
+        .search(SearchFilter {
+            query: SmolStr::new_static("Ре зеро"),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 2,
+            sort: CatalogSort::Popularity,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.page, 2);
+    assert_eq!(
+        res.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        vec![21355, 108632]
+    );
+    assert_eq!(
+        res.cards.russian_titles[0].as_deref(),
+        Some("Re:Zero. Жизнь с нуля")
+    );
+    assert_eq!(
+        res.cards.russian_titles[1].as_deref(),
+        Some("Re:Zero 2 сезон")
+    );
+
+    let shiki = shiki_reqs.lock().unwrap();
+    assert_eq!(shiki.len(), 1);
+    assert!(shiki[0].contains("page=2"), "expected page=2 on Shikimori: {}", shiki[0]);
+    assert!(shiki[0].contains("search=%D0%A0%D0%B5%20%D0%B7%D0%B5%D1%80%D0%BE"), "expected percent-encoded query: {}", shiki[0]);
+
+    let ani = ani_reqs.lock().unwrap();
+    assert_eq!(ani.len(), 1);
+    assert!(ani[0].contains("\"idMalIn\":[31240,39587]"), "expected idMalIn: {}", ani[0]);
+    assert!(ani[0].contains("\"page\":1"), "expected page:1 on AniList MAL resolution: {}", ani[0]);
+}
+
+#[tokio::test]
+async fn cyrillic_search_trips_breaker_to_shikimori_when_anilist_fails() {
+    let shiki_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shiki_addr = shiki_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = shiki_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"[{"id":52991,"name":"Sousou no Frieren","russian":"Провожающая в последний путь Фрирен","kind":"tv","score":"9.1","episodes":28,"aired_on":"2023-09-29"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ani_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ani_addr = ani_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = ani_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = "forbidden";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(format!("http://{ani_addr}").into_boxed_str());
+    cfg.shikimori_base = Some(format!("http://{shiki_addr}").into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    handle
+        .inner()
+        .db()
+        .bulk_replace_dataset(
+            &[(52991, "Провожающая в последний путь Фрирен")],
+            &[(52991, 154587)],
+            "v1",
+            None,
+        )
+        .unwrap();
+
+    let res = handle
+        .search(SearchFilter {
+            query: SmolStr::new_static("фрирен"),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            page: 1,
+            sort: CatalogSort::Popularity,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.cards.len(), 1);
+    assert_eq!(
+        res.cards.russian_titles[0].as_deref(),
+        Some("Провожающая в последний путь Фрирен")
+    );
+    assert!(handle.net_health().anilist_blocked);
+    assert_eq!(handle.net_health().active_source, CatalogSource::Shikimori);
+}
+
+#[tokio::test]
+async fn anilist_detail_enriches_full_franchise_with_high_res_covers() {
+    let dir = tempdir().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if req.starts_with("GET /api/animes/100/franchise") {
+                r#"{
+                  "nodes": [
+                    {"id": 100, "name": "Сезон 1", "year": 2020, "date": 1},
+                    {"id": 200, "name": "Сезон 2", "year": 2021, "date": 2},
+                    {"id": 300, "name": "Сезон 3", "year": 2022, "date": 3},
+                    {"id": 400, "name": "Сезон 4", "year": 2023, "date": 4}
+                  ],
+                  "links": [
+                    {"source_id": 100, "target_id": 200, "relation": "sequel"},
+                    {"source_id": 200, "target_id": 300, "relation": "sequel"},
+                    {"source_id": 300, "target_id": 400, "relation": "sequel"}
+                  ]
+                }"#
+            } else if req.starts_with("GET /api/animes/100/related") {
+                "[]"
+            } else if req.starts_with("GET /api/animes/100") {
+                r#"{"id":100,"name":"Show S1","russian":"Шоу 1","kind":"tv","score":"8.5","episodes":12,"aired_on":"2020-01-01","description":"Русское описание.","genres":[],"studios":[],"screenshots":[]}"#
+            } else if req.contains("idMalIn") {
+                r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[
+                  {"id":1030,"idMal":300,"title":{"romaji":"Show S3","english":"Show S3","native":null},"coverImage":{"medium":"https://s4.anilist.co/m3.jpg","large":"https://s4.anilist.co/l3.jpg","extraLarge":"https://s4.anilist.co/xl3.jpg"},"genres":[],"episodes":12,"seasonYear":2022,"averageScore":84,"format":"TV"},
+                  {"id":1040,"idMal":400,"title":{"romaji":"Show S4","english":"Show S4","native":null},"coverImage":{"medium":"https://s4.anilist.co/m4.jpg","large":"https://s4.anilist.co/l4.jpg","extraLarge":"https://s4.anilist.co/xl4.jpg"},"genres":[],"episodes":12,"seasonYear":2023,"averageScore":86,"format":"TV"}
+                ]}}}"#
+            } else {
+                r#"{"data":{"Media":{"id":1010,"idMal":100,"title":{"romaji":"Show S1","english":"Show S1","native":null},"coverImage":{"medium":"https://s4.anilist.co/m1.jpg","large":"https://s4.anilist.co/l1.jpg","extraLarge":"https://s4.anilist.co/xl1.jpg"},"genres":["Action"],"episodes":12,"seasonYear":2020,"averageScore":85,"format":"TV","bannerImage":null,"description":"English synopsis","studios":{"nodes":[]},"tags":[],"duration":24,"season":"WINTER","isAdult":false,"relations":{"edges":[{"relationType":"SEQUEL","node":{"id":1020,"idMal":200,"type":"ANIME","title":{"romaji":"Show S2","english":"Show S2","native":null},"coverImage":{"medium":"https://s4.anilist.co/m2.jpg","large":"https://s4.anilist.co/l2.jpg","extraLarge":"https://s4.anilist.co/xl2.jpg"}}}]}}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    let base = format!("http://{addr}");
+    cfg.anilist_endpoint = Some(base.clone().into_boxed_str());
+    cfg.shikimori_base = Some(base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let id = MediaId::try_from(1010u32).unwrap();
+    let mut rx = handle.subscribe();
+    let initial = handle.load_detail(id).await.unwrap();
+    assert_eq!(initial.related.len(), 1);
+    assert_eq!(initial.related[0].id.get(), 1020);
+    assert_eq!(
+        initial.related[0].cover_url.as_ref().map(|u| u.as_str()),
+        Some("https://s4.anilist.co/xl2.jpg")
+    );
+
+    let mut enriched = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(CoreEvent::MediaLoaded(detail)) =
+            recv_event_timeout(&mut rx, Duration::from_millis(200)).await
+        {
+            if detail.related.len() == 3 {
+                enriched = Some(detail);
+                break;
+            }
+        }
+    }
+    let enriched = enriched.expect("expected MediaLoaded with full franchise");
+    let ids: Vec<u32> = enriched.related.iter().map(|r| r.id.get()).collect();
+    assert_eq!(ids, vec![1020, 1030, 1040]);
+    assert_eq!(
+        enriched.related[1].cover_url.as_ref().map(|u| u.as_str()),
+        Some("https://s4.anilist.co/xl3.jpg")
+    );
+    assert_eq!(
+        enriched.related[1].russian_title.as_deref(),
+        Some("Сезон 3")
+    );
+    assert_eq!(
+        enriched.related[2].russian_title.as_deref(),
+        Some("Сезон 4")
+    );
+
+    // Subsequent load_detail preserves all discovered franchise items.
+    let reloaded = handle.load_detail(id).await.unwrap();
+    assert_eq!(reloaded.related.len(), 3);
+}
+
+#[tokio::test]
+async fn magic_link_shared_collection_resolves_and_imports_without_overwriting() {
+    let dir = tempdir().unwrap();
+    let anilist_body = r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[
+      {"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/m1.jpg","large":"https://s4.anilist.co/l1.jpg","extraLarge":"https://s4.anilist.co/xl1.jpg"},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"},
+      {"id":21355,"idMal":31240,"title":{"romaji":"Re:Zero","english":"Re:Zero","native":null},"coverImage":{"medium":"https://s4.anilist.co/m2.jpg","large":"https://s4.anilist.co/l2.jpg","extraLarge":"https://s4.anilist.co/xl2.jpg"},"genres":["Drama"],"episodes":25,"seasonYear":2016,"averageScore":82,"format":"TV"}
+    ]}}}"#;
+    let anilist_url = spawn_http_json_mock(anilist_body, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(anilist_url.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    // Seed sender's collection
+    let id1 = MediaId::try_from(154587u32).unwrap();
+    let id2 = MediaId::try_from(21355u32).unwrap();
+    handle
+        .upsert_collection(&CollectionEntry {
+            media_id: id1,
+            mal_id: Some(aniwatch_types::MalId::try_from(52991u32).unwrap()),
+            status: WatchStatus::Completed,
+            progress: 28,
+            score: None,
+            updated_at_ms: 1000,
+        })
+        .unwrap();
+    handle
+        .upsert_collection(&CollectionEntry {
+            media_id: id2,
+            mal_id: Some(aniwatch_types::MalId::try_from(31240u32).unwrap()),
+            status: WatchStatus::Watching,
+            progress: 12,
+            score: None,
+            updated_at_ms: 2000,
+        })
+        .unwrap();
+
+    let link = handle
+        .build_collection_magic_link("Топ-2", None)
+        .unwrap();
+    let parsed = crate::parse_magic_link(&link).unwrap();
+    let aniwatch_types::MagicLink::Collection(payload) = parsed else {
+        panic!("expected collection link");
+    };
+
+    // Receiver has id1 already with different progress (5), should NOT be overwritten.
+    let recv_dir = tempdir().unwrap();
+    let mut recv_cfg = CoreConfig::in_memory(recv_dir.path().to_path_buf());
+    recv_cfg.anilist_endpoint = cfg.anilist_endpoint.clone();
+    recv_cfg.https_only = false;
+    let recv = CoreHandle::new(&recv_cfg).unwrap();
+    recv.upsert_collection(&CollectionEntry {
+        media_id: id1,
+        mal_id: Some(aniwatch_types::MalId::try_from(52991u32).unwrap()),
+        status: WatchStatus::Watching,
+        progress: 5,
+        score: None,
+        updated_at_ms: 500,
+    })
+    .unwrap();
+
+    let snap = recv.resolve_shared_collection(&link, payload).await.unwrap();
+    assert_eq!(snap.title.as_str(), "Топ-2");
+    assert_eq!(snap.items.len(), 2);
+    assert!(snap.items.iter().all(|i| i.card.is_some()));
+
+    let entries: Vec<_> = snap.items.iter().map(|i| i.entry.clone()).collect();
+    let added = recv.import_shared_collection(&entries, false).unwrap();
+    assert_eq!(added, 1);
+
+    let list = recv.list_collection().unwrap();
+    assert_eq!(list.len(), 2);
+    let existing = list.iter().find(|e| e.media_id == id1).unwrap();
+    assert_eq!(existing.progress, 5);
+    assert_eq!(existing.status, WatchStatus::Watching);
+    let new_item = list.iter().find(|e| e.media_id == id2).unwrap();
+    assert_eq!(new_item.progress, 12);
+}

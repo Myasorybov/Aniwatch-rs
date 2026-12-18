@@ -1,11 +1,12 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
     CatalogSort, EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId, MediaSeason,
-    SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
+    RelatedMedia, SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot,
     ShikimoriComment,
 };
 use bytes::Bytes;
@@ -509,15 +510,69 @@ impl ShikimoriClient {
         })
     }
 
-    /// Fetches full media details by Shikimori/MAL ID.
+    /// Fetches full media details (and best-effort related anime) by Shikimori/MAL ID.
     pub async fn fetch_media_detail(
         &self,
         mal_id: MalId,
         cancel: &CancellationToken,
     ) -> Result<MediaDetail, NetError> {
         let path = format!("/api/animes/{}", mal_id.get());
+        let (detail_res, related_res) = tokio::join!(
+            self.get_json(&path, cancel),
+            self.fetch_related_anime(mal_id, cancel),
+        );
+        let (origin, bytes) = detail_res?;
+        let mut detail = decode_shiki_detail(&bytes, &origin)?;
+        if let Ok(related) = related_res {
+            detail.related = related;
+        }
+        Ok(detail)
+    }
+
+    /// Fetches direct related anime entries from `/api/animes/:id/related`.
+    pub async fn fetch_related_anime(
+        &self,
+        mal_id: MalId,
+        cancel: &CancellationToken,
+    ) -> Result<Box<[RelatedMedia]>, NetError> {
+        let path = format!("/api/animes/{}/related", mal_id.get());
         let (origin, bytes) = self.get_json(&path, cancel).await?;
-        decode_shiki_detail(&bytes, &origin)
+        decode_shiki_related(&bytes, &origin, mal_id)
+    }
+
+    /// Fetches franchise graph nodes from `/api/animes/:id/franchise`, ordered by BFS distance and date.
+    pub async fn fetch_franchise_nodes(
+        &self,
+        mal_id: MalId,
+        max_items: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ShikimoriFranchiseNode>, NetError> {
+        let path = format!("/api/animes/{}/franchise", mal_id.get());
+        let (_, bytes) = self.get_json(&path, cancel).await?;
+        decode_shiki_franchise(&bytes, mal_id, max_items)
+    }
+
+    /// Fetches Shikimori anime cards for a batch of MAL IDs via `/api/animes?ids=...`.
+    pub async fn fetch_cards_by_ids(
+        &self,
+        mal_ids: &[MalId],
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<MediaCardTable, NetError> {
+        if mal_ids.is_empty() {
+            return Ok(MediaCardTable::new());
+        }
+        let limit = mal_ids.len().clamp(1, 50);
+        let ids_csv: String = mal_ids
+            .iter()
+            .take(limit)
+            .map(|id| id.get().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let censored_flag = if censored { "true" } else { "false" };
+        let path = format!("/api/animes?ids={ids_csv}&limit={limit}&censored={censored_flag}");
+        let (origin, bytes) = self.get_json(&path, cancel).await?;
+        decode_shiki_cards_filtered(&bytes, &origin, false, limit)
     }
 
     /// Fetches airing calendar from `/api/calendar` into an [`AiringTable`].
@@ -652,6 +707,79 @@ struct RawShikiDetail<'a> {
     studios: Vec<RawShikiStudio<'a>>,
     #[serde(default, borrow)]
     screenshots: Vec<RawShikiScreenshot<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiRelatedItem<'a> {
+    #[serde(default, borrow)]
+    relation: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    anime: Option<RawShikiAnime<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiFranchise<'a> {
+    #[serde(default, borrow)]
+    nodes: Vec<RawShikiFranchiseNode<'a>>,
+    #[serde(default, borrow)]
+    links: Vec<RawShikiFranchiseLink<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiFranchiseNode<'a> {
+    id: u32,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    year: Option<u16>,
+    date: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawShikiFranchiseLink<'a> {
+    source_id: u32,
+    target_id: u32,
+    #[serde(default, borrow)]
+    relation: Option<Cow<'a, str>>,
+}
+
+/// Normalized node from Shikimori `/api/animes/:id/franchise`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShikimoriFranchiseNode {
+    pub mal_id: MalId,
+    pub russian_title: Option<SmolStr>,
+    pub relation: SmolStr,
+    pub year: Option<u16>,
+}
+
+fn normalize_shiki_relation(raw: Option<&str>) -> &'static str {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "FRANCHISE";
+    };
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "prequel" => "PREQUEL",
+        "sequel" => "SEQUEL",
+        "parent story" | "parent_story" | "full story" | "full_story" => "PARENT",
+        "side story" | "side_story" => "SIDE_STORY",
+        "alternative version"
+        | "alternative_version"
+        | "alternative setting"
+        | "alternative_setting"
+        | "alternative" => "ALTERNATIVE",
+        "spin-off" | "spin_off" | "spinoff" => "SPIN_OFF",
+        "summary" => "SUMMARY",
+        "character" => "CHARACTER",
+        "other" => "OTHER",
+        _ => "FRANCHISE",
+    }
+}
+
+const fn invert_shiki_relation(rel: &'static str) -> &'static str {
+    match rel.as_bytes() {
+        b"SEQUEL" => "PREQUEL",
+        b"PREQUEL" => "SEQUEL",
+        _ => rel,
+    }
 }
 
 #[derive(Deserialize)]
@@ -964,6 +1092,164 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         related: Box::new([]),
         characters: Box::new([]),
     })
+}
+
+/// Decodes a Shikimori `/api/animes/:id/related` JSON array into sorted [`RelatedMedia`] entries.
+pub fn decode_shiki_related(
+    json_bytes: &[u8],
+    origin: &str,
+    self_mal_id: MalId,
+) -> Result<Box<[RelatedMedia]>, NetError> {
+    let rows: Vec<RawShikiRelatedItem<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let mut seen = HashSet::with_capacity(rows.len() + 1);
+    if let Ok(self_id) = MediaId::try_from(self_mal_id.get()) {
+        seen.insert(self_id);
+    }
+    let mut items = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let Some(anime) = row.anime else {
+            continue;
+        };
+        if anime.id == self_mal_id.get() {
+            continue;
+        }
+        let Ok(id) = MediaId::try_from(anime.id) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let mal_id = MalId::try_from(anime.id).ok();
+        let title = anime
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled");
+        let russian_title = anime
+            .russian
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        let thumb_url = resolve_shiki_image(
+            origin,
+            anime
+                .image
+                .as_ref()
+                .and_then(|img| img.preview.as_deref().or(img.x96.as_deref())),
+        );
+        let cover_url = resolve_shiki_image(
+            origin,
+            anime
+                .image
+                .as_ref()
+                .and_then(|img| img.original.as_deref().or(img.preview.as_deref())),
+        );
+        let relation = SmolStr::new_static(normalize_shiki_relation(row.relation.as_deref()));
+
+        items.push(RelatedMedia {
+            id,
+            mal_id,
+            title: SmolStr::from(title),
+            russian_title,
+            relation,
+            thumb_url,
+            cover_url,
+        });
+    }
+
+    items.sort_by_key(|r| crate::anilist::relation_sort_rank(r.relation.as_str()));
+    Ok(items.into_boxed_slice())
+}
+
+/// Decodes a Shikimori `/api/animes/:id/franchise` graph into BFS-ordered [`ShikimoriFranchiseNode`]s.
+pub fn decode_shiki_franchise(
+    json_bytes: &[u8],
+    self_mal_id: MalId,
+    max_items: usize,
+) -> Result<Vec<ShikimoriFranchiseNode>, NetError> {
+    let raw: RawShikiFranchise<'_> = sonic_rs::from_slice(json_bytes)?;
+    if raw.nodes.is_empty() || max_items == 0 {
+        return Ok(Vec::new());
+    }
+
+    let root = self_mal_id.get();
+    let mut node_map: HashMap<u32, &RawShikiFranchiseNode<'_>> =
+        HashMap::with_capacity(raw.nodes.len());
+    for node in &raw.nodes {
+        node_map.entry(node.id).or_insert(node);
+    }
+
+    let mut adj: HashMap<u32, Vec<(u32, &'static str)>> = HashMap::new();
+    for link in &raw.links {
+        let rel = normalize_shiki_relation(link.relation.as_deref());
+        adj.entry(link.source_id)
+            .or_default()
+            .push((link.target_id, rel));
+        adj.entry(link.target_id)
+            .or_default()
+            .push((link.source_id, invert_shiki_relation(rel)));
+    }
+
+    let mut visited: HashMap<u32, (u8, &'static str)> = HashMap::with_capacity(raw.nodes.len());
+    let mut queue = VecDeque::new();
+    visited.insert(root, (0, "FRANCHISE"));
+    queue.push_back((root, 0u8));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        let Some(neighbors) = adj.get(&cur) else {
+            continue;
+        };
+        let next_depth = depth.saturating_add(1);
+        for &(nb, rel) in neighbors {
+            if !visited.contains_key(&nb) && node_map.contains_key(&nb) {
+                let assigned_rel = if next_depth == 1 { rel } else { "FRANCHISE" };
+                visited.insert(nb, (next_depth, assigned_rel));
+                queue.push_back((nb, next_depth));
+            }
+        }
+    }
+
+    let mut ranked: Vec<(u8, u16, i64, u32, &'static str)> =
+        Vec::with_capacity(node_map.len().saturating_sub(1));
+    for (&id, node) in &node_map {
+        if id == root {
+            continue;
+        }
+        let (depth, rel) = visited.get(&id).copied().unwrap_or((u8::MAX, "FRANCHISE"));
+        ranked.push((
+            depth,
+            node.year.unwrap_or(u16::MAX),
+            node.date.unwrap_or(i64::MAX),
+            id,
+            rel,
+        ));
+    }
+
+    ranked.sort_unstable_by_key(|&(depth, year, date, id, _)| (depth, year, date, id));
+    ranked.truncate(max_items);
+
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, _, _, id, rel) in ranked {
+        let Ok(mal_id) = MalId::try_from(id) else {
+            continue;
+        };
+        let node = node_map[&id];
+        let russian_title = node
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        out.push(ShikimoriFranchiseNode {
+            mal_id,
+            russian_title,
+            relation: SmolStr::new_static(rel),
+            year: node.year,
+        });
+    }
+    Ok(out)
 }
 
 /// Decodes a Shikimori `/api/calendar` JSON array into an [`AiringTable`].
@@ -1853,5 +2139,49 @@ mod tests {
         assert!(parse_shiki_score(Some("NaN")).is_none());
         assert!(parse_shiki_score(Some("inf")).is_none());
         assert!(parse_iso8601_unix_secs_test_only("2026-02-28T12:00:00+03:00").is_some());
+    }
+
+    #[test]
+    fn decodes_shiki_related_and_franchise_graph() {
+        let self_mal = MalId::try_from(10u32).unwrap();
+        let related_json = r#"[
+          {"relation":"Sequel","anime":{"id":20,"name":"Show S2","russian":"Шоу 2","image":{"original":"/system/animes/original/20.jpg","preview":"/system/animes/preview/20.jpg"}}},
+          {"relation":"Adaptation","anime":null},
+          {"relation":"Other","anime":{"id":10,"name":"Self","russian":"Я","image":{"original":"/system/animes/original/10.jpg"}}},
+          {"relation":"Prequel","anime":{"id":5,"name":"Show S0","russian":"Шоу 0","image":{"original":"/system/animes/original/5.jpg","preview":"/system/animes/preview/5.jpg"}}}
+        ]"#
+        .as_bytes();
+        let rel = decode_shiki_related(related_json, "https://shikimori.io", self_mal).unwrap();
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0].relation.as_str(), "PREQUEL");
+        assert_eq!(rel[0].russian_title.as_deref(), Some("Шоу 0"));
+        assert_eq!(
+            rel[0].cover_url.as_ref().map(SafeImageUrl::as_str),
+            Some("https://shikimori.io/system/animes/original/5.jpg")
+        );
+        assert_eq!(rel[1].relation.as_str(), "SEQUEL");
+
+        let franchise_json = r#"{
+          "nodes": [
+            {"id": 10, "name": "Сезон 1", "year": 2020, "date": 1},
+            {"id": 20, "name": "Сезон 2", "year": 2021, "date": 2},
+            {"id": 30, "name": "Сезон 3", "year": 2022, "date": 3},
+            {"id": 5, "name": "Приквел", "year": 2019, "date": 0}
+          ],
+          "links": [
+            {"source_id": 5, "target_id": 10, "relation": "sequel"},
+            {"source_id": 10, "target_id": 20, "relation": "sequel"},
+            {"source_id": 20, "target_id": 30, "relation": "sequel"}
+          ]
+        }"#
+        .as_bytes();
+        let nodes = decode_shiki_franchise(franchise_json, self_mal, 10).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].mal_id.get(), 5);
+        assert_eq!(nodes[0].relation.as_str(), "PREQUEL");
+        assert_eq!(nodes[1].mal_id.get(), 20);
+        assert_eq!(nodes[1].relation.as_str(), "SEQUEL");
+        assert_eq!(nodes[2].mal_id.get(), 30);
+        assert_eq!(nodes[2].relation.as_str(), "FRANCHISE");
     }
 }

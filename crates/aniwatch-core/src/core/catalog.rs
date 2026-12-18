@@ -1,13 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use aniwatch_net::{DatasetFetchResult, NetError};
+use aniwatch_net::{
+    relation_sort_rank, DatasetFetchResult, NetError, ShikimoriFranchiseNode,
+};
 use aniwatch_store::{SqliteStore, StoreError};
-use aniwatch_types::soa::AiringTable;
+use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
     CatalogSort, CatalogSource, HomeFeedPage, HomeSnapshot, ImageVariant, LoadPriority, MalId,
-    MediaDetail, MediaId, SearchFilter, SearchResults, ShelfSnapshot,
+    MediaDetail, MediaId, RelatedMedia, SearchFilter, SearchResults, ShelfSnapshot,
 };
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +23,8 @@ use super::{
 };
 
 const HOME_SHELF_PAGE_SIZE: u8 = 34;
+const LOCAL_RU_MATCH_CAP: usize = 200;
+const MAX_FRANCHISE_EXTRA_ITEMS: usize = 48;
 
 fn feed_swr_key(source: CatalogSource, censored: bool, page: u16) -> String {
     format!(
@@ -34,6 +38,82 @@ fn has_cyrillic(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
 }
 
+fn promote_exact_matches(cards: &mut MediaCardTable, exact_ids: &[MediaId]) {
+    if exact_ids.is_empty() || cards.len() <= 1 {
+        return;
+    }
+    let mut seen_non_exact = false;
+    let mut needs_reorder = false;
+    for &id in &cards.ids {
+        if exact_ids.contains(&id) {
+            if seen_non_exact {
+                needs_reorder = true;
+                break;
+            }
+        } else {
+            seen_non_exact = true;
+        }
+    }
+    if !needs_reorder {
+        return;
+    }
+
+    let mut reordered = MediaCardTable::with_capacity(cards.len());
+    for i in 0..cards.len() {
+        if exact_ids.contains(&cards.ids[i]) {
+            if let Some(card) = cards.to_card(i) {
+                reordered.push(card, cards.russian_titles[i].clone());
+            }
+        }
+    }
+    for i in 0..cards.len() {
+        if !exact_ids.contains(&cards.ids[i]) {
+            if let Some(card) = cards.to_card(i) {
+                reordered.push(card, cards.russian_titles[i].clone());
+            }
+        }
+    }
+    *cards = reordered;
+}
+
+fn reorder_and_enrich_from_shiki(
+    ani_cards: &MediaCardTable,
+    shiki_cards: &MediaCardTable,
+) -> MediaCardTable {
+    let mut shiki_index: HashMap<MalId, (usize, Option<&str>)> =
+        HashMap::with_capacity(shiki_cards.len());
+    for i in 0..shiki_cards.len() {
+        if let Some(mal_id) = shiki_cards.mal_ids[i] {
+            shiki_index
+                .entry(mal_id)
+                .or_insert((i, shiki_cards.russian_titles[i].as_deref()));
+        }
+    }
+
+    let mut order: Vec<usize> = (0..ani_cards.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let pos = ani_cards.mal_ids[i]
+            .and_then(|mal| shiki_index.get(&mal))
+            .map_or(usize::MAX, |&(pos, _)| pos);
+        (pos, i)
+    });
+
+    let mut out = MediaCardTable::with_capacity(ani_cards.len());
+    for i in order {
+        let Some(card) = ani_cards.to_card(i) else {
+            continue;
+        };
+        let ru = ani_cards.russian_titles[i].clone().or_else(|| {
+            ani_cards.mal_ids[i]
+                .and_then(|mal| shiki_index.get(&mal))
+                .and_then(|&(_, ru)| ru)
+                .map(SmolStr::from)
+        });
+        out.push(card, ru);
+    }
+    out
+}
+
 fn enrich_detail(
     db: &SqliteStore,
     id: MediaId,
@@ -45,7 +125,53 @@ fn enrich_detail(
     if detail.russian_title.is_none() {
         detail.russian_title = db.lookup_russian_title_by_anilist(id)?;
     }
+    db.enrich_related_with_russian_titles(&mut detail.related)?;
     Ok(())
+}
+
+fn merge_missing_related(
+    dst: &mut Box<[RelatedMedia]>,
+    extra: &[RelatedMedia],
+    self_id: MediaId,
+) -> bool {
+    if extra.is_empty() {
+        return false;
+    }
+    let mut seen_ids: HashSet<MediaId> = HashSet::with_capacity(dst.len() + extra.len() + 1);
+    let mut seen_mals: HashSet<MalId> = HashSet::with_capacity(dst.len() + extra.len());
+    seen_ids.insert(self_id);
+    for item in dst.iter() {
+        seen_ids.insert(item.id);
+        if let Some(m) = item.mal_id {
+            seen_mals.insert(m);
+        }
+    }
+
+    let mut merged: Vec<RelatedMedia> = Vec::new();
+    for item in extra {
+        if item.id == self_id || seen_ids.contains(&item.id) {
+            continue;
+        }
+        if let Some(m) = item.mal_id {
+            if seen_mals.contains(&m) {
+                continue;
+            }
+            seen_mals.insert(m);
+        }
+        seen_ids.insert(item.id);
+        if merged.is_empty() {
+            merged.reserve(dst.len() + extra.len());
+            merged.extend_from_slice(dst);
+        }
+        merged.push(item.clone());
+    }
+
+    if merged.is_empty() {
+        return false;
+    }
+    merged.sort_by_key(|r| relation_sort_rank(r.relation.as_str()));
+    *dst = merged.into_boxed_slice();
+    true
 }
 
 impl CoreHandle {
@@ -79,6 +205,14 @@ impl CoreHandle {
         cancel: &CancellationToken,
     ) -> Result<(SearchResults, CatalogSource), NetError> {
         let clients = self.0.clients();
+        if route.active == CatalogSource::AniList {
+            let trimmed = filter.query.trim();
+            if !trimmed.is_empty() && has_cyrillic(trimmed) {
+                return self
+                    .fetch_cyrillic_search_on_anilist(route, &clients, filter, cancel)
+                    .await;
+            }
+        }
         self.fetch_catalog(
             route,
             &clients,
@@ -86,6 +220,159 @@ impl CoreHandle {
             clients.shikimori.search(filter, 24, route.censored, cancel),
         )
         .await
+    }
+
+    async fn fetch_cyrillic_search_on_anilist(
+        &self,
+        route: CatalogRoute,
+        clients: &NetClients,
+        filter: &SearchFilter,
+        cancel: &CancellationToken,
+    ) -> Result<(SearchResults, CatalogSource), NetError> {
+        if cancel.is_cancelled() {
+            return Err(NetError::Cancelled);
+        }
+        let db = Arc::clone(&self.0.db);
+        let query_owned = filter.query.trim().to_owned();
+        let local = tokio::task::spawn_blocking(move || {
+            db.search_russian_titles(&query_owned, LOCAL_RU_MATCH_CAP)
+        })
+        .await
+        .map_err(|e| NetError::Transport(SmolStr::from(e.to_string())))?
+        .map_err(|e| NetError::Transport(SmolStr::from(e.to_string())))?;
+
+        let allow_shikimori = !(self.0.anilist_endpoint.is_some() && self.0.shikimori_base.is_none());
+        if allow_shikimori && (local.media_ids.is_empty() || local.total_matches > LOCAL_RU_MATCH_CAP)
+        {
+            match self
+                .search_via_shikimori_for_anilist(route, clients, filter, cancel)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(NetError::Cancelled) => return Err(NetError::Cancelled),
+                Err(err) => {
+                    if !local.media_ids.is_empty() {
+                        tracing::warn!(%err, "Shikimori Cyrillic search failed, falling back to local dataset matches");
+                    } else if local.dataset_non_empty {
+                        tracing::warn!(%err, "Shikimori Cyrillic search failed with non-empty local dataset");
+                        return Ok((
+                            SearchResults {
+                                query: filter.query.clone(),
+                                cards: MediaCardTable::new(),
+                                has_more: false,
+                                page: filter.page.max(1),
+                            },
+                            CatalogSource::AniList,
+                        ));
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if local.media_ids.is_empty() {
+            return Ok((
+                SearchResults {
+                    query: filter.query.clone(),
+                    cards: MediaCardTable::new(),
+                    has_more: false,
+                    page: filter.page.max(1),
+                },
+                CatalogSource::AniList,
+            ));
+        }
+
+        match clients
+            .anilist
+            .search_by_ids(filter, &local.media_ids, 24, route.censored, cancel)
+            .await
+        {
+            Ok(mut results) => {
+                if filter.page <= 1
+                    && filter.sort == CatalogSort::Popularity
+                    && !local.exact_ids.is_empty()
+                {
+                    promote_exact_matches(&mut results.cards, &local.exact_ids);
+                }
+                Ok((results, CatalogSource::AniList))
+            }
+            Err(err) if route.auto && err.is_blocking_or_transport() => {
+                tracing::warn!(%err, "AniList Cyrillic search failed, switching to Shikimori");
+                self.0.trip_anilist_breaker();
+                let value = clients
+                    .shikimori
+                    .search(filter, 24, route.censored, cancel)
+                    .await?;
+                self.remember_shiki_mirror(&clients.shikimori).await;
+                Ok((value, CatalogSource::Shikimori))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn search_via_shikimori_for_anilist(
+        &self,
+        route: CatalogRoute,
+        clients: &NetClients,
+        filter: &SearchFilter,
+        cancel: &CancellationToken,
+    ) -> Result<(SearchResults, CatalogSource), NetError> {
+        let shiki_res = clients
+            .shikimori
+            .search(filter, 24, route.censored, cancel)
+            .await?;
+        self.remember_shiki_mirror(&clients.shikimori).await;
+
+        if shiki_res.cards.is_empty() {
+            return Ok((
+                SearchResults {
+                    query: filter.query.clone(),
+                    cards: MediaCardTable::new(),
+                    has_more: false,
+                    page: filter.page.max(1),
+                },
+                CatalogSource::AniList,
+            ));
+        }
+
+        let mal_ids: Vec<MalId> = shiki_res
+            .cards
+            .mal_ids
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let season_only = if filter.year.is_none() {
+            filter.season
+        } else {
+            None
+        };
+
+        match clients
+            .anilist
+            .fetch_cards_by_mal_ids(&mal_ids, season_only, route.censored, cancel)
+            .await
+        {
+            Ok(ani_cards) => {
+                let cards = reorder_and_enrich_from_shiki(&ani_cards, &shiki_res.cards);
+                Ok((
+                    SearchResults {
+                        query: filter.query.clone(),
+                        cards,
+                        has_more: shiki_res.has_more,
+                        page: filter.page.max(1),
+                    },
+                    CatalogSource::AniList,
+                ))
+            }
+            Err(err) if route.auto && err.is_blocking_or_transport() => {
+                tracing::warn!(%err, "AniList MAL ID resolution failed, switching to Shikimori");
+                self.0.trip_anilist_breaker();
+                Ok((shiki_res, CatalogSource::Shikimori))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Local-first Home loader:
@@ -304,17 +591,21 @@ impl CoreHandle {
                 let db = Arc::clone(&self.0.db);
                 tokio::task::spawn_blocking(move || {
                     enrich_detail(&db, id, &mut detail)?;
-                    if prefer_russian && !has_cyrillic(&detail.description) {
-                        if let Some(prev) = db.get_media_detail(id)? {
-                            if has_cyrillic(&prev.description) {
-                                detail.description = prev.description;
-                            }
-                            if detail.shiki_score.is_none() && prev.shiki_score.is_some() {
-                                detail.shiki_score = prev.shiki_score;
-                            }
-                            if detail.russian_title.is_none() && prev.russian_title.is_some() {
-                                detail.russian_title = prev.russian_title;
-                            }
+                    if let Some(prev) = db.get_media_detail(id)? {
+                        if prefer_russian
+                            && !has_cyrillic(&detail.description)
+                            && has_cyrillic(&prev.description)
+                        {
+                            detail.description = prev.description;
+                        }
+                        if detail.shiki_score.is_none() && prev.shiki_score.is_some() {
+                            detail.shiki_score = prev.shiki_score;
+                        }
+                        if detail.russian_title.is_none() && prev.russian_title.is_some() {
+                            detail.russian_title = prev.russian_title;
+                        }
+                        if merge_missing_related(&mut detail.related, &prev.related, id) {
+                            db.enrich_related_with_russian_titles(&mut detail.related)?;
                         }
                     }
                     db.upsert_media_detail(&detail, now_ms)?;
@@ -339,15 +630,12 @@ impl CoreHandle {
             tokio::spawn(async move {
                 let _ = bg.load_themes(id, mal_id).await;
             });
-            let prefer_russian = self.0.settings.read().prefer_russian_titles;
-            if prefer_russian && !has_cyrillic(&detail.description) {
-                let bg = self.clone();
-                let detail_owned = detail.clone();
-                tokio::spawn(async move {
-                    bg.enrich_detail_from_shikimori(id, mal_id, detail_owned)
-                        .await;
-                });
-            }
+            let bg = self.clone();
+            let detail_owned = detail.clone();
+            tokio::spawn(async move {
+                bg.enrich_detail_from_shikimori(id, mal_id, detail_owned)
+                    .await;
+            });
         }
         self.0
             .emit(CoreEvent::MediaLoaded(Arc::new(detail.clone())));
@@ -369,41 +657,148 @@ impl CoreHandle {
             .execute(id, async {
                 let cancel = CancellationToken::new();
                 let clients = self.0.clients();
-                let Ok(Ok(shiki)) = tokio::time::timeout(
+                let prefer_russian = self.0.settings.read().prefer_russian_titles;
+                let route = self.0.catalog_route();
+                let need_shiki_meta = (prefer_russian && !has_cyrillic(&detail.description))
+                    || detail.shiki_score.is_none()
+                    || detail.russian_title.is_none();
+
+                let meta_fut = async {
+                    if need_shiki_meta {
+                        clients.shikimori.fetch_media_detail(mal_id, &cancel).await.ok()
+                    } else {
+                        None
+                    }
+                };
+                let franchise_fut = async {
+                    clients
+                        .shikimori
+                        .fetch_franchise_nodes(mal_id, MAX_FRANCHISE_EXTRA_ITEMS, &cancel)
+                        .await
+                        .ok()
+                };
+
+                let Ok((shiki_meta, franchise_nodes)) = tokio::time::timeout(
                     std::time::Duration::from_secs(8),
-                    clients.shikimori.fetch_media_detail(mal_id, &cancel),
+                    async { tokio::join!(meta_fut, franchise_fut) },
                 )
                 .await
                 else {
                     return Ok(());
                 };
-                self.remember_shiki_mirror(&clients.shikimori).await;
+                if shiki_meta.is_some() || franchise_nodes.is_some() {
+                    self.remember_shiki_mirror(&clients.shikimori).await;
+                }
 
                 let mut changed = false;
-                if !shiki.description.trim().is_empty()
-                    && has_cyrillic(&shiki.description)
-                    && !has_cyrillic(&detail.description)
-                {
-                    detail.description = shiki.description;
-                    changed = true;
+                if let Some(shiki) = shiki_meta {
+                    if !shiki.description.trim().is_empty()
+                        && has_cyrillic(&shiki.description)
+                        && !has_cyrillic(&detail.description)
+                    {
+                        detail.description = shiki.description;
+                        changed = true;
+                    }
+                    if detail.russian_title.is_none() && shiki.russian_title.is_some() {
+                        detail.russian_title = shiki.russian_title;
+                        changed = true;
+                    }
+                    if detail.shiki_score.is_none() && shiki.shiki_score.is_some() {
+                        detail.shiki_score = shiki.shiki_score;
+                        changed = true;
+                    }
+                    if route.active == CatalogSource::Shikimori
+                        && merge_missing_related(&mut detail.related, &shiki.related, id)
+                    {
+                        changed = true;
+                    }
                 }
-                if detail.russian_title.is_none() && shiki.russian_title.is_some() {
-                    detail.russian_title = shiki.russian_title;
-                    changed = true;
-                }
-                if detail.shiki_score.is_none() && shiki.shiki_score.is_some() {
-                    detail.shiki_score = shiki.shiki_score;
-                    changed = true;
+
+                if let Some(nodes) = franchise_nodes {
+                    let mut existing_mals: HashSet<MalId> = detail
+                        .related
+                        .iter()
+                        .filter_map(|r| r.mal_id)
+                        .collect();
+                    existing_mals.insert(mal_id);
+
+                    let missing_nodes: Vec<ShikimoriFranchiseNode> = nodes
+                        .into_iter()
+                        .filter(|n| !existing_mals.contains(&n.mal_id))
+                        .take(MAX_FRANCHISE_EXTRA_ITEMS)
+                        .collect();
+
+                    if !missing_nodes.is_empty() {
+                        let node_by_mal: HashMap<MalId, &ShikimoriFranchiseNode> = missing_nodes
+                            .iter()
+                            .map(|n| (n.mal_id, n))
+                            .collect();
+                        let missing_mals: Vec<MalId> =
+                            missing_nodes.iter().map(|n| n.mal_id).collect();
+
+                        let cards_res = if route.active == CatalogSource::AniList {
+                            clients
+                                .anilist
+                                .fetch_cards_by_mal_ids(&missing_mals, None, route.censored, &cancel)
+                                .await
+                        } else {
+                            clients
+                                .shikimori
+                                .fetch_cards_by_ids(&missing_mals, route.censored, &cancel)
+                                .await
+                        };
+
+                        if let Ok(cards) = cards_res {
+                            let mut card_by_mal: HashMap<MalId, usize> =
+                                HashMap::with_capacity(cards.len());
+                            for i in 0..cards.len() {
+                                if let Some(m) = cards.mal_ids[i] {
+                                    card_by_mal.entry(m).or_insert(i);
+                                }
+                            }
+                            let mut extra: Vec<RelatedMedia> =
+                                Vec::with_capacity(missing_mals.len());
+                            for m in &missing_mals {
+                                let Some(&idx) = card_by_mal.get(m) else {
+                                    continue;
+                                };
+                                let Some(node) = node_by_mal.get(m) else {
+                                    continue;
+                                };
+                                let russian_title = cards.russian_titles[idx].clone().or_else(|| {
+                                    node.russian_title
+                                        .clone()
+                                        .filter(|t| has_cyrillic(t.as_str()))
+                                });
+                                extra.push(RelatedMedia {
+                                    id: cards.ids[idx],
+                                    mal_id: Some(*m),
+                                    title: cards.titles[idx].clone(),
+                                    russian_title,
+                                    relation: node.relation.clone(),
+                                    thumb_url: cards.thumb_urls[idx].clone(),
+                                    cover_url: cards.cover_urls[idx].clone(),
+                                });
+                            }
+                            if merge_missing_related(&mut detail.related, &extra, id) {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
 
                 if changed {
                     let db = Arc::clone(&self.0.db);
                     let updated = detail.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db.upsert_media_detail(&updated, now_unix_ms())
+                    let enriched = tokio::task::spawn_blocking(move || {
+                        let mut d = updated;
+                        let _ = enrich_detail(&db, id, &mut d);
+                        let _ = db.upsert_media_detail(&d, now_unix_ms());
+                        d
                     })
-                    .await;
-                    self.0.emit(CoreEvent::MediaLoaded(Arc::new(detail)));
+                    .await
+                    .unwrap_or(detail);
+                    self.0.emit(CoreEvent::MediaLoaded(Arc::new(enriched)));
                 }
                 Ok::<(), NetError>(())
             })

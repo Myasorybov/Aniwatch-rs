@@ -12,7 +12,7 @@ use crate::vault::TokenVault;
 mod blobs;
 mod collection;
 mod dataset;
-pub use dataset::DatasetStats;
+pub use dataset::{DatasetStats, RussianTitleMatches};
 mod downloads;
 mod history;
 mod media;

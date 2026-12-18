@@ -7,10 +7,11 @@ use aniwatch_types::video::{
 use aniwatch_types::{
     AccountProfile, AccountSyncSummary, AppSettings, AuthStatus, CatalogSort, CatalogSource,
     DownloadEpisodeRequest, DownloadStatus, DownloadedEpisode, EpisodeNumber,
-    HomeFeedPage, HomeSnapshot, ImageVariant, LoadPriority, MalId, MediaDetail, MediaFormat,
-    MediaId, MediaSeason, NetHealth, OAuthProvider, PlayerUpscaleMode, ProxyDiagnostics,
-    SafeImageUrl, SearchFilter, SearchResults, ShelfKind, ShelfSnapshot, ShikimoriCommentsPage,
-    ThemeSkin, ValidationError, ViewportRange, WatchStatus,
+    HomeFeedPage, HomeSnapshot, ImageVariant, LoadPriority, MagicLink, MalId, MediaDetail,
+    MediaFormat, MediaId, MediaSeason, NetHealth, OAuthProvider, PlayerUpscaleMode,
+    ProxyDiagnostics, SafeImageUrl, SearchFilter, SearchResults, SharedCollectionEntry,
+    SharedCollectionItem, SharedCollectionSnapshot, ShelfKind, ShelfSnapshot,
+    ShikimoriCommentsPage, ThemeSkin, ValidationError, ViewportRange, WatchStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -575,8 +576,10 @@ pub struct FfiRelatedMedia {
     pub id: u32,
     pub mal_id: Option<u32>,
     pub title: String,
+    pub russian_title: Option<String>,
     pub relation_type: String,
     pub thumb_url: Option<String>,
+    pub cover_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -643,8 +646,10 @@ impl From<&MediaDetail> for FfiMediaDetail {
                     id: r.id.get(),
                     mal_id: r.mal_id.map(|m| m.get()),
                     title: r.title.to_string(),
+                    russian_title: r.russian_title.as_ref().map(ToString::to_string),
                     relation_type: r.relation.to_string(),
                     thumb_url: r.thumb_url.as_ref().map(|u| u.as_str().to_owned()),
+                    cover_url: r.cover_url.as_ref().map(|u| u.as_str().to_owned()),
                 })
                 .collect(),
             characters: d
@@ -1349,10 +1354,121 @@ pub enum FfiEvent {
         media_id: u32,
         message: String,
     },
+    SharedCollectionLoaded {
+        snapshot: FfiSharedCollectionSnapshot,
+    },
     ProxyDiagnostics {
         probes: Vec<FfiServiceProbe>,
     },
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSharedCollectionEntry {
+    pub media_id: u32,
+    pub mal_id: Option<u32>,
+    pub status: FfiWatchStatus,
+    pub progress: u16,
+    pub score: Option<u8>,
+}
+
+impl From<&SharedCollectionEntry> for FfiSharedCollectionEntry {
+    fn from(e: &SharedCollectionEntry) -> Self {
+        Self {
+            media_id: e.media_id.get(),
+            mal_id: e.mal_id.map(MalId::get),
+            status: e.status.into(),
+            progress: e.progress,
+            score: e.score.map(aniwatch_types::Score100::get),
+        }
+    }
+}
+
+impl TryFrom<FfiSharedCollectionEntry> for SharedCollectionEntry {
+    type Error = ValidationError;
+
+    fn try_from(e: FfiSharedCollectionEntry) -> Result<Self, Self::Error> {
+        Ok(Self {
+            media_id: MediaId::try_from(e.media_id)?,
+            mal_id: e.mal_id.map(MalId::try_from).transpose()?,
+            status: e.status.into(),
+            progress: e.progress,
+            score: e.score.map(aniwatch_types::Score100::try_from).transpose()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSharedCollectionItem {
+    pub entry: FfiSharedCollectionEntry,
+    pub card: Option<FfiMediaCard>,
+}
+
+impl From<&SharedCollectionItem> for FfiSharedCollectionItem {
+    fn from(i: &SharedCollectionItem) -> Self {
+        let card = i.card.as_ref().map(|c| FfiMediaCard {
+            id: c.id.get(),
+            mal_id: c.mal_id.map(MalId::get),
+            title: c.title.to_string(),
+            russian_title: i.russian_title.as_ref().map(ToString::to_string),
+            thumb_url: c.thumb_url.as_ref().map(|u| u.as_str().to_owned()),
+            cover_url: c.cover_url.as_ref().map(|u| u.as_str().to_owned()),
+            episodes: c.episodes,
+            year: c.year,
+            score: c.score.map(aniwatch_types::Score100::get),
+            format: c.format.into(),
+            watch_status: c.watch_status.map(Into::into),
+            genres: c.genres.iter().map(|g| g.as_ref().to_owned()).collect(),
+        });
+        Self {
+            entry: (&i.entry).into(),
+            card,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSharedCollectionSnapshot {
+    pub title: String,
+    pub source_url: String,
+    pub items: Vec<FfiSharedCollectionItem>,
+}
+
+impl From<&SharedCollectionSnapshot> for FfiSharedCollectionSnapshot {
+    fn from(s: &SharedCollectionSnapshot) -> Self {
+        Self {
+            title: s.title.to_string(),
+            source_url: s.source_url.to_string(),
+            items: s.items.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMagicLink {
+    Anime {
+        media_id: u32,
+        mal_id: Option<u32>,
+    },
+    Collection {
+        title: String,
+        entries: Vec<FfiSharedCollectionEntry>,
+    },
+}
+
+impl From<MagicLink> for FfiMagicLink {
+    fn from(link: MagicLink) -> Self {
+        match link {
+            MagicLink::Anime { media_id, mal_id } => Self::Anime {
+                media_id: media_id.get(),
+                mal_id: mal_id.map(MalId::get),
+            },
+            MagicLink::Collection(payload) => Self::Collection {
+                title: payload.title.to_string(),
+                entries: payload.entries.iter().map(Into::into).collect(),
+            },
+        }
+    }
 }

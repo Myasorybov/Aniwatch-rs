@@ -665,3 +665,131 @@ fn get_collection_entry_and_prune_expired_swr() {
         CacheLookup::Fresh(2)
     );
 }
+
+#[test]
+fn search_russian_titles_handles_cyrillic_yo_punctuation_and_ranking() {
+    let store = SqliteStore::open_in_memory().unwrap();
+
+    // Empty database
+    let empty = store.search_russian_titles("фрирен", 20).unwrap();
+    assert!(!empty.dataset_non_empty);
+    assert!(empty.media_ids.is_empty());
+    assert!(empty.exact_ids.is_empty());
+    assert_eq!(empty.total_matches, 0);
+
+    let titles = [
+        (52991, "Провожающая в последний путь Фрирен"),
+        (34572, "Чёрный клевер"),
+        (38000, "Клинок, рассекающий демонов"),
+        (44511, "Человек-бензопила"),
+        (31240, "Re:Zero. Жизнь с нуля в альтернативном мире"),
+        (19, "Монстр"),
+        (90001, "Монстр за соседней партой"),
+        (90002, "Мой карманный монстр"),
+    ];
+    let mal_map = [
+        (52991, 154587),
+        (34572, 97940),
+        (38000, 101922),
+        (44511, 127230),
+        (31240, 21355),
+        (19, 19),
+        (90001, 200019),
+        (90002, 300019),
+    ];
+    store
+        .bulk_replace_dataset(&titles, &mal_map, "v1", None)
+        .unwrap();
+
+    // Case-insensitive Cyrillic word match
+    let frieren = store.search_russian_titles("ФРИРЕН", 20).unwrap();
+    assert!(frieren.dataset_non_empty);
+    assert_eq!(frieren.media_ids, vec![MediaId::try_from(154587u32).unwrap()]);
+    assert!(frieren.exact_ids.is_empty());
+
+    // ё -> е normalization
+    let clover = store.search_russian_titles("черный клевер", 20).unwrap();
+    assert_eq!(clover.media_ids, vec![MediaId::try_from(97940u32).unwrap()]);
+    assert_eq!(clover.exact_ids, vec![MediaId::try_from(97940u32).unwrap()]);
+
+    // Punctuation stripping (comma, hyphen)
+    let kimetsu = store
+        .search_russian_titles("клинок рассекающий демонов", 20)
+        .unwrap();
+    assert_eq!(kimetsu.media_ids, vec![MediaId::try_from(101922u32).unwrap()]);
+    let csm = store.search_russian_titles("человек бензопила", 20).unwrap();
+    assert_eq!(csm.media_ids, vec![MediaId::try_from(127230u32).unwrap()]);
+
+    // Mixed Latin + Cyrillic / out-of-order tokens
+    let rezero = store.search_russian_titles("re zero жизнь", 20).unwrap();
+    assert_eq!(rezero.media_ids, vec![MediaId::try_from(21355u32).unwrap()]);
+
+    // Exact match ranked ahead of prefix and word-boundary matches
+    let monster = store.search_russian_titles("монстр", 20).unwrap();
+    assert_eq!(monster.total_matches, 3);
+    assert_eq!(
+        monster.exact_ids,
+        vec![MediaId::try_from(19u32).unwrap()]
+    );
+    assert_eq!(
+        monster.media_ids,
+        vec![
+            MediaId::try_from(19u32).unwrap(),
+            MediaId::try_from(200019u32).unwrap(),
+            MediaId::try_from(300019u32).unwrap(),
+        ]
+    );
+
+    // Punctuation-only query returns empty with dataset_non_empty == true
+    let punct = store.search_russian_titles("!!! — ...", 20).unwrap();
+    assert!(punct.dataset_non_empty);
+    assert!(punct.media_ids.is_empty());
+    assert_eq!(punct.total_matches, 0);
+}
+
+#[test]
+fn enrich_related_with_russian_titles_fills_missing_mal_and_russian() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .bulk_replace_dataset(
+            &[
+                (52991, "Провожающая в последний путь Фрирен"),
+                (31240, "Re:Zero. Жизнь с нуля"),
+            ],
+            &[(52991, 154587), (31240, 21355)],
+            "v1",
+            None,
+        )
+        .unwrap();
+
+    let mut related = vec![
+        aniwatch_types::RelatedMedia {
+            id: MediaId::try_from(154587u32).unwrap(),
+            mal_id: None,
+            title: "Frieren".into(),
+            russian_title: None,
+            relation: "SEQUEL".into(),
+            thumb_url: None,
+            cover_url: None,
+        },
+        aniwatch_types::RelatedMedia {
+            id: MediaId::try_from(21355u32).unwrap(),
+            mal_id: Some(MalId::try_from(31240u32).unwrap()),
+            title: "Re:Zero".into(),
+            russian_title: Some("Уже есть".into()),
+            relation: "PREQUEL".into(),
+            thumb_url: None,
+            cover_url: None,
+        },
+    ];
+    store
+        .enrich_related_with_russian_titles(&mut related)
+        .unwrap();
+
+    assert_eq!(related[0].mal_id, Some(MalId::try_from(52991u32).unwrap()));
+    assert_eq!(
+        related[0].russian_title.as_deref(),
+        Some("Провожающая в последний путь Фрирен")
+    );
+    assert_eq!(related[1].russian_title.as_deref(), Some("Уже есть"));
+}
