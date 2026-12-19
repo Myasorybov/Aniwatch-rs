@@ -248,6 +248,18 @@ class MainActivity : ComponentActivity() {
                                             }
                                         },
                                         onOpenMagicLink = viewModel::openMagicLink,
+                                        onContinueHistory = { entry, title ->
+                                            viewModel.resumeHistoryEpisode(entry, title)
+                                            if (currentRoute != ROUTE_DETAIL) {
+                                                navController.navigate(ROUTE_DETAIL)
+                                            }
+                                        },
+                                        onDeleteHistoryItem = viewModel::deleteWatchHistoryItem,
+                                        onClearHistory = viewModel::clearWatchHistory,
+                                        onBatchSetStatus = viewModel::batchSetWatchStatus,
+                                        onBatchDelete = viewModel::batchDeleteCollection,
+                                        onSetMediaTags = viewModel::setMediaTags,
+                                        onRefreshInsights = viewModel::refreshInsights,
                                     )
                                 }
                                 composable(AppTab.Calendar.route) {
@@ -271,6 +283,13 @@ class MainActivity : ComponentActivity() {
                                         onConnectShikimori = viewModel::connectShikimori,
                                         onSyncAccount = viewModel::syncAccount,
                                         onDisconnectAccount = viewModel::disconnectAccount,
+                                        onToggleAutoSkipEnding = viewModel::setAutoSkipEnding,
+                                        onToggleAutoNextOnEnding = viewModel::setAutoNextOnEnding,
+                                        onSetSourcePriority = viewModel::setSourcePriority,
+                                        onToggleAutoFallback = viewModel::setAutoFallbackSource,
+                                        onToggleAiringNotifications = viewModel::setAiringNotifications,
+                                        onToggleHideFillers = viewModel::setHideFillersDefault,
+                                        onFlushPendingSync = viewModel::flushPendingSync,
                                     )
                                 }
                                 composable(ROUTE_DETAIL) {
@@ -285,12 +304,14 @@ class MainActivity : ComponentActivity() {
                                             navigateTab(AppTab.Catalog)
                                         },
                                         onOpenStudio = { studio ->
-                                            viewModel.setSearchQuery(studio, immediate = true)
+                                            viewModel.applyQuickCatalogStudio(studio)
                                             navController.popBackStack(AppTab.Home.route, false)
                                             navigateTab(AppTab.Catalog)
                                         },
                                         onSetStatus = viewModel::setWatchStatus,
                                         onDeleteCollection = viewModel::deleteCollection,
+                                        onSetScore = viewModel::setMediaScore,
+                                        onToggleEpisodeWatched = viewModel::markEpisodeWatched,
                                         onSelectTranslation = viewModel::selectTranslation,
                                         onChangePreferredQuality = { q ->
                                             val qNum: UShort = when (q) {
@@ -360,6 +381,8 @@ class MainActivity : ComponentActivity() {
                             minimized = state.playbackMinimized,
                             inPictureInPicture = inPictureInPicture,
                             autoSkipOpening = state.settings.autoSkipOpening,
+                            autoSkipEnding = state.autoSkipEnding,
+                            autoNextOnEnding = state.autoNextOnEnding,
                             autoNextEpisode = state.settings.autoNextEpisode,
                             upscaleMode = state.settings.playerUpscale,
                             controller = playerController,
@@ -371,6 +394,11 @@ class MainActivity : ComponentActivity() {
                             onUpdateHud = viewModel::updatePlaybackHud,
                             onSavePosition = viewModel::saveWatchPosition,
                             onSwitchEpisode = viewModel::switchPlaybackEpisode,
+                            preferRussianTitles = state.settings.preferRussianTitles,
+                            onOpenRelated = { id, malId, title ->
+                                viewModel.closePlayback()
+                                openDetail(id, malId, title)
+                            },
                             onEnterPictureInPicture = { enterPlayerPip() },
                             onMinimize = viewModel::minimizePlayback,
                             onClose = viewModel::closePlayback,

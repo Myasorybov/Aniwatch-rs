@@ -553,6 +553,7 @@ pub struct FfiSearchFilter {
     pub season: Option<FfiMediaSeason>,
     pub year: Option<u16>,
     pub genres: Vec<String>,
+    pub studio: Option<String>,
     pub sort: FfiCatalogSort,
     pub page: u16,
 }
@@ -565,6 +566,12 @@ impl From<FfiSearchFilter> for SearchFilter {
             season: f.season.map(Into::into),
             year: f.year,
             genres: f.genres.into_iter().map(Into::into).collect(),
+            studio: f
+                .studio
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.into())
+                }),
             page: f.page.max(1),
             sort: f.sort.into(),
         }
@@ -1357,6 +1364,24 @@ pub enum FfiEvent {
     SharedCollectionLoaded {
         snapshot: FfiSharedCollectionSnapshot,
     },
+    SkipTimesLoaded {
+        media_id: u32,
+        episode: u16,
+        skips: FfiEpisodeSkipTimes,
+    },
+    EpisodeFlagsLoaded {
+        media_id: u32,
+        flags: Vec<FfiEpisodeFlags>,
+    },
+    RecommendationsLoaded {
+        cards: Vec<FfiMediaCard>,
+    },
+    LibraryInsightsLoaded {
+        insights: FfiLibraryInsights,
+    },
+    PendingSyncCountChanged {
+        count: u32,
+    },
     ProxyDiagnostics {
         probes: Vec<FfiServiceProbe>,
     },
@@ -1427,6 +1452,108 @@ impl From<&SharedCollectionItem> for FfiSharedCollectionItem {
             card,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSkipSegment {
+    pub start_sec: u32,
+    pub end_sec: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEpisodeSkipTimes {
+    pub opening: Option<FfiSkipSegment>,
+    pub ending: Option<FfiSkipSegment>,
+}
+
+impl From<&aniwatch_types::EpisodeSkipTimes> for FfiEpisodeSkipTimes {
+    fn from(s: &aniwatch_types::EpisodeSkipTimes) -> Self {
+        Self {
+            opening: s.opening.map(|seg| FfiSkipSegment {
+                start_sec: seg.start_sec,
+                end_sec: seg.end_sec,
+            }),
+            ending: s.ending.map(|seg| FfiSkipSegment {
+                start_sec: seg.start_sec,
+                end_sec: seg.end_sec,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEpisodeFlags {
+    pub episode: u16,
+    pub filler: bool,
+    pub recap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCountEntry {
+    pub label: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLibraryInsights {
+    pub top_genres: Vec<FfiCountEntry>,
+    pub top_studios: Vec<FfiCountEntry>,
+    pub by_year: Vec<FfiCountEntry>,
+    pub by_month: Vec<FfiCountEntry>,
+    pub recommended_genres: Vec<String>,
+}
+
+impl From<&aniwatch_types::LibraryInsights> for FfiLibraryInsights {
+    fn from(i: &aniwatch_types::LibraryInsights) -> Self {
+        Self {
+            top_genres: i
+                .top_genres
+                .iter()
+                .map(|(l, c)| FfiCountEntry {
+                    label: l.to_string(),
+                    count: *c,
+                })
+                .collect(),
+            top_studios: i
+                .top_studios
+                .iter()
+                .map(|(l, c)| FfiCountEntry {
+                    label: l.to_string(),
+                    count: *c,
+                })
+                .collect(),
+            by_year: i
+                .by_year
+                .iter()
+                .map(|(y, c)| FfiCountEntry {
+                    label: y.to_string(),
+                    count: *c,
+                })
+                .collect(),
+            by_month: i
+                .by_month
+                .iter()
+                .map(|(m, c)| FfiCountEntry {
+                    label: m.to_string(),
+                    count: *c,
+                })
+                .collect(),
+            recommended_genres: i.recommended_genres.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMediaTags {
+    pub media_id: u32,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAiringNotification {
+    pub media_id: u32,
+    pub episode: u16,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

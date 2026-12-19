@@ -164,6 +164,22 @@ impl CardGrid {
         self.shown.first().map(|&i| self.cards[i].id)
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    pub(super) fn pick_random_id(&self, seed: u64) -> Option<MediaId> {
+        if self.shown.is_empty() {
+            return None;
+        }
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let idx = (z as usize) % self.shown.len();
+        Some(self.cards[self.shown[idx]].id)
+    }
+
     pub(super) fn append(&mut self, table: &MediaCardTable, hidden: Option<&HashSet<MediaId>>) {
         for (i, &id) in table.ids.iter().enumerate() {
             if self.seen.insert(id) {

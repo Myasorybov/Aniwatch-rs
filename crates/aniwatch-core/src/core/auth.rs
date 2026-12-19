@@ -222,6 +222,7 @@ impl CoreHandle {
             synced_at_ms,
         };
         self.0.emit(CoreEvent::AccountSynced(Box::new(summary)));
+        let _ = self.flush_pending_sync().await;
         Ok(summary)
     }
 }

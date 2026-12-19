@@ -5,7 +5,8 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 
 /**
- * Thin WorkManager trigger delegating background dataset & home refresh to Rust Core.
+ * Thin WorkManager trigger delegating background dataset refresh, pending sync flush,
+ * and airing notifications to Rust Core.
  */
 class SyncWorker(
     appContext: Context,
@@ -13,8 +14,14 @@ class SyncWorker(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result = runCatching {
         val repo = AniwatchRepository(applicationContext)
-        repo.syncDataset()
-        repo.refreshHome()
+        runCatching { repo.syncDataset() }
+        runCatching { repo.refreshHome() }
+        runCatching { repo.flushPendingSync() }
+        val prefs = applicationContext.getSharedPreferences("aniwatch_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("airing_notifications", true)) {
+            val alerts = runCatching { repo.checkAiringNotifications() }.getOrDefault(emptyList())
+            NotificationHelper.showAiringAlerts(applicationContext, alerts)
+        }
         Result.success()
     }.getOrElse { Result.retry() }
 }

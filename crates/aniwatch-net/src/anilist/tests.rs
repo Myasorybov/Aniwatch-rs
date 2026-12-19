@@ -239,6 +239,7 @@ async fn search_by_ids_empty_slice_returns_empty_without_http() {
         season: None,
         year: None,
         genres: smallvec::SmallVec::new(),
+        studio: None,
         page: 2,
         sort: CatalogSort::Popularity,
     };
@@ -297,4 +298,196 @@ fn media_detail_query_and_decoder_keep_all_unique_anime_relations_with_high_res_
         detail.related[0].thumb_url.as_ref().map(SafeImageUrl::as_str),
         Some("https://s4.anilist.co/m15.jpg")
     );
+}
+
+#[test]
+fn decode_best_studio_id_prefers_exact_animation_studio_and_rejects_zero() {
+    let json = br#"{
+      "data": {
+        "Page": {
+          "studios": [
+            { "id": 0, "name": "Madhouse", "isAnimationStudio": true },
+            { "id": 100, "name": "Madhouse Studio Co", "isAnimationStudio": true },
+            { "id": 101, "name": "Madhouse", "isAnimationStudio": false },
+            { "id": 11, "name": "Madhouse", "isAnimationStudio": true }
+          ]
+        }
+      }
+    }"#;
+    let id = super::decode::decode_best_studio_id(json, "madhouse")
+        .unwrap()
+        .expect("expected Madhouse studio id");
+    assert_eq!(id.get(), 11);
+
+    let pierrot_json = br#"{
+      "data": {
+        "Page": {
+          "studios": [
+            { "id": 1, "name": "Studio Pierrot", "isAnimationStudio": true }
+          ]
+        }
+      }
+    }"#;
+    assert_eq!(
+        super::decode::decode_best_studio_id(pierrot_json, "Pierrot")
+            .unwrap()
+            .map(|v| v.get()),
+        Some(1)
+    );
+
+    let empty_json = br#"{ "data": { "Page": { "studios": [] } } }"#;
+    assert_eq!(
+        super::decode::decode_best_studio_id(empty_json, "NonExistent").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn decode_studio_media_page_filters_type_censorship_and_extra_filters() {
+    use aniwatch_types::{CatalogSort, MediaFormat, MediaSeason, SearchFilter};
+
+    let json = br#"{
+      "data": {
+        "Studio": {
+          "id": 11,
+          "name": "Madhouse",
+          "media": {
+            "pageInfo": { "hasNextPage": true },
+            "nodes": [
+              {
+                "id": 1, "idMal": 52991, "type": "ANIME", "season": "FALL", "isAdult": false,
+                "title": { "romaji": "Sousou no Frieren", "english": "Frieren", "native": null },
+                "coverImage": { "medium": null, "large": null, "extraLarge": null },
+                "genres": ["Adventure", "Fantasy"], "episodes": 28, "seasonYear": 2023,
+                "averageScore": 91, "format": "TV"
+              },
+              {
+                "id": 2, "idMal": 2, "type": "ANIME", "season": "FALL", "isAdult": true,
+                "title": { "romaji": "Adult Frieren", "english": null, "native": null },
+                "coverImage": { "medium": null, "large": null, "extraLarge": null },
+                "genres": ["Adventure", "Fantasy"], "episodes": 12, "seasonYear": 2023,
+                "averageScore": 70, "format": "TV"
+              },
+              {
+                "id": 3, "idMal": 3, "type": "MANGA", "season": "FALL", "isAdult": false,
+                "title": { "romaji": "Frieren Manga", "english": null, "native": null },
+                "coverImage": { "medium": null, "large": null, "extraLarge": null },
+                "genres": ["Adventure", "Fantasy"], "episodes": null, "seasonYear": 2023,
+                "averageScore": 88, "format": "TV"
+              },
+              {
+                "id": 4, "idMal": 4, "type": "ANIME", "season": "WINTER", "isAdult": false,
+                "title": { "romaji": "Frieren Movie", "english": null, "native": null },
+                "coverImage": { "medium": null, "large": null, "extraLarge": null },
+                "genres": ["Adventure", "Fantasy"], "episodes": 1, "seasonYear": 2023,
+                "averageScore": 85, "format": "MOVIE"
+              }
+            ]
+          }
+        }
+      }
+    }"#;
+
+    let filter = SearchFilter {
+        query: SmolStr::new_static("frieren"),
+        format: Some(MediaFormat::Tv),
+        season: Some(MediaSeason::Fall),
+        year: Some(2023),
+        genres: smallvec::smallvec![SmolStr::new_static("fantasy")],
+        studio: Some(SmolStr::new_static("Madhouse")),
+        page: 1,
+        sort: CatalogSort::Score,
+    };
+
+    let censored = super::decode::decode_studio_media_page(json, &filter, true).unwrap();
+    assert!(censored.has_more);
+    assert_eq!(
+        censored.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let uncensored = super::decode::decode_studio_media_page(json, &filter, false).unwrap();
+    assert_eq!(
+        uncensored.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+#[tokio::test]
+async fn search_with_studio_resolves_caches_and_sorts_without_search_match() {
+    use std::sync::{Arc, Mutex};
+    use aniwatch_types::{CatalogSort, SearchFilter};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&bodies);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+            bodies_srv.lock().unwrap().push(body_part.clone());
+            let resp_body = if body_part.contains("FindStudio") && body_part.contains("Unknown") {
+                r#"{"data":{"Page":{"studios":[]}}}"#
+            } else if body_part.contains("FindStudio") {
+                r#"{"data":{"Page":{"studios":[{"id":11,"name":"Madhouse","isAnimationStudio":true}]}}}"#
+            } else {
+                r#"{"data":{"Studio":{"id":11,"name":"Madhouse","media":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":154587,"idMal":52991,"type":"ANIME","season":"FALL","isAdult":false,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"}]}}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg = crate::client::NetConfig {
+        https_only: false,
+        ..Default::default()
+    };
+    let net = Arc::new(crate::client::NetClient::new(&cfg).unwrap());
+    let client = super::AniListClient::with_endpoint(net, format!("http://{addr}"));
+    let cancel = CancellationToken::new();
+
+    let mut filter = SearchFilter {
+        query: SmolStr::default(),
+        format: None,
+        season: None,
+        year: None,
+        genres: smallvec::SmallVec::new(),
+        studio: Some(SmolStr::new_static("Madhouse")),
+        page: 1,
+        sort: CatalogSort::Popularity,
+    };
+
+    let first = client.search(&filter, 24, true, &cancel).await.unwrap();
+    assert_eq!(first.cards.len(), 1);
+    assert_eq!(first.cards.ids[0].get(), 154587);
+
+    // Second search with Score sort must reuse cached studio ID without re-querying FindStudio.
+    filter.sort = CatalogSort::Score;
+    let second = client.search(&filter, 24, true, &cancel).await.unwrap();
+    assert_eq!(second.cards.len(), 1);
+
+    // Unknown studio returns empty without querying StudioMedia.
+    filter.studio = Some(SmolStr::new_static("UnknownStudio"));
+    let empty = client.search(&filter, 24, true, &cancel).await.unwrap();
+    assert!(empty.cards.is_empty());
+    assert!(!empty.has_more);
+
+    let captured = bodies.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert!(captured[0].contains("FindStudio"));
+    assert!(captured[1].contains("StudioMedia") && captured[1].contains("\"id\":11"));
+    assert!(captured[1].contains("POPULARITY_DESC") && !captured[1].contains("SEARCH_MATCH"));
+    assert!(captured[2].contains("StudioMedia") && captured[2].contains("SCORE_DESC"));
+    assert!(captured[3].contains("FindStudio"));
 }

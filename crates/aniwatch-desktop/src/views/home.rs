@@ -29,6 +29,7 @@ const HOME_FEED_SURFACE_ID: u16 = 2;
 pub enum HomeAction {
     None,
     OpenDetail(MediaId),
+    ResumeDetail(MediaId),
     QuickNav(CatalogSort),
 }
 
@@ -49,6 +50,7 @@ struct ShelfSection {
 pub struct HomeView {
     prefer_russian: bool,
     shelves: Vec<ShelfSection>,
+    recommendations: Vec<MediaCardData>,
     collection: Option<Arc<CollectionTable>>,
     continue_items: Vec<ContinueItem>,
 
@@ -73,6 +75,7 @@ impl HomeView {
         Self {
             prefer_russian,
             shelves: Vec::new(),
+            recommendations: Vec::new(),
             collection: None,
             continue_items: Vec::new(),
             spotlight_ids: Vec::new(),
@@ -116,6 +119,13 @@ impl HomeView {
         self.feed_has_more = true;
         self.feed_loading = false;
         self.prefetched.clear();
+    }
+
+    pub fn apply_recommendations(&mut self, table: &aniwatch_types::MediaCardTable) {
+        self.recommendations.clear();
+        for i in 0..table.len() {
+            self.recommendations.push(MediaCardData::from_table(table, i));
+        }
     }
 
     pub fn apply_home_snapshot(&mut self, snap: &HomeSnapshot, bridge: &CoreBridge) {
@@ -400,6 +410,35 @@ impl HomeView {
                         self.draw_continue_rail(ui, bridge, cache, pal, &mut action);
                     }
                 });
+
+                if !self.recommendations.is_empty() {
+                    let layout = compute_grid_layout(ui.available_width() - 2.0 * SPACE_LG);
+                    ui.space(SPACE_SM);
+                    ui.padded(vec2(SPACE_LG, 0.0), |ui| {
+                        ui.styled_text("Рекомендации для вас", AppleType::display_md(), pal.ink);
+                        ui.space(SPACE_SM);
+                        ScrollArea::horizontal()
+                            .id("rail-personal-recs")
+                            .height(layout.row_height + 2.0)
+                            .show(ui, |ui| {
+                                let cards = &self.recommendations;
+                                let mut renderer = CardRenderer {
+                                    cache,
+                                    bridge,
+                                    pal,
+                                    prefer_russian: self.prefer_russian,
+                                    prefetched: &mut self.prefetched,
+                                };
+                                let range = rail_range(ui, cards.len(), layout.card_w, layout.gap);
+                                for card in &cards[range] {
+                                    if renderer.draw(ui, card, layout.card_w, layout.poster_h) {
+                                        action = HomeAction::OpenDetail(card.id);
+                                    }
+                                }
+                                reserve_rail(ui, cards.len(), layout.card_w, layout.gap);
+                            });
+                    });
+                }
 
                 let layout = compute_grid_layout(ui.available_width() - 2.0 * SPACE_LG);
                 for shelf in &self.shelves {
@@ -840,7 +879,7 @@ impl HomeView {
                                 ));
                             }
                             if resp.clicked() {
-                                *action = HomeAction::OpenDetail(item.media_id);
+                                *action = HomeAction::ResumeDetail(item.media_id);
                             }
 
                             let tex = bridge.cached_image(

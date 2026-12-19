@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.aniwatch.core.AniwatchUiState
 import dev.aniwatch.ui.components.AniChip
+import dev.aniwatch.ui.components.AniSearchField
 import dev.aniwatch.ui.components.AppCard
 import dev.aniwatch.ui.components.EmptyState
 import dev.aniwatch.ui.components.IconAction
@@ -69,6 +72,7 @@ import uniffi.aniwatch_ffi.FfiCollectionItem
 import uniffi.aniwatch_ffi.FfiDownloadStatus
 import uniffi.aniwatch_ffi.FfiDownloadedEpisode
 import uniffi.aniwatch_ffi.FfiImageVariant
+import uniffi.aniwatch_ffi.FfiWatchHistoryEntry
 import uniffi.aniwatch_ffi.FfiWatchStatus
 
 private val LibraryTabs = listOf("История", "Списки", "Загрузки", "Статистика")
@@ -94,6 +98,13 @@ fun LibraryScreen(
     onDeleteDownload: (UInt, UShort) -> Unit,
     onShareCollection: (String, FfiWatchStatus?) -> Unit,
     onOpenMagicLink: (String) -> Unit,
+    onContinueHistory: (FfiWatchHistoryEntry, String) -> Unit = { entry, title -> onOpenMedia(entry.mediaId, null, title) },
+    onDeleteHistoryItem: (UInt, UShort) -> Unit = { _, _ -> },
+    onClearHistory: () -> Unit = {},
+    onBatchSetStatus: (List<UInt>, FfiWatchStatus) -> Unit = { _, _ -> },
+    onBatchDelete: (List<UInt>) -> Unit = {},
+    onSetMediaTags: (UInt, List<String>) -> Unit = { _, _ -> },
+    onRefreshInsights: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -114,6 +125,9 @@ fun LibraryScreen(
                 state = state,
                 resolveImage = resolveImage,
                 onOpenMedia = onOpenMedia,
+                onContinueHistory = onContinueHistory,
+                onDeleteHistoryItem = onDeleteHistoryItem,
+                onClearHistory = onClearHistory,
                 modifier = Modifier.weight(1f),
             )
             1 -> ListsTab(
@@ -124,6 +138,9 @@ fun LibraryScreen(
                 onOpenMedia = onOpenMedia,
                 onShareCollection = onShareCollection,
                 onOpenMagicLink = onOpenMagicLink,
+                onBatchSetStatus = onBatchSetStatus,
+                onBatchDelete = onBatchDelete,
+                onSetMediaTags = onSetMediaTags,
                 modifier = Modifier.weight(1f),
             )
             2 -> DownloadsTab(
@@ -136,7 +153,7 @@ fun LibraryScreen(
                 onDeleteDownload = onDeleteDownload,
                 modifier = Modifier.weight(1f),
             )
-            else -> StatsTab(state = state, modifier = Modifier.weight(1f))
+            else -> StatsTab(state = state, onRefreshInsights = onRefreshInsights, modifier = Modifier.weight(1f))
         }
     }
 }
@@ -150,19 +167,39 @@ private fun ListsTab(
     onOpenMedia: (UInt, UInt?, String) -> Unit,
     onShareCollection: (String, FfiWatchStatus?) -> Unit,
     onOpenMagicLink: (String) -> Unit,
+    onBatchSetStatus: (List<UInt>, FfiWatchStatus) -> Unit,
+    onBatchDelete: (List<UInt>) -> Unit,
+    onSetMediaTags: (UInt, List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
     var selectedStatus by remember { mutableStateOf(FfiWatchStatus.WATCHING) }
     var sortByTitle by remember { mutableStateOf(false) }
+    var listQuery by remember { mutableStateOf("") }
+    var activeTag by remember { mutableStateOf<String?>(null) }
+    var batchMode by remember { mutableStateOf(false) }
+    var batchSelected by remember { mutableStateOf(setOf<UInt>()) }
+    var tagDialogFor by remember { mutableStateOf<UInt?>(null) }
+    var tagInput by remember { mutableStateOf("") }
     var linkDialogOpen by remember { mutableStateOf(false) }
     var linkInput by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
+    val allTags = remember(state.collectionTags) {
+        state.collectionTags.values.flatten().distinct().sorted()
+    }
     val counts = remember(state.collection) {
         state.collection.groupingBy { it.status }.eachCount()
     }
-    val filtered = remember(state.collection, selectedStatus, sortByTitle, state.settings.preferRussianTitles) {
-        val base = state.collection.filter { it.status == selectedStatus }
+    val filtered = remember(state.collection, selectedStatus, sortByTitle, listQuery, activeTag, state.collectionTags, state.settings.preferRussianTitles) {
+        val q = listQuery.trim().lowercase()
+        val base = state.collection.filter { item ->
+            if (item.status != selectedStatus) return@filter false
+            if (activeTag != null && state.collectionTags[item.mediaId]?.contains(activeTag) != true) return@filter false
+            if (q.isEmpty()) return@filter true
+            val title = pickTitle(state.settings.preferRussianTitles, item.title, item.russianTitle)
+            title.lowercase().contains(q) || item.title.lowercase().contains(q)
+        }
         if (sortByTitle) {
             base.sortedBy {
                 pickTitle(state.settings.preferRussianTitles, it.title, it.russianTitle).lowercase()
@@ -217,6 +254,102 @@ private fun ListsTab(
             }
         }
 
+        AniSearchField(
+            value = listQuery,
+            onValueChange = { listQuery = it },
+            hint = "Поиск в списке…",
+            modifier = Modifier.padding(horizontal = Space.MD.dp, vertical = 4.dp),
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = Space.MD.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "batch_toggle") {
+                AniChip(
+                    label = if (batchMode) "Готово" else "Выбрать",
+                    selected = batchMode,
+                    onClick = {
+                        batchMode = !batchMode
+                        if (!batchMode) batchSelected = emptySet()
+                    },
+                )
+            }
+            if (batchMode && batchSelected.isNotEmpty()) {
+                item(key = "batch_complete") {
+                    AniChip(
+                        label = "Просмотрено (${batchSelected.size})",
+                        selected = false,
+                        onClick = {
+                            onBatchSetStatus(batchSelected.toList(), FfiWatchStatus.COMPLETED)
+                            batchSelected = emptySet()
+                            batchMode = false
+                        },
+                    )
+                }
+                item(key = "batch_delete") {
+                    AniChip(
+                        label = "Удалить (${batchSelected.size})",
+                        selected = false,
+                        onClick = {
+                            onBatchDelete(batchSelected.toList())
+                            batchSelected = emptySet()
+                            batchMode = false
+                        },
+                    )
+                }
+            }
+            items(allTags.take(10), key = { "tag_$it" }) { tag ->
+                AniChip(
+                    label = "#$tag",
+                    selected = activeTag == tag,
+                    onClick = { activeTag = if (activeTag == tag) null else tag },
+                )
+            }
+        }
+        val editingId = tagDialogFor
+        if (editingId != null) {
+            val curTags = state.collectionTags[editingId].orEmpty()
+            AlertDialog(
+                onDismissRequest = { tagDialogFor = null },
+                title = { Text("Теги тайтла") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = tagInput,
+                            onValueChange = { tagInput = it },
+                            placeholder = { Text("Новый тег") },
+                            singleLine = true,
+                        )
+                        if (curTags.isNotEmpty()) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(curTags, key = { it }) { t ->
+                                    AniChip(
+                                        label = "$t ×",
+                                        selected = true,
+                                        onClick = { onSetMediaTags(editingId, curTags - t) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val trimmed = tagInput.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onSetMediaTags(editingId, (curTags + trimmed).distinct())
+                                tagInput = ""
+                            }
+                        },
+                    ) { Text("Добавить") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { tagDialogFor = null }) { Text("Закрыть") }
+                },
+            )
+        }
+
         if (linkDialogOpen) {
             AlertDialog(
                 onDismissRequest = { linkDialogOpen = false },
@@ -247,13 +380,22 @@ private fun ListsTab(
 
         if (filtered.isEmpty()) {
             EmptyState(
-                title = "В списке «${watchStatusLabel(selectedStatus)}» пусто",
-                subtitle = "Добавьте аниме со страницы тайтла, чтобы отслеживать прогресс.",
+                title = if (listQuery.isNotBlank()) {
+                    "Ничего не найдено"
+                } else {
+                    "В списке «${watchStatusLabel(selectedStatus)}» пусто"
+                },
+                subtitle = if (listQuery.isNotBlank()) {
+                    "Попробуйте изменить поисковый запрос."
+                } else {
+                    "Добавьте аниме со страницы тайтла, чтобы отслеживать прогресс."
+                },
             )
             return@Column
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(
                 start = Space.MD.dp,
@@ -269,7 +411,13 @@ private fun ListsTab(
                     (item.progress.toFloat() / total.toFloat()).coerceIn(0f, 1f)
                 } ?: 0f
 
-                AppCard(onClick = { onOpenMedia(item.mediaId, item.malId, title) }) {
+                AppCard(onClick = {
+                    if (batchMode) {
+                        batchSelected = if (item.mediaId in batchSelected) batchSelected - item.mediaId else batchSelected + item.mediaId
+                    } else {
+                        onOpenMedia(item.mediaId, item.malId, title)
+                    }
+                }) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(10.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -298,8 +446,9 @@ private fun ListsTab(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val scoreSuffix = item.score?.toInt()?.takeIf { it > 0 }?.let { "  ·  ★ ${(it + 5) / 10}" } ?: ""
                             Text(
-                                text = "${item.progress} / ${item.episodes?.toString() ?: "?"} эп.",
+                                text = "${item.progress} / ${item.episodes?.toString() ?: "?"} эп.$scoreSuffix",
                                 style = AniType.caption,
                                 color = pal.inkMuted,
                             )
@@ -321,17 +470,36 @@ private fun ListsTab(
                                 }
                             }
                         }
-                        PrimaryButton(
-                            label = "+1",
-                            onClick = { onIncrementProgress(item) },
-                        )
-                        IconAction(
-                            icon = Icons.Default.DeleteOutline,
-                            contentDescription = "Удалить из списка",
-                            onClick = { onDeleteCollection(item.mediaId) },
-                            tint = pal.red,
-                            modifier = Modifier.size(44.dp),
-                        )
+                        if (batchMode) {
+                            Checkbox(
+                                checked = item.mediaId in batchSelected,
+                                onCheckedChange = { checked ->
+                                    batchSelected = if (checked) batchSelected + item.mediaId else batchSelected - item.mediaId
+                                },
+                            )
+                        } else {
+                            PrimaryButton(
+                                label = "+1",
+                                onClick = { onIncrementProgress(item) },
+                            )
+                            IconAction(
+                                icon = Icons.Default.Link,
+                                contentDescription = "Теги",
+                                onClick = {
+                                    tagDialogFor = item.mediaId
+                                    tagInput = ""
+                                },
+                                tint = pal.inkMuted,
+                                modifier = Modifier.size(40.dp),
+                            )
+                            IconAction(
+                                icon = Icons.Default.DeleteOutline,
+                                contentDescription = "Удалить из списка",
+                                onClick = { onDeleteCollection(item.mediaId) },
+                                tint = pal.red,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -347,9 +515,14 @@ private fun HistoryTab(
     state: AniwatchUiState,
     resolveImage: suspend (UInt, FfiImageVariant, String) -> String?,
     onOpenMedia: (UInt, UInt?, String) -> Unit,
+    onContinueHistory: (FfiWatchHistoryEntry, String) -> Unit,
+    onDeleteHistoryItem: (UInt, UShort) -> Unit,
+    onClearHistory: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
+    var confirmClear by remember { mutableStateOf(false) }
+
     if (state.watchHistory.isEmpty()) {
         EmptyState(
             title = "История просмотра пуста",
@@ -359,89 +532,140 @@ private fun HistoryTab(
         return
     }
 
-    val nowMs = remember(state.watchHistory) { System.currentTimeMillis() }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = Space.MD.dp,
-            end = Space.MD.dp,
-            top = 6.dp,
-            bottom = 110.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(Space.SM.dp),
-    ) {
-        items(
-            items = state.watchHistory,
-            key = { "${it.mediaId}:${it.episode}" },
-        ) { entry ->
-            val title = pickTitle(state.settings.preferRussianTitles, entry.title, entry.russianTitle)
-            val pct = if (entry.durationSec > 0u) {
-                (entry.positionSec.toFloat() / entry.durationSec.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-            val posText = "${formatClock(entry.positionSec.toLong())} / ${formatClock(entry.durationSec.toLong())}"
-            val ago = formatRelativeTime(entry.updatedAtMs.toLong(), nowMs)
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("Очистить историю?") },
+            text = { Text("Все записи о просмотренных позициях будут удалены с этого устройства.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClear = false
+                        onClearHistory()
+                    },
+                ) { Text("Очистить", color = pal.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("Отмена") }
+            },
+        )
+    }
 
-            AppCard(onClick = { onOpenMedia(entry.mediaId, null, title) }) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LocalBlobImage(
-                        mediaId = entry.mediaId,
-                        variant = FfiImageVariant.THUMB,
-                        url = entry.thumbUrl,
-                        cachedPath = state.imageVariantPaths[entry.mediaId to FfiImageVariant.THUMB],
-                        resolveImage = resolveImage,
-                        contentDescription = title,
-                        modifier = Modifier
-                            .width(50.dp)
-                            .height(70.dp)
-                            .clip(RoundedCornerShape(Radius.SM.dp)),
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+    val nowMs = remember(state.watchHistory) { System.currentTimeMillis() }
+    Column(modifier = modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.MD.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Недавние (${state.watchHistory.size})",
+                style = AniType.captionStrong,
+                color = pal.inkMuted,
+            )
+            TextButton(onClick = { confirmClear = true }) {
+                Text("Очистить историю", color = pal.red, style = AniType.captionStrong)
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(
+                start = Space.MD.dp,
+                end = Space.MD.dp,
+                top = 4.dp,
+                bottom = 110.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(Space.SM.dp),
+        ) {
+            items(
+                items = state.watchHistory,
+                key = { "${it.mediaId}:${it.episode}" },
+            ) { entry ->
+                val title = pickTitle(state.settings.preferRussianTitles, entry.title, entry.russianTitle)
+                val pct = if (entry.durationSec > 0u) {
+                    (entry.positionSec.toFloat() / entry.durationSec.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                val posText = "${formatClock(entry.positionSec.toLong())} / ${formatClock(entry.durationSec.toLong())}"
+                val ago = formatRelativeTime(entry.updatedAtMs.toLong(), nowMs)
+
+                AppCard(onClick = { onOpenMedia(entry.mediaId, null, title) }) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = title,
-                            style = AniType.bodyStrong,
-                            color = pal.ink,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "Серия ${entry.episode}  ·  $posText  ·  $ago",
-                            style = AniType.caption,
-                            color = pal.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Box(
+                        LocalBlobImage(
+                            mediaId = entry.mediaId,
+                            variant = FfiImageVariant.THUMB,
+                            url = entry.thumbUrl,
+                            cachedPath = state.imageVariantPaths[entry.mediaId to FfiImageVariant.THUMB],
+                            resolveImage = resolveImage,
+                            contentDescription = title,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(pal.dividerSoft),
+                                .width(50.dp)
+                                .height(70.dp)
+                                .clip(RoundedCornerShape(Radius.SM.dp)),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (pct > 0f) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .fillMaxWidth(pct)
-                                        .clip(CircleShape)
-                                        .background(pal.accent),
-                                )
+                            Text(
+                                text = title,
+                                style = AniType.bodyStrong,
+                                color = pal.ink,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Серия ${entry.episode}  ·  $posText  ·  $ago",
+                                style = AniType.caption,
+                                color = pal.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(CircleShape)
+                                    .background(pal.dividerSoft),
+                            ) {
+                                if (pct > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(pct)
+                                            .clip(CircleShape)
+                                            .background(pal.accent),
+                                    )
+                                }
                             }
                         }
+                        IconAction(
+                            icon = Icons.Default.PlayArrow,
+                            contentDescription = "Продолжить",
+                            onClick = { onContinueHistory(entry, title) },
+                            tint = pal.accent,
+                            modifier = Modifier.size(40.dp),
+                        )
+                        IconAction(
+                            icon = Icons.Default.DeleteOutline,
+                            contentDescription = "Удалить из истории",
+                            onClick = { onDeleteHistoryItem(entry.mediaId, entry.episode) },
+                            tint = pal.red,
+                            modifier = Modifier.size(40.dp),
+                        )
                     }
                 }
             }
-        }
-        item(key = "history_nav_spacer") {
-            Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+            item(key = "history_nav_spacer") {
+                Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+            }
         }
     }
 }
@@ -597,6 +821,7 @@ private fun DownloadsTab(
 @Composable
 private fun StatsTab(
     state: AniwatchUiState,
+    onRefreshInsights: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -695,6 +920,69 @@ private fun StatsTab(
                                 style = AniType.captionStrong,
                                 color = pal.inkMuted,
                                 modifier = Modifier.width(32.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "stats_wrapped") {
+            val ins = state.libraryInsights
+            if (ins != null && (ins.topGenres.isNotEmpty() || ins.topStudios.isNotEmpty())) {
+                AppCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(Space.MD.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Wrapped — аналитика вкусов", style = AniType.bodyStrong, color = pal.ink)
+                            TextButton(onClick = onRefreshInsights) { Text("Обновить") }
+                        }
+                        if (ins.topGenres.isNotEmpty()) {
+                            Text("Топ жанров", style = AniType.captionStrong, color = pal.inkMuted)
+                            val maxG = ins.topGenres.maxOf { it.count }.coerceAtLeast(1u).toFloat()
+                            ins.topGenres.take(6).forEach { entry ->
+                                Text(
+                                    "${entry.label}  ·  ${entry.count}",
+                                    style = AniType.caption,
+                                    color = pal.ink,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape)
+                                        .background(pal.dividerSoft),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth((entry.count.toFloat() / maxG).coerceIn(0.05f, 1f))
+                                            .clip(CircleShape)
+                                            .background(pal.accent),
+                                    )
+                                }
+                            }
+                        }
+                        if (ins.topStudios.isNotEmpty()) {
+                            Text("Топ студий", style = AniType.captionStrong, color = pal.inkMuted)
+                            Text(
+                                ins.topStudios.take(5).joinToString(" · ") { "${it.label} (${it.count})" },
+                                style = AniType.caption,
+                                color = pal.ink,
+                            )
+                        }
+                        if (ins.byMonth.isNotEmpty()) {
+                            Text("Активность", style = AniType.captionStrong, color = pal.inkMuted)
+                            Text(
+                                ins.byMonth.take(4).joinToString(" · ") { "${it.label}: ${it.count}" },
+                                style = AniType.caption,
+                                color = pal.ink,
                             )
                         }
                     }

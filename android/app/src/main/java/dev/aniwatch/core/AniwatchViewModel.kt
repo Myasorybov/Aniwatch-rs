@@ -32,11 +32,13 @@ import uniffi.aniwatch_ffi.FfiDatasetStats
 import uniffi.aniwatch_ffi.FfiDownloadEpisodeRequest
 import uniffi.aniwatch_ffi.FfiDownloadStatus
 import uniffi.aniwatch_ffi.FfiDownloadedEpisode
+import uniffi.aniwatch_ffi.FfiEpisodeFlags
 import uniffi.aniwatch_ffi.FfiEpisodeRow
 import uniffi.aniwatch_ffi.FfiEvent
 import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
 import uniffi.aniwatch_ffi.FfiImageVariant
+import uniffi.aniwatch_ffi.FfiLibraryInsights
 import uniffi.aniwatch_ffi.FfiLoadPriority
 import uniffi.aniwatch_ffi.FfiMagicLink
 import uniffi.aniwatch_ffi.FfiMediaCard
@@ -48,6 +50,7 @@ import uniffi.aniwatch_ffi.FfiOAuthProvider
 import uniffi.aniwatch_ffi.FfiPlayerUpscaleMode
 import uniffi.aniwatch_ffi.FfiProxyConfig
 import uniffi.aniwatch_ffi.FfiProxyMode
+import uniffi.aniwatch_ffi.FfiRelatedMedia
 import uniffi.aniwatch_ffi.FfiResolvedStream
 import uniffi.aniwatch_ffi.FfiSearchFilter
 import uniffi.aniwatch_ffi.FfiSearchResults
@@ -76,7 +79,10 @@ data class ActivePlayback(
     val episodes: List<FfiEpisodeRow> = emptyList(),
     val openingStartSec: UInt? = null,
     val openingEndSec: UInt? = null,
+    val endingStartSec: UInt? = null,
+    val endingEndSec: UInt? = null,
     val initialPositionSec: UInt = 0u,
+    val related: List<FfiRelatedMedia> = emptyList(),
 )
 
 data class PlaybackProgressHud(
@@ -103,6 +109,7 @@ data class AniwatchUiState(
     val searchSeason: FfiMediaSeason? = null,
     val searchYear: UShort? = null,
     val searchGenres: List<String> = emptyList(),
+    val searchStudio: String? = null,
     val searchSort: FfiCatalogSort = FfiCatalogSort.POPULARITY,
     val hideCompleted: Boolean = false,
     val searchLoading: Boolean = false,
@@ -143,6 +150,17 @@ data class AniwatchUiState(
         playerUpscale = FfiPlayerUpscaleMode.HIGH_QUALITY,
         censorshipEnabled = true,
     ),
+    val autoSkipEnding: Boolean = false,
+    val autoNextOnEnding: Boolean = false,
+    val sourcePriority: Int = 0,
+    val autoFallbackSource: Boolean = true,
+    val airingNotifications: Boolean = true,
+    val hideFillersDefault: Boolean = false,
+    val episodeFlags: Map<UShort, FfiEpisodeFlags> = emptyMap(),
+    val recommendations: List<FfiMediaCard> = emptyList(),
+    val libraryInsights: FfiLibraryInsights? = null,
+    val collectionTags: Map<UInt, List<String>> = emptyMap(),
+    val pendingSyncCount: UInt = 0u,
     val blobStats: FfiBlobStats = FfiBlobStats(0u, 0u, 256u * 1024u * 1024u),
     val datasetStats: FfiDatasetStats = FfiDatasetStats(0u, 0u, null),
     val proxyConfig: FfiProxyConfig = FfiProxyConfig(FfiProxyMode.NONE, ""),
@@ -426,6 +444,36 @@ fun reduceUiState(state: AniwatchUiState, event: FfiEvent): AniwatchUiState = wh
         }
     }
 
+    is FfiEvent.SkipTimesLoaded -> {
+        val cur = state.activePlayback
+        if (cur != null && cur.mediaId == event.mediaId && cur.episode == event.episode) {
+            state.copy(
+                activePlayback = cur.copy(
+                    openingStartSec = cur.openingStartSec ?: event.skips.opening?.startSec,
+                    openingEndSec = cur.openingEndSec ?: event.skips.opening?.endSec,
+                    endingStartSec = cur.endingStartSec ?: event.skips.ending?.startSec,
+                    endingEndSec = cur.endingEndSec ?: event.skips.ending?.endSec,
+                ),
+            )
+        } else {
+            state
+        }
+    }
+
+    is FfiEvent.EpisodeFlagsLoaded -> {
+        if (state.activeDetailId == null || state.activeDetailId == event.mediaId) {
+            state.copy(episodeFlags = event.flags.associateBy { it.episode })
+        } else {
+            state
+        }
+    }
+
+    is FfiEvent.RecommendationsLoaded -> state.copy(recommendations = event.cards)
+
+    is FfiEvent.LibraryInsightsLoaded -> state.copy(libraryInsights = event.insights)
+
+    is FfiEvent.PendingSyncCountChanged -> state.copy(pendingSyncCount = event.count)
+
     is FfiEvent.CommentsLoaded -> {
         val page = event.page
         if (state.activeDetailId != null && state.activeDetailId != event.mediaId) {
@@ -525,14 +573,29 @@ fun computeViewportRange(
 
 class AniwatchViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = AniwatchRepository(application.applicationContext)
+    private val prefs = application.applicationContext.getSharedPreferences(
+        "aniwatch_prefs",
+        Context.MODE_PRIVATE,
+    )
 
-    private val _uiState = MutableStateFlow(AniwatchUiState(spotlightSeed = freshSpotlightSeed()))
+    private val _uiState = MutableStateFlow(
+        AniwatchUiState(
+            spotlightSeed = freshSpotlightSeed(),
+            autoSkipEnding = prefs.getBoolean("auto_skip_ending", false),
+            autoNextOnEnding = prefs.getBoolean("auto_next_on_ending", false),
+            sourcePriority = prefs.getInt("source_priority", 0),
+            autoFallbackSource = prefs.getBoolean("auto_fallback_source", true),
+            airingNotifications = prefs.getBoolean("airing_notifications", true),
+            hideFillersDefault = prefs.getBoolean("hide_fillers_default", false),
+        ),
+    )
     val uiState: StateFlow<AniwatchUiState> = _uiState.asStateFlow()
 
     private var searchDebounceJob: Job? = null
     private var networkRecoveryJob: Job? = null
     private var activeDetailMalId: UInt? = null
     private var activeDetailTitle: String = ""
+    private var pendingHistoryAutoplay: Triple<UInt, UShort, String>? = null
     private var lastNetworkSignature: NetworkSignature? = null
     private val connectivityManager =
         application.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -554,6 +617,10 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 val proxy = repo.getProxyConfig()
                 val downloads = repo.listDownloads()
                 val health = repo.netHealth()
+                val tags = runCatching { repo.getCollectionTags() }.getOrDefault(emptyList())
+                    .associate { it.mediaId to it.tags }
+                val insights = runCatching { repo.getLibraryInsights() }.getOrNull()
+                val pendingSync = runCatching { repo.getPendingSyncCount() }.getOrDefault(0u)
                 _uiState.update {
                     it.copy(
                         settings = settings,
@@ -564,7 +631,14 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                         proxyConfig = proxy,
                         downloads = downloads,
                         netHealth = health,
+                        collectionTags = tags,
+                        libraryInsights = insights,
+                        pendingSyncCount = pendingSync,
                     )
+                }
+                runCatching { repo.loadPersonalRecommendations() }
+                if (pendingSync > 0u) {
+                    runCatching { repo.flushPendingSync() }
                 }
             }
         }
@@ -596,6 +670,29 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     }
                     is FfiEvent.MediaLoaded -> {
                         warmDetailHeaderImages(ev.detail, FfiLoadPriority.VISIBLE)
+                    }
+                    is FfiEvent.VideoSourcesLoaded -> {
+                        val pending = pendingHistoryAutoplay
+                        if (pending != null && pending.first == ev.mediaId) {
+                            pendingHistoryAutoplay = null
+                            val state = _uiState.value
+                            val pref = state.selectedTranslationPref
+                            val tr = pref?.let { p ->
+                                ev.translations.firstOrNull {
+                                    it.kind == p.source && it.id == p.translationId
+                                }
+                            } ?: ev.translations.firstOrNull()
+                            val ep = ev.episodes.firstOrNull { it.number == pending.second }
+                                ?: ev.episodes.firstOrNull()
+                            if (tr != null && ep != null) {
+                                val q = when (state.settings.preferredQuality) {
+                                    480.toUShort() -> FfiVideoQuality.Q480
+                                    720.toUShort() -> FfiVideoQuality.Q720
+                                    else -> FfiVideoQuality.Q1080
+                                }
+                                playEpisode(ev.mediaId, pending.third, tr, ep, q, ev.episodes)
+                            }
+                        }
                     }
                     else -> {}
                 }
@@ -881,13 +978,15 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         season: FfiMediaSeason? = _uiState.value.searchSeason,
         year: UShort? = _uiState.value.searchYear,
         genres: List<String> = _uiState.value.searchGenres,
+        studio: String? = _uiState.value.searchStudio,
         hideCompleted: Boolean = _uiState.value.hideCompleted,
     ) {
         val onlyHideChanged = sort == _uiState.value.searchSort &&
             format == _uiState.value.searchFormat &&
             season == _uiState.value.searchSeason &&
             year == _uiState.value.searchYear &&
-            genres == _uiState.value.searchGenres
+            genres == _uiState.value.searchGenres &&
+            studio == _uiState.value.searchStudio
         _uiState.update {
             it.copy(
                 searchSort = sort,
@@ -895,6 +994,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 searchSeason = season,
                 searchYear = year,
                 searchGenres = genres,
+                searchStudio = studio,
                 hideCompleted = hideCompleted,
             )
         }
@@ -910,6 +1010,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 searchSeason = null,
                 searchYear = null,
                 searchGenres = emptyList(),
+                searchStudio = null,
                 hideCompleted = false,
             )
         }
@@ -925,6 +1026,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 searchSeason = null,
                 searchYear = null,
                 searchGenres = emptyList(),
+                searchStudio = null,
             )
         }
         dispatchSearch(page = 1u)
@@ -938,6 +1040,23 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 searchSeason = null,
                 searchYear = null,
                 searchGenres = listOf(genre),
+                searchStudio = null,
+            )
+        }
+        dispatchSearch(page = 1u)
+    }
+
+    fun applyQuickCatalogStudio(studio: String) {
+        val trimmed = studio.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                searchFormat = null,
+                searchSeason = null,
+                searchYear = null,
+                searchGenres = emptyList(),
+                searchStudio = trimmed,
             )
         }
         dispatchSearch(page = 1u)
@@ -960,6 +1079,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             season = s.searchSeason,
             year = s.searchYear,
             genres = s.searchGenres,
+            studio = s.searchStudio,
             sort = s.searchSort,
             page = page,
         )
@@ -985,6 +1105,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 selectedTranslationPref = null,
                 episodes = emptyList(),
                 themes = null,
+                episodeFlags = emptyMap(),
                 comments = emptyList(),
                 commentsPage = 0u,
                 commentsHasMore = false,
@@ -1022,6 +1143,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 launch {
                     runCatching { repo.loadThemes(mediaId, effectiveMal) }
                 }
+            }
+            launch {
+                runCatching { repo.loadEpisodeFlags(mediaId, effectiveMal) }
             }
         }
     }
@@ -1163,6 +1287,132 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setMediaScore(mediaId: UInt, score: UByte?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.setMediaScore(mediaId, score) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun markEpisodeWatched(mediaId: UInt, episode: UShort, watched: Boolean, durationSec: UInt) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.markEpisodeWatched(mediaId, episode, watched, durationSec) }
+                .onSuccess {
+                    _uiState.update { st ->
+                        if (st.activeDetailId == mediaId) {
+                            st.copy(
+                                episodes = st.episodes.map { ep ->
+                                    if (ep.number == episode) {
+                                        val dur = maxOf(durationSec, 61u)
+                                        ep.copy(
+                                            watched = watched,
+                                            positionSec = if (watched) dur else 0u,
+                                            durationSec = if (watched) dur else ep.durationSec,
+                                        )
+                                    } else {
+                                        ep
+                                    }
+                                },
+                            )
+                        } else {
+                            st
+                        }
+                    }
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteWatchHistoryItem(mediaId: UInt, episode: UShort) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.deleteWatchHistoryItem(mediaId, episode) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun clearWatchHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.clearWatchHistory() }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun resumeHistoryEpisode(entry: FfiWatchHistoryEntry, title: String) {
+        pendingHistoryAutoplay = Triple(entry.mediaId, entry.episode, title)
+        openMedia(entry.mediaId, null, title)
+    }
+
+    fun setAutoSkipEnding(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_skip_ending", enabled).apply()
+        _uiState.update { it.copy(autoSkipEnding = enabled) }
+    }
+
+    fun setAutoNextOnEnding(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_next_on_ending", enabled).apply()
+        _uiState.update { it.copy(autoNextOnEnding = enabled) }
+    }
+
+    fun setSourcePriority(priority: Int) {
+        val norm = priority.coerceIn(0, 1)
+        prefs.edit().putInt("source_priority", norm).apply()
+        _uiState.update { it.copy(sourcePriority = norm) }
+    }
+
+    fun setAutoFallbackSource(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_fallback_source", enabled).apply()
+        _uiState.update { it.copy(autoFallbackSource = enabled) }
+    }
+
+    fun setAiringNotifications(enabled: Boolean) {
+        prefs.edit().putBoolean("airing_notifications", enabled).apply()
+        _uiState.update { it.copy(airingNotifications = enabled) }
+    }
+
+    fun setHideFillersDefault(enabled: Boolean) {
+        prefs.edit().putBoolean("hide_fillers_default", enabled).apply()
+        _uiState.update { it.copy(hideFillersDefault = enabled) }
+    }
+
+    fun batchSetWatchStatus(mediaIds: List<UInt>, status: FfiWatchStatus) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.batchSetWatchStatus(mediaIds, status) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun batchDeleteCollection(mediaIds: List<UInt>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.batchDeleteCollection(mediaIds) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun setMediaTags(mediaId: UInt, tags: List<String>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.setMediaTags(mediaId, tags)
+                repo.getCollectionTags().associate { it.mediaId to it.tags }
+            }.onSuccess { map ->
+                _uiState.update { it.copy(collectionTags = map) }
+            }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun refreshInsights() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.getLibraryInsights() }
+                .onSuccess { ins -> _uiState.update { it.copy(libraryInsights = ins) } }
+        }
+    }
+
+    fun flushPendingSync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.flushPendingSync() }
+                .onSuccess { rem -> _uiState.update { it.copy(pendingSyncCount = rem) } }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
     fun selectTranslation(mediaId: UInt, source: FfiVideoSourceKind, translationId: String) {
         _uiState.update {
             it.copy(selectedTranslationPref = FfiTranslationPref(source, translationId))
@@ -1189,6 +1439,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     source = completed.source,
                     referer = null,
                 )
+                val activeDetail = _uiState.value.selectedDetail?.takeIf { it.card.id == mediaId }
                 _uiState.update {
                     it.copy(
                         activePlayback = ActivePlayback(
@@ -1204,10 +1455,13 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                             openingStartSec = completed.openingStartSec ?: episode.openingStartSec,
                             openingEndSec = completed.openingEndSec ?: episode.openingEndSec,
                             initialPositionSec = if (episode.watched) 0u else episode.positionSec,
+                            related = activeDetail?.related.orEmpty(),
                         ),
                         playbackMinimized = false,
                     )
                 }
+                val malId = activeDetail?.card?.malId
+                runCatching { repo.loadSkipTimes(mediaId, malId, episode.number) }
                 return@launch
             }
 
@@ -1219,6 +1473,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     episode = episode.number,
                     quality = quality,
                 )
+                val activeDetail = _uiState.value.selectedDetail?.takeIf { it.card.id == mediaId }
                 _uiState.update {
                     it.copy(
                         activePlayback = ActivePlayback(
@@ -1233,11 +1488,14 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                             openingStartSec = episode.openingStartSec,
                             openingEndSec = episode.openingEndSec,
                             initialPositionSec = if (episode.watched) 0u else episode.positionSec,
+                            related = activeDetail?.related.orEmpty(),
                         ),
                         playbackMinimized = false,
                     )
                 }
             }.onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+            val malId = _uiState.value.selectedDetail?.takeIf { it.card.id == mediaId }?.card?.malId
+            runCatching { repo.loadSkipTimes(mediaId, malId, episode.number) }
         }
     }
 

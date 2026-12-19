@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use aniwatch_core::CoreHandle;
-use aniwatch_types::{MediaId, PlayerUpscaleMode, SafeImageUrl};
+use aniwatch_types::{MediaId, PlayerUpscaleMode, SafeImageUrl, SkipSegment};
 use parking_lot::Mutex as PlMutex;
 use rust_glass::Waker;
 use smol_str::SmolStr;
@@ -106,6 +106,21 @@ const SHADERS_DENOISE: [&str; 6] = [
     "Anime4K_Upscale_CNN_x2_M.glsl",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaTrackKind {
+    Audio,
+    Sub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub kind: MediaTrackKind,
+    pub lang: Option<SmolStr>,
+    pub title: Option<SmolStr>,
+    pub selected: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerState {
     Idle,
@@ -123,6 +138,8 @@ pub enum PlayerState {
         upscale_mode: PlayerUpscaleMode,
         in_opening: bool,
         opening_end_sec: Option<u16>,
+        in_ending: bool,
+        ending_end_sec: Option<u16>,
         is_offline: bool,
     },
     Paused {
@@ -138,6 +155,8 @@ pub enum PlayerState {
         upscale_mode: PlayerUpscaleMode,
         in_opening: bool,
         opening_end_sec: Option<u16>,
+        in_ending: bool,
+        ending_end_sec: Option<u16>,
         is_offline: bool,
     },
     Finished {
@@ -156,6 +175,16 @@ pub enum PlayerIpcCmd {
     ToggleMute,
     SetSpeed(u16),
     SetUpscaleMode(PlayerUpscaleMode),
+    SetSkipTimes {
+        opening: Option<SkipSegment>,
+        ending: Option<SkipSegment>,
+    },
+    SetAudioTrack(i64),
+    SetSubTrack(Option<i64>),
+    SetSubScale(u16),
+    SetSubPos(u8),
+    SetSubDelayMs(i32),
+    SetAudioNormalize(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +234,7 @@ pub struct MpvController {
     _state_rx: watch::Receiver<PlayerState>,
     latest_frame: Arc<PlMutex<Option<VideoFrame>>>,
     frame_pool: Arc<PlMutex<Vec<Vec<u8>>>>,
+    tracks: Arc<PlMutex<Vec<MediaTrack>>>,
     waker: Arc<PlMutex<Option<Waker>>>,
     ipc_tx: Option<mpsc::UnboundedSender<PlayerIpcCmd>>,
     active_cancel: Option<CancellationToken>,
@@ -225,6 +255,7 @@ impl MpvController {
             _state_rx,
             latest_frame: Arc::new(PlMutex::new(None)),
             frame_pool: Arc::new(PlMutex::new(Vec::with_capacity(3))),
+            tracks: Arc::new(PlMutex::new(Vec::new())),
             waker: Arc::new(PlMutex::new(None)),
             ipc_tx: None,
             active_cancel: None,
@@ -243,6 +274,11 @@ impl MpvController {
     #[must_use]
     pub fn latest_state(&self) -> PlayerState {
         self.state_tx.borrow().clone()
+    }
+
+    #[must_use]
+    pub fn tracks(&self) -> Vec<MediaTrack> {
+        self.tracks.lock().clone()
     }
 
     pub fn take_latest_frame(&self) -> Option<VideoFrame> {
@@ -266,6 +302,7 @@ impl MpvController {
         self.ipc_tx = None;
         *self.latest_frame.lock() = None;
         self.frame_pool.lock().clear();
+        self.tracks.lock().clear();
         self.state_tx.send_replace(PlayerState::Idle);
         if let Some(w) = self.waker.lock().as_ref() {
             w.wake();
@@ -314,6 +351,48 @@ impl MpvController {
         }
     }
 
+    pub fn set_skip_times(&self, opening: Option<SkipSegment>, ending: Option<SkipSegment>) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSkipTimes { opening, ending });
+        }
+    }
+
+    pub fn set_audio_track(&self, id: i64) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetAudioTrack(id));
+        }
+    }
+
+    pub fn set_sub_track(&self, id: Option<i64>) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSubTrack(id));
+        }
+    }
+
+    pub fn set_sub_scale(&self, scale_pct: u16) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSubScale(scale_pct));
+        }
+    }
+
+    pub fn set_sub_pos(&self, pos: u8) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSubPos(pos));
+        }
+    }
+
+    pub fn set_sub_delay_ms(&self, delay_ms: i32) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetSubDelayMs(delay_ms));
+        }
+    }
+
+    pub fn set_audio_normalize(&self, enabled: bool) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetAudioNormalize(enabled));
+        }
+    }
+
     /// Launches the in-app embedded `libmpv` player (or external IPC if `embedded-mpv` is off).
     pub fn launch(&mut self, runtime: &Runtime, req: MpvLaunchRequest, core: CoreHandle) {
         #[cfg(feature = "embedded-mpv")]
@@ -322,6 +401,7 @@ impl MpvController {
                 cancel.cancel();
             }
             *self.latest_frame.lock() = None;
+            self.tracks.lock().clear();
             let cancel = CancellationToken::new();
             self.active_cancel = Some(cancel.clone());
             let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
@@ -342,6 +422,7 @@ impl MpvController {
             let state_tx = self.state_tx.clone();
             let frame_slot = Arc::clone(&self.latest_frame);
             let frame_pool = Arc::clone(&self.frame_pool);
+            let tracks_slot = Arc::clone(&self.tracks);
             let waker = Arc::clone(&self.waker);
             let rt_handle = runtime.handle().clone();
             let _ = std::thread::Builder::new()
@@ -355,6 +436,7 @@ impl MpvController {
                         &state_tx,
                         &frame_slot,
                         &frame_pool,
+                        &tracks_slot,
                         &waker,
                         ipc_rx,
                         &cancel,
@@ -706,6 +788,8 @@ mod tests {
             upscale_mode: PlayerUpscaleMode::Off,
             in_opening: false,
             opening_end_sec: None,
+            in_ending: false,
+            ending_end_sec: None,
             is_offline: false,
         });
         assert!(matches!(

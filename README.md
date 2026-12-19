@@ -1,4 +1,8 @@
-# Aniwatch-rs
+<p align="center">
+  <img src="assets/icon.png" width="96" height="96" alt="Aniwatch-rs" />
+</p>
+
+<h1 align="center">Aniwatch-rs</h1>
 
 Кроссплатформенное приложение для просмотра и учёта аниме на Rust (`aniwatch-desktop` для Linux и Windows) и Android (`Kotlin` + `Jetpack Compose` поверх UniFFI, статус **BETA**).
 
@@ -30,12 +34,74 @@
 - **Local-first и быстрый старт:** SQLite в режиме WAL с SWR-кэшем и джиттером TTL, дисковый `BlobStore` с LRU-вытеснением, индексированная база русских названий и сопоставления `MAL ↔ AniList`.
 - **Умная загрузка обложек:** приоритеты по видимому диапазону экрана (`Visible` → `Preload` → `Background`) с отменой устаревших задач при прокрутке, декодирование через `zune-jpeg` и `fast_image_resize`.
 - **Улучшение видео в `mpv`** с помощью Anime4K, AMD Video SR (Linux и Windows) и NVIDIA RTX VSR (Windows).
-- **Каталог, календарь и библиотека:** поиск с фильтрами по жанрам, формату, сезону и году, расписание онгоингов по дням недели, история просмотра, пользовательские списки, статистика и офлайн-загрузки серий.
-- **Источники данных и видео:** AniList (batched GraphQL), Shikimori (автоматическая ротация зеркал и резервный режим при блокировке AniList), Aniliberty, Kodik, AnimeThemes, локальный HTTP/2 HLS-прокси.
+- **Каталог, календарь и библиотека:** поиск с историей запросов, фильтрами по жанрам, формату, сезону и году, выбор случайного тайтла, расписание онгоингов с поиском и фильтром «Только мои», история просмотра (продолжение/удаление/очистка), пользовательские списки (поиск, личные оценки `1–10`, экспорт/импорт JSON), статистика (время просмотра и гистограмма оценок) и офлайн-загрузки серий.
+- **Источники данных и видео:** AniList (batched GraphQL), Shikimori (автоматическая ротация зеркал и резервный режим при блокировке AniList), Aniliberty, Kodik, AnimeThemes, AniSkip (OP/ED таймкоды), локальный HTTP/2 HLS-прокси.
 - **Синхронизация аккаунтов:** OAuth2-интеграция с AniList и Shikimori (шифрованное хранение токенов через `TokenVault` и `AndroidKeyStore`).
 - **Плееры:**
-  - **Desktop:** встроенный `libmpv` (`embedded-mpv`) или внешний `mpv` по IPC (Unix-сокеты на Linux и Named Pipes на Windows) с сохранением позиции и автопропуском опенингов.
-  - **Android (BETA):** `Media3` (`ExoPlayer`) с HLS, режимом «картинка в картинке» (PiP), выбором дорожек/субтитров, жестами и офлайн-воспроизведением.
+  - **Desktop:** встроенный `libmpv` (`embedded-mpv`) или внешний `mpv` по IPC (Unix-сокеты на Linux и Named Pipes на Windows) с полноэкранным режимом, выбором аудио/субтитров, автопереключением серий, автопропуском OP/ED и передачей во внешний `mpv`.
+  - **Android (BETA):** `Media3` (`ExoPlayer`) с HLS, режимом «картинка в картинке» (PiP), выбором дорожек/субтитров, OP/ED таймкодами, автопропуском опенинга и эндинга, жестами и офлайн-воспроизведением.
+
+---
+
+## Быстрая установка
+
+### Linux (Bash)
+
+Установить последний релиз (бинарник + ярлык `.desktop` и обработчик `aniwatch://`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash
+```
+
+Установить конкретную версию релиза:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --version v0.1.3
+```
+
+Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --git
+```
+
+Сборка git-версии без встроенного `libmpv` (для внешнего `mpv` по IPC):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --git --no-default-features
+```
+
+Удаление:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --uninstall
+```
+
+### Windows (PowerShell)
+
+Установить последний релиз (в `%LOCALAPPDATA%\Programs\Aniwatch`, с добавлением в `PATH` и ярлыком меню Пуск):
+
+```powershell
+irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1 | iex
+```
+
+Установить конкретную версию релиза:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Version v0.1.3
+```
+
+Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`, по умолчанию без `libmpv` под внешний `mpv`):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Mode Git
+```
+
+Удаление:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Uninstall
+```
 
 ---
 
@@ -114,7 +180,7 @@ cargo test --workspace
 | `crates/aniwatch-ffi` | UniFFI-мост для генерации Kotlin-привязок |
 | `android/` | Android-приложение на Kotlin + Jetpack Compose + Media3 |
 | `vendor/rust-glass` | Локально пропатченная версия UI-фреймворка `rust-glass` |
-| `scripts/` | Скрипты проверок, сборки FFI, установки шейдеров и конвертации моделей |
+| `scripts/` | Скрипты установки (bash/PowerShell), проверок, сборки FFI и установки шейдеров |
 
 ---
 

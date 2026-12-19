@@ -155,6 +155,38 @@ query MediaDetail($id: Int!) {
 "#
 );
 
+pub(super) const FIND_STUDIO_QUERY: &str = r#"
+query FindStudio($search: String) {
+  Page(page: 1, perPage: 10) {
+    studios(search: $search, sort: [SEARCH_MATCH]) {
+      id
+      name
+      isAnimationStudio
+    }
+  }
+}
+"#;
+
+pub(super) const STUDIO_MEDIA_QUERY: &str = with_card_fragment!(
+    r#"
+query StudioMedia($id: Int!, $sort: [MediaSort], $page: Int, $perPage: Int) {
+  Studio(id: $id) {
+    id
+    name
+    media(sort: $sort, isMain: true, page: $page, perPage: $perPage) {
+      pageInfo { hasNextPage }
+      nodes {
+        ...CardFields
+        type
+        season
+        isAdult
+      }
+    }
+  }
+}
+"#
+);
+
 pub(super) const AIRING_SCHEDULE_QUERY: &str = r#"
 query AiringSchedule($from: Int, $to: Int, $page: Int, $perPage: Int) {
   Page(page: $page, perPage: $perPage) {

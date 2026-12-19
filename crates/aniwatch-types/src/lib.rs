@@ -34,9 +34,10 @@ pub use ui::{
     ViewportRange, SPOTLIGHT_LIMIT, SPOTLIGHT_MIN_SCORE,
 };
 pub use video::{
-    AnimeThemesList, DownloadEpisodeRequest, DownloadStatus, DownloadedEpisode, ResolvedStream,
-    ThemeItem, ThemeKind, TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
-    WatchPosition,
+    AiringNotification, AnimeThemesList, DownloadEpisodeRequest, DownloadStatus,
+    DownloadedEpisode, EpisodeFlags, EpisodeSkipTimes, LibraryInsights, ResolvedStream,
+    SkipSegment, ThemeItem, ThemeKind, TranslationOption, VideoQuality, VideoSourceKind,
+    WatchHistoryEntry, WatchPosition,
 };
 
 /// Unix time in milliseconds for persisted timestamps and cache expiry.

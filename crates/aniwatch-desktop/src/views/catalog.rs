@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aniwatch_core::CoreCommand;
 use aniwatch_types::{CatalogSort, MediaFormat, MediaId, MediaSeason, SearchFilter, SearchResults};
@@ -38,6 +38,7 @@ pub struct CatalogView {
     censorship_enabled: bool,
     query: String,
     last_query: String,
+    search_history: Vec<SmolStr>,
     pending_debounce: Option<Instant>,
     focus_requested: bool,
 
@@ -46,6 +47,7 @@ pub struct CatalogView {
     selected_season: Option<MediaSeason>,
     selected_year: Option<u16>,
     selected_genres: SmallVec<[SmolStr; 4]>,
+    selected_studio: Option<SmolStr>,
     hide_completed: bool,
     filters_open: bool,
     completed_ids: HashSet<MediaId>,
@@ -72,6 +74,7 @@ impl CatalogView {
             censorship_enabled,
             query: String::new(),
             last_query: String::new(),
+            search_history: Vec::new(),
             pending_debounce: None,
             focus_requested: false,
             sort_idx: 0,
@@ -79,6 +82,7 @@ impl CatalogView {
             selected_season: None,
             selected_year: None,
             selected_genres: SmallVec::new(),
+            selected_studio: None,
             hide_completed: false,
             filters_open: false,
             completed_ids,
@@ -141,19 +145,50 @@ impl CatalogView {
         self.year_text.clear();
         self.selected_genres.clear();
         self.selected_genres.push(genre);
+        self.selected_studio = None;
         self.filters_open = true;
         self.dispatch_search(1, bridge);
     }
 
-    pub fn apply_query(&mut self, query: &str, bridge: &CoreBridge) {
-        self.query = query.to_owned();
-        self.last_query = self.query.clone();
+    pub fn apply_studio(&mut self, studio: &str, bridge: &CoreBridge) {
+        let trimmed = studio.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.query.clear();
+        self.last_query.clear();
         self.pending_debounce = None;
         self.selected_format = None;
         self.selected_season = None;
         self.selected_year = None;
         self.year_text.clear();
         self.selected_genres.clear();
+        self.selected_studio = Some(SmolStr::from(trimmed));
+        self.filters_open = true;
+        self.dispatch_search(1, bridge);
+    }
+
+    fn record_search_history(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_history.retain(|item| !item.eq_ignore_ascii_case(trimmed));
+        self.search_history.insert(0, SmolStr::from(trimmed));
+        self.search_history.truncate(6);
+    }
+
+    pub fn apply_query(&mut self, query: &str, bridge: &CoreBridge) {
+        self.query = query.to_owned();
+        self.last_query = self.query.clone();
+        self.record_search_history(query);
+        self.pending_debounce = None;
+        self.selected_format = None;
+        self.selected_season = None;
+        self.selected_year = None;
+        self.year_text.clear();
+        self.selected_genres.clear();
+        self.selected_studio = None;
         self.dispatch_search(1, bridge);
     }
 
@@ -170,6 +205,7 @@ impl CatalogView {
         SearchFilter {
             query: SmolStr::from(self.query.trim()),
             genres: self.selected_genres.clone(),
+            studio: self.selected_studio.clone(),
             year: self.selected_year,
             season: self.selected_season,
             format: self.selected_format,
@@ -212,7 +248,11 @@ impl CatalogView {
 
     #[must_use]
     pub fn needs_recovery(&self) -> bool {
-        self.error.is_some() || (self.grid.is_empty() && !self.loading && self.query.is_empty())
+        self.error.is_some()
+            || (self.grid.is_empty()
+                && !self.loading
+                && self.query.is_empty()
+                && self.selected_studio.is_none())
     }
 
     pub fn prepare_recovery(&mut self, cmds: &mut Vec<CoreCommand>) {
@@ -234,6 +274,7 @@ impl CatalogView {
             + usize::from(self.selected_season.is_some())
             + usize::from(self.selected_year.is_some())
             + self.selected_genres.len()
+            + usize::from(self.selected_studio.is_some())
             + usize::from(self.hide_completed)
     }
 
@@ -258,10 +299,16 @@ impl CatalogView {
 
         ui.padded(vec2(SPACE_LG, SPACE_LG), |ui| {
             ui.with_max_width(1340.0, |ui| {
-                let filter_width = 148.0;
-                let sort_width = (ui.available_width() * 0.38).clamp(410.0, 500.0);
-                let search_width =
-                    ui.available_width() - sort_width - filter_width - 2.0 * SPACE_SM;
+                let filter_width = 136.0;
+                let random_width = 122.0;
+                let sort_width = (ui.available_width() * 0.36).clamp(390.0, 480.0);
+                let search_width = ui.available_width()
+                    - sort_width
+                    - filter_width
+                    - random_width
+                    - 3.0 * SPACE_SM;
+                let mut history_pick: Option<SmolStr> = None;
+                let mut clear_history = false;
                 ui.horizontal(|ui| {
                     ui.spacing = SPACE_SM;
                     let search_resp = ui.add(
@@ -281,6 +328,8 @@ impl CatalogView {
                     }
                     if ui.ctx.shows_focus(search_resp.id) && ui.ctx.input.take_key(Key::Enter) {
                         self.pending_debounce = None;
+                        let submitted = self.query.clone();
+                        self.record_search_history(&submitted);
                         self.dispatch_search(1, bridge);
                     }
 
@@ -292,6 +341,27 @@ impl CatalogView {
                     );
                     if self.sort_idx != prev_sort {
                         self.dispatch_search(1, bridge);
+                    }
+
+                    if ui
+                        .add(
+                            Button::new("Случайное")
+                                .icon(Icon::Star)
+                                .width(random_width),
+                        )
+                        .clicked()
+                    {
+                        let nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64;
+                        let seed = nanos ^ (self.grid.len() as u64).rotate_left(17);
+                        if let Some(id) = self.grid.pick_random_id(seed) {
+                            clicked_id = Some(id);
+                        } else {
+                            ui.ctx
+                                .toast(Some(Icon::Warning), "Нет загруженных тайтлов для выбора");
+                        }
                     }
 
                     let f_count = self.active_filter_count();
@@ -312,6 +382,27 @@ impl CatalogView {
                         self.filters_open = !self.filters_open;
                     }
                 });
+
+                if !self.search_history.is_empty() {
+                    ui.space(SPACE_XS);
+                    ui.horizontal(|ui| {
+                        ui.spacing = SPACE_XS;
+                        ui.styled_text("Недавние:", AppleType::fine_print(), pal.ink_muted);
+                        for item in &self.search_history {
+                            if ui.add(Button::new(item.as_str()).small()).clicked() {
+                                history_pick = Some(item.clone());
+                            }
+                        }
+                        if ui.add(Button::new("Очистить").plain().small()).clicked() {
+                            clear_history = true;
+                        }
+                    });
+                }
+                if clear_history {
+                    self.search_history.clear();
+                } else if let Some(q) = history_pick {
+                    self.apply_query(q.as_str(), bridge);
+                }
 
                 // Expandable Filter Utility Card (stable scope_id)
                 ui.scope_id(Id::new("catalog-filters-scope"), |ui| {
@@ -376,6 +467,25 @@ impl CatalogView {
                                     }
                                 });
 
+                                if let Some(studio) = self.selected_studio.clone() {
+                                    ui.horizontal(|ui| {
+                                        ui.styled_text(
+                                            "Студия:",
+                                            AppleType::caption_strong(),
+                                            pal.ink,
+                                        );
+                                        ui.space(SPACE_XS);
+                                        let label = format!("{studio} ×");
+                                        if ui
+                                            .add(Button::new(&label).small().selected(true))
+                                            .clicked()
+                                        {
+                                            self.selected_studio = None;
+                                            self.dispatch_search(1, bridge);
+                                        }
+                                    });
+                                }
+
                                 self.genre_filters(ui, bridge);
                                 ui.horizontal(|ui| {
                                     let prev_hide = self.hide_completed;
@@ -392,6 +502,7 @@ impl CatalogView {
                                         self.selected_year = None;
                                         self.year_text.clear();
                                         self.selected_genres.clear();
+                                        self.selected_studio = None;
                                         self.hide_completed = false;
                                         self.dispatch_search(1, bridge);
                                     }

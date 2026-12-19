@@ -27,9 +27,99 @@ impl Default for StoredPlayerState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPlayerExtraPrefs {
+    pub auto_skip_ending: bool,
+    pub hud_auto_hide_ms: u32,
+    pub preferred_audio_lang: Option<SmolStr>,
+    pub preferred_sub_lang: Option<SmolStr>,
+    pub auto_next_on_ending: bool,
+}
+
+impl Default for StoredPlayerExtraPrefs {
+    fn default() -> Self {
+        Self {
+            auto_skip_ending: false,
+            hud_auto_hide_ms: 2500,
+            preferred_audio_lang: None,
+            preferred_sub_lang: None,
+            auto_next_on_ending: false,
+        }
+    }
+}
+
+// The unversioned postcard layout starts with `auto_skip_ending` (bool: 0 or 1).
+const PLAYER_EXTRA_PREFS_VERSION: u8 = 2;
+
+fn decode_player_extra_prefs(blob: &[u8]) -> postcard::Result<StoredPlayerExtraPrefs> {
+    if let [PLAYER_EXTRA_PREFS_VERSION, payload @ ..] = blob {
+        return postcard::from_bytes(payload);
+    }
+
+    #[derive(Deserialize)]
+    struct LegacyPlayerExtraPrefs {
+        auto_skip_ending: bool,
+        hud_auto_hide_ms: u32,
+        preferred_audio_lang: Option<SmolStr>,
+        preferred_sub_lang: Option<SmolStr>,
+    }
+
+    let old: LegacyPlayerExtraPrefs = postcard::from_bytes(blob)?;
+    Ok(StoredPlayerExtraPrefs {
+        auto_skip_ending: old.auto_skip_ending,
+        hud_auto_hide_ms: old.hud_auto_hide_ms,
+        preferred_audio_lang: old.preferred_audio_lang,
+        preferred_sub_lang: old.preferred_sub_lang,
+        auto_next_on_ending: false,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StoredWindowSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMediaTranslation {
     pub source: VideoSourceKind,
     pub translation_id: SmolStr,
+}
+
+/// Advanced player, source priority, Discord RPC, and notification preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredPlayerAdvancedPrefs {
+    pub sub_scale_pct: u16,
+    pub sub_pos: u8,
+    pub sub_delay_ms: i32,
+    pub audio_normalize: bool,
+    pub remember_volume: bool,
+    pub remember_speed: bool,
+    /// `0` = AniLiberty -> Kodik, `1` = Kodik -> AniLiberty
+    pub source_priority: u8,
+    pub auto_fallback_source: bool,
+    pub discord_rpc_enabled: bool,
+    pub discord_rpc_hide_adult: bool,
+    pub airing_notifications: bool,
+    pub hide_fillers_default: bool,
+}
+
+impl Default for StoredPlayerAdvancedPrefs {
+    fn default() -> Self {
+        Self {
+            sub_scale_pct: 100,
+            sub_pos: 100,
+            sub_delay_ms: 0,
+            audio_normalize: false,
+            remember_volume: true,
+            remember_speed: true,
+            source_priority: 0,
+            auto_fallback_source: true,
+            discord_rpc_enabled: false,
+            discord_rpc_hide_adult: true,
+            airing_notifications: true,
+            hide_fillers_default: false,
+        }
+    }
 }
 
 // The two unversioned postcard layouts start with a bool (0 or 1).
@@ -307,6 +397,58 @@ impl SqliteStore {
         self.set_setting("player_state", state, now_ms)
     }
 
+    /// Loads extra player preferences (auto-skip ending, auto-next on ending, HUD timeout, preferred track langs).
+    pub fn get_player_extra_prefs(&self) -> Result<StoredPlayerExtraPrefs, StoreError> {
+        let Some(blob) = self.get_setting_raw("player_extra_prefs")? else {
+            return Ok(StoredPlayerExtraPrefs::default());
+        };
+        match decode_player_extra_prefs(&blob) {
+            Ok(prefs) => Ok(prefs),
+            Err(err) => {
+                self.evict_corrupt_setting("player_extra_prefs", &err)?;
+                Ok(StoredPlayerExtraPrefs::default())
+            }
+        }
+    }
+
+    /// Persists extra player preferences.
+    pub fn set_player_extra_prefs(
+        &self,
+        prefs: &StoredPlayerExtraPrefs,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting(
+            "player_extra_prefs",
+            &(PLAYER_EXTRA_PREFS_VERSION, prefs),
+            now_ms,
+        )
+    }
+
+    /// Loads persisted desktop window dimensions if valid.
+    pub fn get_window_size(&self) -> Result<Option<StoredWindowSize>, StoreError> {
+        match self.get_setting::<StoredWindowSize>("window_size") {
+            Ok(Some(s))
+                if s.width.is_finite()
+                    && s.height.is_finite()
+                    && s.width >= 960.0
+                    && s.height >= 640.0 =>
+            {
+                Ok(Some(s))
+            }
+            Ok(_) => Ok(None),
+            Err(StoreError::Serialization(err)) => {
+                self.evict_corrupt_setting("window_size", &err)?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists desktop window dimensions.
+    pub fn set_window_size(&self, size: StoredWindowSize, now_ms: u64) -> Result<(), StoreError> {
+        self.set_setting("window_size", &size, now_ms)
+    }
+
     /// Loads persisted preferred source and translation for a given `media_id`.
     pub fn get_media_translation(
         &self,
@@ -332,5 +474,95 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let key = format!("media_tr:{}", media_id.get());
         self.set_setting(&key, pref, now_ms)
+    }
+
+    /// Loads advanced player, source-priority, Discord RPC, and notification preferences.
+    pub fn get_player_advanced_prefs(&self) -> Result<StoredPlayerAdvancedPrefs, StoreError> {
+        match self.get_setting("player_advanced_prefs") {
+            Ok(Some(prefs)) => Ok(prefs),
+            Ok(None) => Ok(StoredPlayerAdvancedPrefs::default()),
+            Err(StoreError::Serialization(err)) => {
+                self.evict_corrupt_setting("player_advanced_prefs", &err)?;
+                Ok(StoredPlayerAdvancedPrefs::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists advanced player preferences.
+    pub fn set_player_advanced_prefs(
+        &self,
+        prefs: &StoredPlayerAdvancedPrefs,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting("player_advanced_prefs", prefs, now_ms)
+    }
+
+    /// Loads pending OAuth sync queue (media IDs waiting to push after offline/error).
+    pub fn get_pending_sync_ids(&self) -> Result<Vec<MediaId>, StoreError> {
+        match self.get_setting::<Vec<u32>>("pending_sync_queue") {
+            Ok(Some(raw)) => Ok(raw
+                .into_iter()
+                .filter_map(|id| MediaId::try_from(id).ok())
+                .collect()),
+            Ok(None) => Ok(Vec::new()),
+            Err(StoreError::Serialization(err)) => {
+                self.evict_corrupt_setting("pending_sync_queue", &err)?;
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists pending OAuth sync queue (capped to 500 unique IDs).
+    pub fn set_pending_sync_ids(&self, ids: &[MediaId], now_ms: u64) -> Result<(), StoreError> {
+        let mut raw: Vec<u32> = ids.iter().map(|id| id.get()).collect();
+        raw.sort_unstable();
+        raw.dedup();
+        if raw.len() > 500 {
+            raw.drain(0..raw.len() - 500);
+        }
+        self.set_setting("pending_sync_queue", &raw, now_ms)
+    }
+
+    /// Loads custom user tags mapping `(media_id -> tags)`.
+    pub fn get_collection_tags(&self) -> Result<Vec<(u32, Vec<SmolStr>)>, StoreError> {
+        match self.get_setting::<Vec<(u32, Vec<SmolStr>)>>("collection_tags") {
+            Ok(Some(val)) => Ok(val),
+            Ok(None) => Ok(Vec::new()),
+            Err(StoreError::Serialization(err)) => {
+                self.evict_corrupt_setting("collection_tags", &err)?;
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists custom user tags mapping.
+    pub fn set_collection_tags(
+        &self,
+        tags: &[(u32, Vec<SmolStr>)],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_setting("collection_tags", &tags, now_ms)
+    }
+
+    /// Loads already-notified `(media_id, episode)` pairs for airing alerts.
+    pub fn get_notified_airing(&self) -> Result<Vec<(u32, u16)>, StoreError> {
+        match self.get_setting::<Vec<(u32, u16)>>("notified_airing") {
+            Ok(Some(val)) => Ok(val),
+            Ok(None) => Ok(Vec::new()),
+            Err(StoreError::Serialization(err)) => {
+                self.evict_corrupt_setting("notified_airing", &err)?;
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists notified `(media_id, episode)` pairs (capped at 500 most recent).
+    pub fn set_notified_airing(&self, pairs: &[(u32, u16)], now_ms: u64) -> Result<(), StoreError> {
+        let start = pairs.len().saturating_sub(500);
+        self.set_setting("notified_airing", &&pairs[start..], now_ms)
     }
 }

@@ -28,6 +28,96 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Deletes a single watch history entry for `(media_id, episode)`.
+    pub fn delete_watch_position(
+        &self,
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM watch_positions WHERE media_id = ?1 AND episode = ?2",
+        )?;
+        let changed = stmt.execute(params![i64::from(media_id.get()), i64::from(episode.get())])?;
+        Ok(changed > 0)
+    }
+
+    /// Removes all saved playback history entries.
+    pub fn clear_watch_history(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock();
+        let changed = conn.execute("DELETE FROM watch_positions", [])?;
+        Ok(changed)
+    }
+
+    /// Lists all saved playback positions across all titles (for backup/sync export).
+    pub fn list_all_watch_positions(&self) -> Result<Vec<WatchPosition>, StoreError> {
+        let rows: Vec<(i64, i64, i64, i64, i64)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT media_id, episode, position_sec, duration_sec, updated_at_ms
+                 FROM watch_positions
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 2000",
+            )?;
+            let mut iter = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            let mut out = Vec::new();
+            for item in &mut iter {
+                out.push(item?);
+            }
+            out
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (mid_raw, ep_raw, pos_raw, dur_raw, updated_raw) in rows {
+            let Ok(media_id) = MediaId::try_from(mid_raw) else {
+                continue;
+            };
+            let Ok(episode) = EpisodeNumber::try_from(ep_raw) else {
+                continue;
+            };
+            out.push(WatchPosition {
+                media_id,
+                episode,
+                position_sec: u32::try_from(pos_raw).unwrap_or(0),
+                duration_sec: u32::try_from(dur_raw).unwrap_or(0),
+                updated_at_ms: u64::try_from(updated_raw).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Batch-upserts watch positions inside a single SQLite transaction.
+    pub fn upsert_watch_positions_batch(&self, items: &[WatchPosition]) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO watch_positions (media_id, episode, position_sec, duration_sec, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(media_id, episode) DO UPDATE SET
+                     position_sec = CASE WHEN excluded.updated_at_ms >= watch_positions.updated_at_ms
+                         THEN excluded.position_sec ELSE watch_positions.position_sec END,
+                     duration_sec = CASE WHEN excluded.updated_at_ms >= watch_positions.updated_at_ms
+                         THEN excluded.duration_sec ELSE watch_positions.duration_sec END,
+                     updated_at_ms = MAX(watch_positions.updated_at_ms, excluded.updated_at_ms)",
+            )?;
+            for pos in items {
+                stmt.execute(params![
+                    i64::from(pos.media_id.get()),
+                    i64::from(pos.episode.get()),
+                    i64::from(pos.position_sec),
+                    i64::from(pos.duration_sec),
+                    i64::try_from(pos.updated_at_ms).unwrap_or(i64::MAX),
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Lists all saved playback positions for `media_id` ordered by episode ascending.
     pub fn list_watch_positions(&self, media_id: MediaId) -> Result<Vec<WatchPosition>, StoreError> {
         let rows: Vec<(i64, i64, i64, i64)> = {

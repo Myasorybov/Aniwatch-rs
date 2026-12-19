@@ -11,12 +11,14 @@ import dev.aniwatch.core.posterVariant
 import dev.aniwatch.core.shouldTriggerNetworkRecovery
 import dev.aniwatch.ui.components.syntheticMediaId
 import dev.aniwatch.ui.player.AndroidUpscaleModes
+import dev.aniwatch.ui.player.ED_AUTO_NEXT_DELAY_MS
 import dev.aniwatch.ui.player.computeOpeningSegmentRange
 import dev.aniwatch.ui.player.computeUpscaleOutputSize
 import dev.aniwatch.ui.player.nextAndroidUpscaleMode
 import dev.aniwatch.ui.player.normalizeAndroidUpscaleMode
 import dev.aniwatch.ui.player.resolvePlayerRequestedOrientation
 import dev.aniwatch.ui.player.shouldShowPlayerControls
+import dev.aniwatch.ui.player.stepEdAutoNext
 import dev.aniwatch.ui.player.upscaleModeLabel
 import dev.aniwatch.ui.screens.resolveInitialEpisodeScrollIndex
 import dev.aniwatch.ui.screens.resolveWatchButtonState
@@ -443,6 +445,42 @@ class UiStateReducerTest {
         assertEquals(
             "Line 1 & \"2\"\n\nIt's ok",
             stripHtmlTags("<p>Line 1 &amp; &quot;2&quot;</p><br/><br><br>It&#039;s ok"),
+        )
+    }
+
+    @Test
+    fun edAutoNextCountdownRespectsPauseCancelAndExit() {
+        assertEquals(
+            null to false,
+            stepEdAutoNext(null, 0L, enabled = false, inEnding = true, isPlaying = true, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            null to false,
+            stepEdAutoNext(null, 0L, enabled = true, inEnding = true, isPlaying = true, hasNext = false, cancelled = false),
+        )
+        assertEquals(
+            ED_AUTO_NEXT_DELAY_MS to false,
+            stepEdAutoNext(null, 500L, enabled = true, inEnding = true, isPlaying = true, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            2_900L to false,
+            stepEdAutoNext(5_000L, 2_100L, enabled = true, inEnding = true, isPlaying = true, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            2_900L to false,
+            stepEdAutoNext(2_900L, 1_000L, enabled = true, inEnding = true, isPlaying = false, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            null to true,
+            stepEdAutoNext(2_900L, 2_900L, enabled = true, inEnding = true, isPlaying = true, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            null to false,
+            stepEdAutoNext(2_900L, 500L, enabled = true, inEnding = false, isPlaying = true, hasNext = true, cancelled = false),
+        )
+        assertEquals(
+            null to false,
+            stepEdAutoNext(2_900L, 500L, enabled = true, inEnding = true, isPlaying = true, hasNext = true, cancelled = true),
         )
     }
 }

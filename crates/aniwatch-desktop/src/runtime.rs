@@ -277,6 +277,43 @@ impl CoreBridge {
         self.player.lock().set_upscale_mode(mode);
     }
 
+    #[must_use]
+    pub fn player_tracks(&self) -> Vec<crate::player::MediaTrack> {
+        self.player.lock().tracks()
+    }
+
+    pub fn set_player_skip_times(
+        &self,
+        opening: Option<aniwatch_types::SkipSegment>,
+        ending: Option<aniwatch_types::SkipSegment>,
+    ) {
+        self.player.lock().set_skip_times(opening, ending);
+    }
+
+    pub fn set_player_audio_track(&self, id: i64) {
+        self.player.lock().set_audio_track(id);
+    }
+
+    pub fn set_player_sub_track(&self, id: Option<i64>) {
+        self.player.lock().set_sub_track(id);
+    }
+
+    pub fn set_sub_scale(&self, scale_pct: u16) {
+        self.player.lock().set_sub_scale(scale_pct);
+    }
+
+    pub fn set_sub_pos(&self, pos: u8) {
+        self.player.lock().set_sub_pos(pos);
+    }
+
+    pub fn set_sub_delay_ms(&self, delay_ms: i32) {
+        self.player.lock().set_sub_delay_ms(delay_ms);
+    }
+
+    pub fn set_audio_normalize(&self, enabled: bool) {
+        self.player.lock().set_audio_normalize(enabled);
+    }
+
     /// Dispatches a command onto the background Tokio runtime without blocking the UI thread.
     pub fn dispatch(&self, cmd: CoreCommand) {
         let _guard = self.runtime.enter();

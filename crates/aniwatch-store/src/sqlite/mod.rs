@@ -19,7 +19,10 @@ mod media;
 mod oauth;
 mod schema;
 mod settings;
-pub use settings::{StoredMediaTranslation, StoredPlayerState};
+pub use settings::{
+    StoredMediaTranslation, StoredPlayerAdvancedPrefs, StoredPlayerExtraPrefs, StoredPlayerState,
+    StoredWindowSize,
+};
 mod swr;
 
 #[cfg(test)]

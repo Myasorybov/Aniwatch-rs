@@ -48,12 +48,39 @@ impl AniwatchApp {
                     .zip(table.statuses.iter())
                     .filter_map(|(id, st)| (*st == WatchStatus::Completed).then_some(*id))
                     .collect();
+                let my_ids: HashSet<MediaId> = table
+                    .media_ids
+                    .iter()
+                    .zip(table.statuses.iter())
+                    .filter_map(|(id, st)| (*st != WatchStatus::Dropped).then_some(*id))
+                    .collect();
                 self.home.apply_collection(Arc::clone(&table));
                 self.catalog.set_completed_ids(completed);
+                self.calendar.set_my_media_ids(my_ids);
                 self.detail.apply_collection(&table);
                 self.library.apply_collection(table);
+                self.bridge.dispatch(CoreCommand::LoadLibraryInsights);
+                self.bridge
+                    .dispatch(CoreCommand::LoadPersonalRecommendations);
             }
             CoreEvent::AiringLoaded(table) => {
+                let now_secs = (aniwatch_types::now_unix_ms() / 1000) as i64;
+                if let Ok(alerts) = self
+                    .bridge
+                    .core()
+                    .check_new_airing_notifications(&table, now_secs)
+                {
+                    for alert in alerts.into_iter().take(3) {
+                        let msg = format!("Вышла серия {}: {}", alert.episode.get(), alert.title);
+                        ctx.toast(Some(Icon::Bell), msg.clone());
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = std::process::Command::new("notify-send")
+                                .args(["Aniwatch", &msg])
+                                .spawn();
+                        }
+                    }
+                }
                 self.calendar.apply_airing(
                     Arc::unwrap_or_clone(table),
                     &self.bridge,
@@ -81,12 +108,15 @@ impl AniwatchApp {
                 translations,
                 episodes,
             } => {
+                self.player
+                    .apply_video_sources(media_id, &translations, &episodes, &self.bridge);
                 self.detail.apply_video_sources(
                     media_id,
                     translations,
                     Box::new(Arc::unwrap_or_clone(episodes)),
                     &self.bridge,
                 );
+                self.try_pending_autoplay(ctx);
             }
             CoreEvent::StreamResolved {
                 media_id,
@@ -98,7 +128,30 @@ impl AniwatchApp {
                 self.player
                     .apply_stream_resolved(media_id, episode, *stream, &self.bridge);
             }
-            CoreEvent::ThemesLoaded { .. } | CoreEvent::ImageReady { .. } => {}
+            CoreEvent::ThemesLoaded { media_id, themes } => {
+                self.detail.apply_themes(media_id, *themes);
+            }
+            CoreEvent::SkipTimesLoaded {
+                media_id,
+                episode,
+                skips,
+            } => {
+                self.player
+                    .apply_skip_times(media_id, episode, *skips, &self.bridge);
+            }
+            CoreEvent::EpisodeFlagsLoaded { media_id, flags } => {
+                self.detail.apply_episode_flags(media_id, &flags);
+            }
+            CoreEvent::RecommendationsLoaded(table) => {
+                self.home.apply_recommendations(&table);
+            }
+            CoreEvent::LibraryInsightsLoaded(insights) => {
+                self.library.apply_insights(*insights);
+            }
+            CoreEvent::PendingSyncCountChanged(count) => {
+                self.settings.apply_pending_sync_count(count);
+            }
+            CoreEvent::ImageReady { .. } => {}
             CoreEvent::SettingsUpdated(settings) => {
                 let prefer_ru = settings.prefer_russian_titles;
                 let skin = settings.theme_skin;
@@ -116,7 +169,11 @@ impl AniwatchApp {
                 self.calendar.set_prefer_russian(prefer_ru);
                 self.detail.set_prefer_russian(prefer_ru);
                 self.shared_collection.set_prefer_russian(prefer_ru);
-                self.player.set_preferred_upscale(upscale);
+                self.player.sync_settings(
+                    upscale,
+                    settings.auto_next_episode,
+                    settings.auto_skip_opening,
+                );
                 if self.censorship_enabled != settings.censorship_enabled {
                     self.censorship_enabled = settings.censorship_enabled;
                     self.home.reset_feed();
@@ -168,6 +225,7 @@ impl AniwatchApp {
                 self.home.apply_error();
                 self.catalog.apply_error(err.clone());
                 self.detail.apply_error(err.clone());
+                self.pending_autoplay = None;
                 self.calendar.apply_error(err.clone());
                 self.shared_collection.apply_error(err);
                 self.settings.apply_error(msg.clone());

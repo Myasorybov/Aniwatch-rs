@@ -69,7 +69,9 @@ pub(super) struct RawMedia<'a> {
     pub(super) average_score: Option<u16>,
     #[serde(borrow)]
     pub(super) format: Option<Cow<'a, str>>,
-    // Detail-only optional fields:
+    // Detail-only or studio-media optional fields:
+    #[serde(rename = "type", borrow)]
+    pub(super) media_type: Option<Cow<'a, str>>,
     #[serde(borrow)]
     pub(super) banner_image: Option<Cow<'a, str>>,
     #[serde(borrow)]

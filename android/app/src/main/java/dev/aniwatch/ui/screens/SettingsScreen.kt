@@ -108,6 +108,13 @@ fun SettingsScreen(
     onConnectShikimori: (String) -> Unit,
     onSyncAccount: (FfiOAuthProvider) -> Unit,
     onDisconnectAccount: (FfiOAuthProvider) -> Unit,
+    onToggleAutoSkipEnding: (Boolean) -> Unit = {},
+    onToggleAutoNextOnEnding: (Boolean) -> Unit = {},
+    onSetSourcePriority: (Int) -> Unit = {},
+    onToggleAutoFallback: (Boolean) -> Unit = {},
+    onToggleAiringNotifications: (Boolean) -> Unit = {},
+    onToggleHideFillers: (Boolean) -> Unit = {},
+    onFlushPendingSync: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -187,6 +194,89 @@ fun SettingsScreen(
                             )
                         },
                     )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Автопропуск эндинга",
+                        subtitle = "Перескакивать ED-сегмент или переходить к следующей серии",
+                        trailing = {
+                            Switch(
+                                checked = state.autoSkipEnding,
+                                onCheckedChange = onToggleAutoSkipEnding,
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Автопереключение при начале ED (5 с)",
+                        subtitle = "Через 5 секунд после начала эндинга включать следующую серию",
+                        trailing = {
+                            Switch(
+                                checked = state.autoNextOnEnding,
+                                onCheckedChange = onToggleAutoNextOnEnding,
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Авто-переключение источника",
+                        subtitle = "Пробовать другую озвучку/источник при ошибке",
+                        trailing = {
+                            Switch(
+                                checked = state.autoFallbackSource,
+                                onCheckedChange = onToggleAutoFallback,
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Скрывать филлеры по умолчанию",
+                        subtitle = "Включать фильтр «Только канон» при открытии тайтла",
+                        trailing = {
+                            Switch(
+                                checked = state.hideFillersDefault,
+                                onCheckedChange = onToggleHideFillers,
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Уведомления о новых сериях",
+                        subtitle = "Оповещать о выходе эпизодов из «Смотрю» и «В планах»",
+                        trailing = {
+                            Switch(
+                                checked = state.airingNotifications,
+                                onCheckedChange = onToggleAiringNotifications,
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = Space.MD.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Приоритет:", style = AniType.body, color = pal.ink)
+                        AniChip(
+                            label = "AniLiberty",
+                            selected = state.sourcePriority == 0,
+                            onClick = { onSetSourcePriority(0) },
+                        )
+                        AniChip(
+                            label = "Kodik",
+                            selected = state.sourcePriority == 1,
+                            onClick = { onSetSourcePriority(1) },
+                        )
+                    }
+                    if (state.pendingSyncCount > 0u) {
+                        HairlineDivider()
+                        SettingRow(
+                            title = "Очередь авто-синхронизации: ${state.pendingSyncCount}",
+                            subtitle = "Не удалось отправить на AniList/Shikimori в офлайне",
+                            trailing = {
+                                PrimaryButton(label = "Повторить", onClick = onFlushPendingSync)
+                            },
+                        )
+                    }
                     HairlineDivider()
                     SettingRow(
                         title = "Автопереключение серий",

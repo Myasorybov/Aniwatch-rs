@@ -5,8 +5,9 @@ use aniwatch_types::video::{
     ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind,
 };
 use aniwatch_types::{
-    DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, LoadPriority, MediaDetail, MediaId,
-    ShikimoriComment, ShikimoriCommentsPage, WatchStatus,
+    AnimeThemesList, DownloadEpisodeRequest, DownloadedEpisode, EpisodeFlags, EpisodeNumber,
+    LoadPriority, MediaDetail, MediaId, SafeImageUrl, Score100, ShikimoriComment,
+    ShikimoriCommentsPage, WatchStatus,
 };
 use rust_glass::prelude::*;
 use smol_str::SmolStr;
@@ -20,7 +21,7 @@ use crate::views::player::PlayerSessionMeta;
 mod comments;
 mod episodes;
 mod hero;
-mod info;
+pub(crate) mod info;
 
 pub use hero::warm_detail_header_textures;
 
@@ -30,6 +31,11 @@ pub enum DetailAction {
     OpenGenre(SmolStr),
     OpenStudio(SmolStr),
     OpenInPlayer(Box<PlayerSessionMeta>),
+    OpenTheme {
+        media_id: MediaId,
+        title: SmolStr,
+        url: SafeImageUrl,
+    },
 }
 
 pub struct DetailView {
@@ -43,6 +49,7 @@ pub struct DetailView {
 
     pub(super) edit_status: WatchStatus,
     pub(super) edit_progress: u16,
+    pub(super) edit_score: Option<Score100>,
     pub(super) in_collection: bool,
 
     pub(super) sources_loading: bool,
@@ -69,6 +76,12 @@ pub struct DetailView {
     pub(super) comments: Vec<ShikimoriComment>,
     pub(super) comments_expanded: HashSet<u64>,
     pub(super) comments_spoilers_revealed: HashSet<u64>,
+
+    pub(super) themes_dispatched_for: Option<MediaId>,
+    pub(super) themes: Option<AnimeThemesList>,
+    pub(super) flags_dispatched_for: Option<MediaId>,
+    pub(super) episode_flags: HashMap<u16, EpisodeFlags>,
+    pub(super) hide_fillers: bool,
 }
 
 impl DetailView {
@@ -84,6 +97,7 @@ impl DetailView {
             cleaned_description: String::new(),
             edit_status: WatchStatus::Planning,
             edit_progress: 0,
+            edit_score: None,
             in_collection: false,
             sources_loading: false,
             sources_dispatched_for: None,
@@ -108,12 +122,39 @@ impl DetailView {
             comments: Vec::new(),
             comments_expanded: HashSet::new(),
             comments_spoilers_revealed: HashSet::new(),
+            themes_dispatched_for: None,
+            themes: None,
+            flags_dispatched_for: None,
+            episode_flags: HashMap::new(),
+            hide_fillers: false,
         }
     }
 
     #[must_use]
     pub fn detail_and_episodes(&self) -> Option<(&MediaDetail, &EpisodeTable)> {
         self.detail.as_ref().map(|d| (d, &self.episodes))
+    }
+
+    pub fn is_sources_ready_for(&self, id: MediaId) -> bool {
+        self.loading_id == Some(id) && !self.sources_loading
+    }
+
+    pub fn build_autoplay_session(
+        &mut self,
+        media_id: MediaId,
+        target_ep: Option<u16>,
+        bridge: &CoreBridge,
+    ) -> Option<PlayerSessionMeta> {
+        if self.loading_id != Some(media_id) || self.detail.is_none() || self.episodes.is_empty() {
+            return None;
+        }
+        let ep_num = target_ep
+            .filter(|n| self.episodes.numbers.contains(n))
+            .or_else(|| self.primary_watch_target().map(|t| t.episode))?;
+        match self.play_episode(ep_num, false, bridge) {
+            DetailAction::OpenInPlayer(meta) => Some(*meta),
+            _ => None,
+        }
     }
 
     pub fn set_prefer_russian(&mut self, prefer: bool) {
@@ -159,16 +200,26 @@ impl DetailView {
         self.comments.clear();
         self.comments_expanded.clear();
         self.comments_spoilers_revealed.clear();
+        self.themes_dispatched_for = None;
+        self.themes = None;
+        self.flags_dispatched_for = None;
+        self.episode_flags.clear();
+        self.hide_fillers = bridge
+            .core()
+            .get_player_advanced_prefs()
+            .is_ok_and(|p| p.hide_fillers_default);
 
         if let Ok(list) = bridge.core().list_collection() {
             if let Some(entry) = list.into_iter().find(|e| e.media_id == id) {
                 self.in_collection = true;
                 self.edit_status = entry.status;
                 self.edit_progress = entry.progress;
+                self.edit_score = entry.score;
             } else {
                 self.in_collection = false;
                 self.edit_status = WatchStatus::Planning;
                 self.edit_progress = 0;
+                self.edit_score = None;
             }
         }
 
@@ -213,7 +264,38 @@ impl DetailView {
             });
         }
 
+        if let Some(mal_id) = detail.card.mal_id {
+            if self.themes_dispatched_for != Some(media_id) {
+                self.themes_dispatched_for = Some(media_id);
+                bridge.dispatch(CoreCommand::LoadThemes { media_id, mal_id });
+            }
+        }
+        if self.flags_dispatched_for != Some(media_id) {
+            self.flags_dispatched_for = Some(media_id);
+            bridge.dispatch(CoreCommand::LoadEpisodeFlags {
+                media_id,
+                mal_id: detail.card.mal_id,
+            });
+        }
+
         self.detail = Some(detail);
+    }
+
+    pub fn apply_episode_flags(&mut self, media_id: MediaId, flags: &[EpisodeFlags]) {
+        if self.loading_id != Some(media_id) {
+            return;
+        }
+        self.episode_flags.clear();
+        for f in flags {
+            self.episode_flags.insert(f.episode, *f);
+        }
+    }
+
+    pub fn apply_themes(&mut self, media_id: MediaId, themes: AnimeThemesList) {
+        if self.loading_id != Some(media_id) {
+            return;
+        }
+        self.themes = Some(themes);
     }
 
     pub fn apply_comments(&mut self, page: ShikimoriCommentsPage) {
@@ -355,10 +437,12 @@ impl DetailView {
             self.in_collection = true;
             self.edit_status = table.statuses[idx];
             self.edit_progress = table.progress[idx];
+            self.edit_score = table.scores[idx];
         } else {
             self.in_collection = false;
             self.edit_status = WatchStatus::Planning;
             self.edit_progress = 0;
+            self.edit_score = None;
         }
     }
 
@@ -393,6 +477,21 @@ impl DetailView {
                 .any(|t| t.kind == self.selected_source && &t.id == id)
         });
         if !(self.user_picked_translation && has_current) {
+            let prefer_kodik = bridge
+                .core()
+                .get_player_advanced_prefs()
+                .is_ok_and(|p| p.source_priority == 1);
+            let default_pick = || {
+                let want = if prefer_kodik {
+                    VideoSourceKind::Kodik
+                } else {
+                    VideoSourceKind::Aniliberty
+                };
+                self.translations
+                    .iter()
+                    .find(|t| t.kind == want)
+                    .or_else(|| self.translations.first())
+            };
             if let Ok(Some(pref)) = bridge.core().get_media_translation_pref(media_id) {
                 if self
                     .translations
@@ -401,13 +500,13 @@ impl DetailView {
                 {
                     self.selected_source = pref.source;
                     self.selected_translation = Some(pref.translation_id);
-                } else if let Some(first) = self.translations.first() {
+                } else if let Some(first) = default_pick() {
                     self.selected_source = first.kind;
                     self.selected_translation = Some(first.id.clone());
                 } else {
                     self.selected_translation = None;
                 }
-            } else if let Some(first) = self.translations.first() {
+            } else if let Some(first) = default_pick() {
                 self.selected_source = first.kind;
                 self.selected_translation = Some(first.id.clone());
             } else {
@@ -518,6 +617,45 @@ impl DetailView {
         }
     }
 
+    pub(super) fn save_score(&mut self, score: Option<Score100>, bridge: &CoreBridge) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        self.edit_score = score;
+        self.in_collection = true;
+        bridge.dispatch(CoreCommand::SetMediaScore {
+            media_id: detail.card.id,
+            score,
+        });
+    }
+
+    pub(super) fn toggle_episode_watched(&mut self, idx: usize, bridge: &CoreBridge) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let Some(&ep_num) = self.episodes.numbers.get(idx) else {
+            return;
+        };
+        let Ok(ep) = EpisodeNumber::try_from(ep_num) else {
+            return;
+        };
+        let cur = self.episodes.watched.get(idx).copied().unwrap_or(false);
+        let next = !cur;
+        let dur = self.episodes.duration_sec.get(idx).copied().unwrap_or(0);
+        if let Some(slot) = self.episodes.watched.get_mut(idx) {
+            *slot = next;
+        }
+        if let Some(slot) = self.episodes.position_sec.get_mut(idx) {
+            *slot = if next { dur.max(61) } else { 0 };
+        }
+        bridge.dispatch(CoreCommand::MarkEpisodeWatched {
+            media_id: detail.card.id,
+            episode: ep,
+            watched: next,
+            duration_sec: dur,
+        });
+    }
+
     pub(super) fn play_episode(
         &mut self,
         ep_num: u16,
@@ -577,14 +715,18 @@ impl DetailView {
 
         DetailAction::OpenInPlayer(Box::new(PlayerSessionMeta {
             media_id,
+            mal_id: detail.card.mal_id,
             title: SmolStr::from(title_str),
             source: self.selected_source,
             translation_id: tr_id,
             translation_name: tr_name,
+            translations: self.translations.clone(),
             quality: self.selected_quality,
             episode: ep_num,
             episodes: self.episodes.clone(),
             resume_sec,
+            is_theme: false,
+            related: detail.related.to_vec(),
         }))
     }
 
@@ -654,6 +796,11 @@ impl DetailView {
                         action = overview_act;
                     }
 
+                    let quick_rel_act = info::draw_quick_related_strip(self, ui, pal);
+                    if !matches!(quick_rel_act, DetailAction::None) {
+                        action = quick_rel_act;
+                    }
+
                     ui.space(SPACE_LG);
                     let ep_act = episodes::draw_episodes_section(self, ui, bridge, pal);
                     if !matches!(ep_act, DetailAction::None) {
@@ -666,6 +813,11 @@ impl DetailView {
                     let extra_act = info::draw_extras_section(self, ui, bridge, cache, pal);
                     if !matches!(extra_act, DetailAction::None) {
                         action = extra_act;
+                    }
+
+                    let theme_act = info::draw_themes_section(self, ui, pal);
+                    if !matches!(theme_act, DetailAction::None) {
+                        action = theme_act;
                     }
 
                     comments::draw_comments_section(self, ui, bridge, cache, pal);

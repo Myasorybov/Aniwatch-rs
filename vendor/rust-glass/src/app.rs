@@ -527,6 +527,13 @@ impl<A: App> Host<A> {
                         self.redraw = true;
                     }
                 }
+                HostCommand::SetFullscreen(fullscreen) => {
+                    if let Some(l) = &self.live {
+                        let mode = fullscreen.then_some(winit::window::Fullscreen::Borderless(None));
+                        l.window.set_fullscreen(mode);
+                        self.redraw = true;
+                    }
+                }
             }
         }
     }
@@ -548,6 +555,7 @@ impl<A: App> Host<A> {
                 NamedKey::End => Key::End,
                 NamedKey::PageUp => Key::PageUp,
                 NamedKey::PageDown => Key::PageDown,
+                NamedKey::F11 => Key::F11,
                 _ => return None,
             },
             WKey::Character(s) => Key::Char(s.chars().next()?.to_ascii_lowercase()),

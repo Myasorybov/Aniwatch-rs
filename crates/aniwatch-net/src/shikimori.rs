@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
@@ -19,7 +21,10 @@ use tokio_util::sync::CancellationToken;
 use crate::client::NetClient;
 use crate::error::NetError;
 use crate::scheduler::RequestLane;
-use crate::util::{parse_iso8601_unix_secs, parse_retry_after_secs, url_encode_component};
+use crate::util::{
+    parse_iso8601_unix_secs, parse_retry_after_secs, studio_compact_key, studio_core_key,
+    url_encode_component,
+};
 
 pub const SHIKIMORI_MIRRORS: [&str; 5] = [
     "shikimori.io",
@@ -30,17 +35,115 @@ pub const SHIKIMORI_MIRRORS: [&str; 5] = [
 ];
 const SHIKI_PER_MIRROR_TIMEOUT: Duration = Duration::from_secs(8);
 const SHIKI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const SHIKI_ORIGIN_COOLDOWN: Duration = Duration::from_secs(30);
+const SHIKI_MAX_COOLED_ORIGINS: usize = 16;
 const SHIKI_PROBE_PATH: &str = "/api/animes/1";
 const MAX_SHIKI_JSON_BYTES: usize = 4 * 1024 * 1024;
 const SHIKI_UA: &str = "Aniwatch-rs/0.1";
+
+struct MirrorState {
+    working_origin: Option<SmolStr>,
+    failed_origins: SmallVec<[(SmolStr, Instant); 8]>,
+}
+
+impl MirrorState {
+    fn new(working_origin: Option<SmolStr>) -> Self {
+        Self {
+            working_origin,
+            failed_origins: SmallVec::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.failed_origins.retain(|(_, until)| *until > now);
+    }
+
+    fn is_cooled(&self, origin: &str, now: Instant) -> bool {
+        self.failed_origins
+            .iter()
+            .any(|(failed, until)| failed.as_str() == origin && *until > now)
+    }
+
+    fn cool_origin(&mut self, origin: &str, cooldown: Duration, now: Instant) {
+        self.prune_expired(now);
+        let until = now + cooldown;
+        if let Some((_, existing_until)) = self
+            .failed_origins
+            .iter_mut()
+            .find(|(failed, _)| failed.as_str() == origin)
+        {
+            if until > *existing_until {
+                *existing_until = until;
+            }
+            return;
+        }
+        if self.failed_origins.len() >= SHIKI_MAX_COOLED_ORIGINS {
+            if let Some((evict_idx, _)) = self
+                .failed_origins
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, exp))| *exp)
+            {
+                self.failed_origins.swap_remove(evict_idx);
+            }
+        }
+        self.failed_origins.push((SmolStr::from(origin), until));
+    }
+
+    fn mark_healthy(&mut self, origin: &str, update_working: bool) {
+        self.failed_origins
+            .retain(|(failed, _)| failed.as_str() != origin);
+        if update_working && self.working_origin.as_deref() != Some(origin) {
+            self.working_origin = Some(SmolStr::from(origin));
+        }
+    }
+}
+
+#[derive(Default)]
+struct StudioCache {
+    loaded: bool,
+    compact: HashMap<Box<str>, NonZeroU32>,
+    core: HashMap<Box<str>, NonZeroU32>,
+}
+
+impl StudioCache {
+    fn insert(&mut self, name: &str, id: NonZeroU32) {
+        let compact = studio_compact_key(name);
+        if !compact.is_empty() {
+            self.compact.entry(compact.into_boxed_str()).or_insert(id);
+        }
+        let core = studio_core_key(name);
+        if !core.is_empty() {
+            self.core.entry(core.into_boxed_str()).or_insert(id);
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<NonZeroU32> {
+        let compact = studio_compact_key(name);
+        if !compact.is_empty() {
+            if let Some(&id) = self.compact.get(compact.as_str()) {
+                return Some(id);
+            }
+        }
+        let core = studio_core_key(name);
+        if !core.is_empty() {
+            if let Some(&id) = self.core.get(core.as_str()) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
 
 /// Shikimori REST API client with parallel mirror race resolution and automatic failover.
 pub struct ShikimoriClient {
     net: Arc<NetClient>,
     mirrors: Vec<Box<str>>,
     scheme: &'static str,
-    working_origin: parking_lot::RwLock<Option<SmolStr>>,
+    mirror_state: parking_lot::RwLock<MirrorState>,
     resolve_mu: tokio::sync::Mutex<()>,
+    studio_cache: parking_lot::RwLock<StudioCache>,
+    studios_mu: tokio::sync::Mutex<()>,
 }
 
 impl ShikimoriClient {
@@ -63,8 +166,10 @@ impl ShikimoriClient {
             net,
             mirrors,
             scheme: "https",
-            working_origin: parking_lot::RwLock::new(seeded_origin),
+            mirror_state: parking_lot::RwLock::new(MirrorState::new(seeded_origin)),
             resolve_mu: tokio::sync::Mutex::new(()),
+            studio_cache: parking_lot::RwLock::new(StudioCache::default()),
+            studios_mu: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -82,8 +187,10 @@ impl ShikimoriClient {
             net,
             mirrors: vec![Box::from(host)],
             scheme,
-            working_origin: parking_lot::RwLock::new(Some(origin)),
+            mirror_state: parking_lot::RwLock::new(MirrorState::new(Some(origin))),
             resolve_mu: tokio::sync::Mutex::new(()),
+            studio_cache: parking_lot::RwLock::new(StudioCache::default()),
+            studios_mu: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -98,15 +205,17 @@ impl ShikimoriClient {
             net,
             mirrors,
             scheme,
-            working_origin: parking_lot::RwLock::new(None),
+            mirror_state: parking_lot::RwLock::new(MirrorState::new(None)),
             resolve_mu: tokio::sync::Mutex::new(()),
+            studio_cache: parking_lot::RwLock::new(StudioCache::default()),
+            studios_mu: tokio::sync::Mutex::new(()),
         }
     }
 
     #[must_use]
     pub fn active_mirror(&self) -> SmolStr {
-        let guard = self.working_origin.read();
-        if let Some(origin) = guard.as_deref() {
+        let guard = self.mirror_state.read();
+        if let Some(origin) = guard.working_origin.as_deref() {
             let host = origin
                 .strip_prefix("https://")
                 .or_else(|| origin.strip_prefix("http://"))
@@ -120,14 +229,31 @@ impl ShikimoriClient {
         SmolStr::from(format!("{}://{host}", self.scheme))
     }
 
-    fn invalidate_origin(&self, failed_origin: &str) {
+    fn is_origin_cooled(&self, origin: &str, now: Instant) -> bool {
+        self.mirror_state.read().is_cooled(origin, now)
+    }
+
+    fn invalidate_and_cool(&self, failed_origin: &str, cooldown: Duration) -> bool {
         if self.mirrors.len() <= 1 {
-            return;
+            return false;
         }
-        let mut guard = self.working_origin.write();
-        if guard.as_deref() == Some(failed_origin) {
-            *guard = None;
+        let mut guard = self.mirror_state.write();
+        guard.cool_origin(failed_origin, cooldown, Instant::now());
+        if guard.working_origin.as_deref() == Some(failed_origin) {
+            guard.working_origin = None;
+            return true;
         }
+        false
+    }
+
+    fn mark_origin_healthy(&self, origin: &str, update_working: bool) {
+        self.mirror_state
+            .write()
+            .mark_healthy(origin, update_working);
+    }
+
+    fn set_working_origin(&self, origin: SmolStr) {
+        self.mirror_state.write().working_origin = Some(origin);
     }
 
     async fn resolve_origin(
@@ -136,7 +262,7 @@ impl ShikimoriClient {
         cancel: &CancellationToken,
     ) -> Result<SmolStr, NetError> {
         if exclude_origin.is_none() {
-            if let Some(origin) = self.working_origin.read().clone() {
+            if let Some(origin) = self.mirror_state.read().working_origin.clone() {
                 return Ok(origin);
             }
         }
@@ -150,7 +276,7 @@ impl ShikimoriClient {
             g = self.resolve_mu.lock() => g,
         };
 
-        if let Some(origin) = self.working_origin.read().clone() {
+        if let Some(origin) = self.mirror_state.read().working_origin.clone() {
             if exclude_origin != Some(origin.as_str()) {
                 return Ok(origin);
             }
@@ -214,6 +340,7 @@ impl ShikimoriClient {
             });
         }
 
+        let mut fallback_cooled: Option<SmolStr> = None;
         let mut fallback_excluded: Option<SmolStr> = None;
         let mut last_err: Option<NetError> = None;
 
@@ -234,12 +361,20 @@ impl ShikimoriClient {
             match joined {
                 Ok(Ok(resolved)) => {
                     if exclude_origin == Some(resolved.as_str()) {
-                        fallback_excluded = Some(resolved);
+                        if fallback_excluded.is_none() {
+                            fallback_excluded = Some(resolved);
+                        }
+                        continue;
+                    }
+                    if self.is_origin_cooled(&resolved, Instant::now()) {
+                        if fallback_cooled.is_none() {
+                            fallback_cooled = Some(resolved);
+                        }
                         continue;
                     }
                     race_cancel.cancel();
                     join_set.abort_all();
-                    *self.working_origin.write() = Some(resolved.clone());
+                    self.set_working_origin(resolved.clone());
                     tracing::info!(mirror = %resolved, "resolved fastest shikimori mirror");
                     return Ok(resolved);
                 }
@@ -252,8 +387,21 @@ impl ShikimoriClient {
             }
         }
 
+        if let Some(fallback) = fallback_cooled {
+            self.set_working_origin(fallback.clone());
+            tracing::info!(
+                mirror = %fallback,
+                "all healthy shikimori mirrors failed, falling back to cooled mirror"
+            );
+            return Ok(fallback);
+        }
+
         if let Some(fallback) = fallback_excluded {
-            *self.working_origin.write() = Some(fallback.clone());
+            self.set_working_origin(fallback.clone());
+            tracing::info!(
+                mirror = %fallback,
+                "all alternate shikimori mirrors failed, falling back to previous mirror"
+            );
             return Ok(fallback);
         }
 
@@ -272,11 +420,14 @@ impl ShikimoriClient {
         let mut retried_stale = false;
 
         loop {
-            let started = std::time::Instant::now();
+            let base = Instant::now();
+            let send_offset_ms = AtomicU64::new(u64::MAX);
             let attempt = self
                 .net
                 .scheduler()
                 .run(RequestLane::ApiCritical, cancel, || async {
+                    let offset = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    send_offset_ms.store(offset, Ordering::Relaxed);
                     let resp = self
                         .net
                         .http()
@@ -323,11 +474,23 @@ impl ShikimoriClient {
                 Ok(res) => return Ok(res),
                 Err(NetError::Cancelled) => return Err(NetError::Cancelled),
                 Err(err) => {
+                    let offset = send_offset_ms.load(Ordering::Relaxed);
+                    let request_elapsed = if offset == u64::MAX {
+                        Duration::MAX
+                    } else {
+                        base.elapsed().saturating_sub(Duration::from_millis(offset))
+                    };
                     if !retried_stale
-                        && matches!(err, NetError::Transport(_))
-                        && started.elapsed() < Duration::from_secs(1)
                         && !cancel.is_cancelled()
+                        && should_retry_same_origin(&err, request_elapsed)
                     {
+                        tracing::debug!(
+                            mirror = origin,
+                            path,
+                            elapsed_ms = u64::try_from(request_elapsed.as_millis()).unwrap_or(u64::MAX),
+                            %err,
+                            "retrying shikimori request once on transient transport error"
+                        );
                         retried_stale = true;
                         continue;
                     }
@@ -345,9 +508,10 @@ impl ShikimoriClient {
         let origin = self.resolve_origin(None, cancel).await?;
         match self.fetch_from_origin(&origin, path, cancel).await {
             Ok((final_origin, bytes)) => {
-                if final_origin != origin && self.mirrors.len() > 1 {
-                    *self.working_origin.write() = Some(final_origin.clone());
-                }
+                self.mark_origin_healthy(
+                    &final_origin,
+                    final_origin != origin && self.mirrors.len() > 1,
+                );
                 Ok((final_origin, bytes))
             }
             Err(NetError::Cancelled) => Err(NetError::Cancelled),
@@ -355,13 +519,22 @@ impl ShikimoriClient {
                 if !is_rotatable_error(&err) || self.mirrors.len() <= 1 {
                     return Err(err);
                 }
-                tracing::warn!(
-                    mirror = %origin,
-                    path,
-                    %err,
-                    "shikimori mirror failed, invalidating and racing mirrors"
-                );
-                self.invalidate_origin(&origin);
+                let invalidated = self.invalidate_and_cool(&origin, origin_cooldown(&err));
+                if invalidated {
+                    tracing::warn!(
+                        mirror = %origin,
+                        path,
+                        %err,
+                        "shikimori mirror failed, invalidating and racing mirrors"
+                    );
+                } else {
+                    tracing::debug!(
+                        mirror = %origin,
+                        path,
+                        %err,
+                        "shikimori mirror failed (already invalidated), retrying on resolved mirror"
+                    );
+                }
 
                 let next_origin = match self.resolve_origin(Some(&origin), cancel).await {
                     Ok(next) => next,
@@ -371,14 +544,12 @@ impl ShikimoriClient {
 
                 match self.fetch_from_origin(&next_origin, path, cancel).await {
                     Ok((final_origin, bytes)) => {
-                        if final_origin != next_origin {
-                            *self.working_origin.write() = Some(final_origin.clone());
-                        }
+                        self.mark_origin_healthy(&final_origin, final_origin != next_origin);
                         Ok((final_origin, bytes))
                     }
                     Err(err2) => {
                         if is_rotatable_error(&err2) {
-                            self.invalidate_origin(&next_origin);
+                            self.invalidate_and_cool(&next_origin, origin_cooldown(&err2));
                         }
                         Err(err2)
                     }
@@ -441,7 +612,46 @@ impl ShikimoriClient {
         .into_boxed_slice())
     }
 
-    /// Searches Shikimori anime catalog by query, format, and genre IDs.
+    async fn resolve_studio_id(
+        &self,
+        studio_name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<NonZeroU32>, NetError> {
+        {
+            let cache = self.studio_cache.read();
+            if let Some(id) = cache.find(studio_name) {
+                return Ok(Some(id));
+            }
+            if cache.loaded {
+                return Ok(None);
+            }
+        }
+
+        let _guard = self.studios_mu.lock().await;
+        {
+            let cache = self.studio_cache.read();
+            if let Some(id) = cache.find(studio_name) {
+                return Ok(Some(id));
+            }
+            if cache.loaded {
+                return Ok(None);
+            }
+        }
+
+        let (_, bytes) = self.get_json("/api/studios", cancel).await?;
+        let entries = decode_shiki_studios(&bytes)?;
+        let mut cache = self.studio_cache.write();
+        for (name, filtered_name, id) in entries {
+            cache.insert(&name, id);
+            if let Some(filtered) = filtered_name {
+                cache.insert(&filtered, id);
+            }
+        }
+        cache.loaded = true;
+        Ok(cache.find(studio_name))
+    }
+
+    /// Searches Shikimori anime catalog by query, format, studio, and genre IDs.
     pub async fn search(
         &self,
         filter: &SearchFilter,
@@ -453,6 +663,24 @@ impl ShikimoriClient {
         let page = filter.page.max(1);
         let censored_flag = if censored { "true" } else { "false" };
         let mut path = format!("/api/animes?limit={limit}&page={page}&censored={censored_flag}");
+        let studio_name = filter
+            .studio
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut has_studio = false;
+        if let Some(name) = studio_name {
+            let Some(studio_id) = self.resolve_studio_id(name, cancel).await? else {
+                return Ok(SearchResults {
+                    query: filter.query.clone(),
+                    cards: MediaCardTable::new(),
+                    has_more: false,
+                    page,
+                });
+            };
+            path.push_str(&format!("&studio={}", studio_id.get()));
+            has_studio = true;
+        }
         let trimmed = filter.query.trim();
         if !trimmed.is_empty() {
             path.push_str("&search=");
@@ -493,7 +721,11 @@ impl ShikimoriClient {
             CatalogSort::Score => "ranked",
             CatalogSort::Newest => "aired_on",
         };
-        if trimmed.is_empty() || !genre_ids.is_empty() || filter.sort != CatalogSort::Popularity {
+        if trimmed.is_empty()
+            || !genre_ids.is_empty()
+            || has_studio
+            || filter.sort != CatalogSort::Popularity
+        {
             path.push_str("&order=");
             path.push_str(order);
         }
@@ -522,7 +754,13 @@ impl ShikimoriClient {
             self.fetch_related_anime(mal_id, cancel),
         );
         let (origin, bytes) = detail_res?;
-        let mut detail = decode_shiki_detail(&bytes, &origin)?;
+        let (mut detail, studio_ids) = decode_shiki_detail_with_studio_ids(&bytes, &origin)?;
+        if !studio_ids.is_empty() {
+            let mut cache = self.studio_cache.write();
+            for (name, id) in studio_ids {
+                cache.insert(&name, id);
+            }
+        }
         if let Ok(related) = related_res {
             detail.related = related;
         }
@@ -667,8 +905,12 @@ struct RawShikiGenre<'a> {
 
 #[derive(Deserialize)]
 struct RawShikiStudio<'a> {
+    #[serde(default)]
+    id: Option<u32>,
     #[serde(borrow)]
     name: Cow<'a, str>,
+    #[serde(default, borrow)]
+    filtered_name: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -999,6 +1241,39 @@ pub fn decode_shiki_cards_filtered(
 
 /// Decodes a Shikimori `/api/animes/:id` JSON response into a [`MediaDetail`].
 pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetail, NetError> {
+    decode_shiki_detail_with_studio_ids(json_bytes, origin).map(|(detail, _)| detail)
+}
+
+fn decode_shiki_studios(
+    json_bytes: &[u8],
+) -> Result<Vec<(SmolStr, Option<SmolStr>, NonZeroU32)>, NetError> {
+    let raw: Vec<RawShikiStudio<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some(id) = entry.id.and_then(NonZeroU32::new) else {
+            continue;
+        };
+        let name = entry.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let filtered = entry
+            .filtered_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        out.push((SmolStr::from(name), filtered, id));
+    }
+    Ok(out)
+}
+
+type ShikiStudioIds = SmallVec<[(SmolStr, NonZeroU32); 4]>;
+
+fn decode_shiki_detail_with_studio_ids(
+    json_bytes: &[u8],
+    origin: &str,
+) -> Result<(MediaDetail, ShikiStudioIds), NetError> {
     let raw: RawShikiDetail<'_> = sonic_rs::from_slice(json_bytes)?;
     let id = MediaId::try_from(raw.id)
         .map_err(|_| NetError::Decode(SmolStr::new_static("invalid shikimori anime id")))?;
@@ -1041,10 +1316,15 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         .into();
 
     let mut studios: SmallVec<[SmolStr; 4]> = SmallVec::new();
+    let mut studio_ids: SmallVec<[(SmolStr, NonZeroU32); 4]> = SmallVec::new();
     for s in raw.studios.into_iter().take(4) {
         let name = s.name.trim();
         if !name.is_empty() {
-            studios.push(SmolStr::from(name));
+            let smol = SmolStr::from(name);
+            if let Some(id) = s.id.and_then(NonZeroU32::new) {
+                studio_ids.push((smol.clone(), id));
+            }
+            studios.push(smol);
         }
     }
 
@@ -1077,21 +1357,24 @@ pub fn decode_shiki_detail(json_bytes: &[u8], origin: &str) -> Result<MediaDetai
         resolve_shiki_image(origin, s.original.as_deref().or(s.preview.as_deref()))
     });
 
-    Ok(MediaDetail {
-        card,
-        native_title: None,
-        russian_title,
-        banner_url,
-        description,
-        studios,
-        tags: Box::new([]),
-        duration_mins: raw.duration.filter(|&d| d > 0),
-        season: None,
-        is_adult: raw.rating.as_deref() == Some("rx"),
-        shiki_score,
-        related: Box::new([]),
-        characters: Box::new([]),
-    })
+    Ok((
+        MediaDetail {
+            card,
+            native_title: None,
+            russian_title,
+            banner_url,
+            description,
+            studios,
+            tags: Box::new([]),
+            duration_mins: raw.duration.filter(|&d| d > 0),
+            season: None,
+            is_adult: raw.rating.as_deref() == Some("rx"),
+            shiki_score,
+            related: Box::new([]),
+            characters: Box::new([]),
+        },
+        studio_ids,
+    ))
 }
 
 /// Decodes a Shikimori `/api/animes/:id/related` JSON array into sorted [`RelatedMedia`] entries.
@@ -1622,6 +1905,43 @@ fn is_rotatable_error(err: &NetError) -> bool {
         || matches!(err, NetError::HttpStatus { status, .. } if *status >= 500)
 }
 
+fn origin_cooldown(err: &NetError) -> Duration {
+    match err {
+        NetError::RateLimited { retry_after_secs } => {
+            SHIKI_ORIGIN_COOLDOWN.max(Duration::from_secs((*retry_after_secs).min(120)))
+        }
+        _ => SHIKI_ORIGIN_COOLDOWN,
+    }
+}
+
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn should_retry_same_origin(err: &NetError, request_elapsed: Duration) -> bool {
+    let NetError::Transport(msg) = err else {
+        return false;
+    };
+    if contains_ascii_icase(msg, "timed out") || contains_ascii_icase(msg, "timeout") {
+        return false;
+    }
+    if request_elapsed < Duration::from_secs(1) {
+        return true;
+    }
+    contains_ascii_icase(msg, "connection reset")
+        || contains_ascii_icase(msg, "broken pipe")
+        || contains_ascii_icase(msg, "connection closed before message completed")
+        || contains_ascii_icase(msg, "unexpected eof")
+        || contains_ascii_icase(msg, "incomplete message")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2111,10 +2431,12 @@ mod tests {
                 Box::from(good_addr.to_string()),
             ],
             scheme: "http",
-            working_origin: parking_lot::RwLock::new(Some(SmolStr::from(format!(
+            mirror_state: parking_lot::RwLock::new(MirrorState::new(Some(SmolStr::from(format!(
                 "http://{bad_addr}"
-            )))),
+            ))))),
             resolve_mu: tokio::sync::Mutex::new(()),
+            studio_cache: parking_lot::RwLock::new(StudioCache::default()),
+            studios_mu: tokio::sync::Mutex::new(()),
         };
         let cancel = CancellationToken::new();
 
@@ -2183,5 +2505,288 @@ mod tests {
         assert_eq!(nodes[1].relation.as_str(), "SEQUEL");
         assert_eq!(nodes[2].mal_id.get(), 30);
         assert_eq!(nodes[2].relation.as_str(), "FRANCHISE");
+    }
+
+    async fn spawn_path_router_server(
+        responses: Vec<(&'static str, &'static str, &'static str, &'static str, Duration)>,
+    ) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = Arc::new(responses);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let responses = Arc::clone(&responses);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (_, status_line, content_type, body, delay) = responses
+                        .iter()
+                        .find(|(p, ..)| *p == req_path)
+                        .copied()
+                        .unwrap_or(("/", "404 Not Found", "text/plain", "not found", Duration::ZERO));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        addr
+    }
+
+    #[tokio::test]
+    async fn failover_cools_failed_origin_and_avoids_ping_pong() {
+        let addr_a = spawn_path_router_server(vec![
+            ("/api/animes/1", "200 OK", "application/json", r#"{"id":1,"topic_id":11}"#, Duration::ZERO),
+            ("/api/animes/2", "503 Service Unavailable", "text/plain", "down", Duration::ZERO),
+        ])
+        .await;
+        let addr_b = spawn_path_router_server(vec![
+            ("/api/animes/1", "200 OK", "application/json", r#"{"id":1,"topic_id":22}"#, Duration::ZERO),
+            ("/api/animes/2", "200 OK", "application/json", r#"{"id":2,"topic_id":202}"#, Duration::ZERO),
+            ("/api/animes/3", "503 Service Unavailable", "text/plain", "down", Duration::ZERO),
+        ])
+        .await;
+        let addr_c = spawn_path_router_server(vec![
+            ("/api/animes/1", "200 OK", "application/json", r#"{"id":1,"topic_id":33}"#, Duration::from_millis(80)),
+            ("/api/animes/3", "200 OK", "application/json", r#"{"id":3,"topic_id":303}"#, Duration::ZERO),
+        ])
+        .await;
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient {
+            net,
+            mirrors: vec![
+                Box::from(addr_a.to_string()),
+                Box::from(addr_b.to_string()),
+                Box::from(addr_c.to_string()),
+            ],
+            scheme: "http",
+            mirror_state: parking_lot::RwLock::new(MirrorState::new(Some(SmolStr::from(format!(
+                "http://{addr_a}"
+            ))))),
+            resolve_mu: tokio::sync::Mutex::new(()),
+            studio_cache: parking_lot::RwLock::new(StudioCache::default()),
+            studios_mu: tokio::sync::Mutex::new(()),
+        };
+        let cancel = CancellationToken::new();
+
+        // Fail on A -> A is cooled -> fast B wins over slower C.
+        let t2 = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(2).unwrap()), &cancel)
+            .await
+            .expect("B should win after A fails");
+        assert_eq!(t2, Some(202));
+        assert_eq!(client.active_mirror().as_str(), addr_b.to_string());
+
+        // Fail on B -> both A and B are cooled -> slower healthy C must win instead of ping-ponging to A.
+        let t3 = client
+            .fetch_anime_topic_id(MalId::new(std::num::NonZeroU32::new(3).unwrap()), &cancel)
+            .await
+            .expect("C should win instead of ping-ponging back to cooled A");
+        assert_eq!(t3, Some(303));
+        assert_eq!(client.active_mirror().as_str(), addr_c.to_string());
+    }
+
+    #[tokio::test]
+    async fn resolve_origin_demotes_redirect_to_cooled_origin_and_falls_back_when_needed() {
+        let (cooled_addr, _) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":111}"#,
+            "",
+            Duration::ZERO,
+        )
+        .await;
+        let loc_header: &'static str =
+            Box::leak(format!("Location: http://{cooled_addr}/api/animes/1\r\n").into_boxed_str());
+        let (redir_addr, _) =
+            spawn_test_server("302 Found", "text/html", "", loc_header, Duration::ZERO).await;
+        let (healthy_addr, _) = spawn_test_server(
+            "200 OK",
+            "application/json",
+            r#"{"id":1,"topic_id":222}"#,
+            "",
+            Duration::from_millis(60),
+        )
+        .await;
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_mirrors(
+            net.clone(),
+            "http",
+            vec![
+                Box::from(redir_addr.to_string()),
+                Box::from(healthy_addr.to_string()),
+            ],
+        );
+        let cooled_origin = format!("http://{cooled_addr}");
+        client.invalidate_and_cool(&cooled_origin, Duration::from_secs(30));
+
+        let cancel = CancellationToken::new();
+        let resolved = client.resolve_origin(None, &cancel).await.unwrap();
+        assert_eq!(resolved.as_str(), format!("http://{healthy_addr}"));
+
+        // If the cooled redirect target is the only reachable mirror, fall back instead of failing.
+        let fallback_client = ShikimoriClient::with_mirrors(
+            net,
+            "http",
+            vec![
+                Box::from(redir_addr.to_string()),
+                Box::from(cooled_addr.to_string()),
+            ],
+        );
+        fallback_client.invalidate_and_cool(&cooled_origin, Duration::from_secs(30));
+        let fallback = fallback_client
+            .resolve_origin(Some("http://127.0.0.1:1"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(fallback.as_str(), cooled_origin);
+    }
+
+    #[test]
+    fn transient_retry_policy_retries_resets_but_never_timeouts() {
+        let reset = NetError::Transport(SmolStr::new_static(
+            "error sending request: client error (SendRequest): connection error: connection reset",
+        ));
+        assert!(should_retry_same_origin(&reset, Duration::from_secs(3)));
+
+        let eof = NetError::Transport(SmolStr::new_static(
+            "error sending request: unexpected EOF during handshake",
+        ));
+        assert!(should_retry_same_origin(&eof, Duration::from_secs(2)));
+
+        let fast_drop = NetError::Transport(SmolStr::new_static("connection refused"));
+        assert!(should_retry_same_origin(&fast_drop, Duration::from_millis(50)));
+        assert!(!should_retry_same_origin(&fast_drop, Duration::from_secs(2)));
+
+        let timeout = NetError::Transport(SmolStr::new_static(
+            "error sending request: operation timed out",
+        ));
+        assert!(!should_retry_same_origin(&timeout, Duration::from_millis(100)));
+        assert!(!should_retry_same_origin(&timeout, Duration::from_secs(8)));
+
+        let status_503 = NetError::HttpStatus {
+            status: 503,
+            message: SmolStr::new_static("Service Unavailable"),
+        };
+        assert!(!should_retry_same_origin(&status_503, Duration::from_millis(10)));
+    }
+
+    #[tokio::test]
+    async fn search_with_studio_resolves_caches_and_filters_on_shikimori() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&paths);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let req_path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                paths_srv.lock().unwrap().push(req_path.clone());
+
+                let body = if req_path == "/api/studios" {
+                    r#"[{"id":11,"name":"Madhouse","filtered_name":"Madhouse"},{"id":1,"name":"Studio Pierrot","filtered_name":"Pierrot"}]"#
+                } else if req_path.starts_with("/api/animes/52991/related") {
+                    r#"[]"#
+                } else if req_path.starts_with("/api/animes/52991") {
+                    r#"{"id":52991,"name":"Sousou no Frieren","russian":"Фрирен","kind":"tv","score":"9.2","episodes":28,"aired_on":"2023-09-29","studios":[{"id":42,"name":"Seeded Studio"}],"genres":[],"screenshots":[]}"#
+                } else {
+                    r#"[{"id":52991,"name":"Sousou no Frieren","russian":"Фрирен","kind":"tv","score":"9.2","episodes":28,"aired_on":"2023-09-29"}]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(crate::client::NetClient::new(&cfg).unwrap());
+        let client = ShikimoriClient::with_base_url(net, &format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+
+        // Detail response seeds studio ID 42 directly before /api/studios is loaded.
+        let mal_id = MalId::try_from(52991u32).unwrap();
+        let detail = client.fetch_media_detail(mal_id, &cancel).await.unwrap();
+        assert_eq!(detail.studios.as_slice(), &[SmolStr::new_static("Seeded Studio")]);
+
+        let mut filter = SearchFilter {
+            query: SmolStr::default(),
+            format: None,
+            season: None,
+            year: None,
+            genres: SmallVec::new(),
+            studio: Some(SmolStr::new_static("Seeded Studio")),
+            page: 1,
+            sort: CatalogSort::Score,
+        };
+        let seeded = client.search(&filter, 24, true, &cancel).await.unwrap();
+        assert_eq!(seeded.cards.len(), 1);
+
+        // "Pierrot" triggers a single /api/studios fetch and matches "Studio Pierrot" (id=1).
+        filter.studio = Some(SmolStr::new_static("Pierrot"));
+        let pierrot = client.search(&filter, 24, true, &cancel).await.unwrap();
+        assert_eq!(pierrot.cards.len(), 1);
+
+        // Cached studio ID avoids re-fetching /api/studios.
+        filter.studio = Some(SmolStr::new_static("Madhouse"));
+        let madhouse = client.search(&filter, 24, true, &cancel).await.unwrap();
+        assert_eq!(madhouse.cards.len(), 1);
+
+        // Unknown studio returns empty without calling /api/animes.
+        filter.studio = Some(SmolStr::new_static("NoSuchStudio"));
+        let missing = client.search(&filter, 24, true, &cancel).await.unwrap();
+        assert!(missing.cards.is_empty());
+        assert!(!missing.has_more);
+
+        let recorded = paths.lock().unwrap();
+        assert_eq!(recorded.iter().filter(|p| p.as_str() == "/api/studios").count(), 1);
+        assert!(recorded.iter().any(|p| p.contains("&studio=42") && p.contains("&order=ranked")));
+        assert!(recorded.iter().any(|p| p.contains("&studio=1") && p.contains("&order=ranked")));
+        assert!(recorded.iter().any(|p| p.contains("&studio=11") && p.contains("&order=ranked")));
+        assert_eq!(recorded.iter().filter(|p| p.starts_with("/api/animes?")).count(), 3);
     }
 }

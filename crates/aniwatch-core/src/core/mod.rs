@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aniwatch_net::{
-    AniListClient, AnilibertyClient, AnilibertyRelease, AnimeThemesClient, DatasetClient,
-    HlsProxy, KodikClient, KodikTranslationData, NetClient, NetConfig, OAuthClient, ProxyMode,
-    ProxySettings, ShikimoriClient, Singleflight, ANILIBERTY_API_BASE, ANILIST_GRAPHQL_ENDPOINT,
-    ANILIST_OAUTH_BASE, ANIMETHEMES_GRAPHQL_ENDPOINT, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
-    SHIKIMORI_OAUTH_BASE,
+    AniListClient, AniSkipClient, AnilibertyClient, AnilibertyRelease, AnimeThemesClient,
+    DatasetClient, HlsProxy, JikanClient, KodikClient, KodikTranslationData, NetClient, NetConfig,
+    OAuthClient, ProxyMode, ProxySettings, ShikimoriClient, Singleflight, ANILIBERTY_API_BASE,
+    ANILIST_GRAPHQL_ENDPOINT, ANILIST_OAUTH_BASE, ANIMETHEMES_GRAPHQL_ENDPOINT, ANISKIP_API_BASE,
+    KODIK_PLAYER_BASE, KODIK_SEARCH_BASE, SHIKIMORI_OAUTH_BASE,
 };
 use aniwatch_store::{BlobStore, SqliteStore, StoredProxyConfig, StoredProxyMode};
 pub(crate) use aniwatch_types::now_unix_ms;
@@ -110,6 +110,7 @@ pub struct CoreConfig {
     pub kodik_search_base: Option<Box<str>>,
     pub kodik_player_base: Option<Box<str>>,
     pub animethemes_endpoint: Option<Box<str>>,
+    pub aniskip_base: Option<Box<str>>,
     pub proxy: ProxySettings,
     pub home_ttl_secs: u64,
     pub detail_ttl_secs: u64,
@@ -136,6 +137,7 @@ impl CoreConfig {
             kodik_search_base: None,
             kodik_player_base: None,
             animethemes_endpoint: None,
+            aniskip_base: None,
             proxy: ProxySettings::default(),
             home_ttl_secs: DEFAULT_HOME_TTL_SECS,
             detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
@@ -158,6 +160,7 @@ impl CoreConfig {
             kodik_search_base: None,
             kodik_player_base: None,
             animethemes_endpoint: None,
+            aniskip_base: None,
             proxy: ProxySettings::default(),
             home_ttl_secs: DEFAULT_HOME_TTL_SECS,
             detail_ttl_secs: DEFAULT_DETAIL_TTL_SECS,
@@ -173,6 +176,8 @@ pub(super) struct NetClients {
     pub(super) aniliberty: Arc<AnilibertyClient>,
     pub(super) kodik: Arc<KodikClient>,
     pub(super) animethemes: Arc<AnimeThemesClient>,
+    pub(super) aniskip: Arc<AniSkipClient>,
+    pub(super) jikan: Arc<JikanClient>,
     pub(super) oauth: Arc<OAuthClient>,
     pub(super) images: Arc<ImagePipeline>,
     pub(super) net: Arc<NetClient>,
@@ -195,6 +200,7 @@ pub struct AppCore {
     pub(super) kodik_search_base: Option<Box<str>>,
     pub(super) kodik_player_base: Option<Box<str>>,
     pub(super) animethemes_endpoint: Option<Box<str>>,
+    pub(super) aniskip_base: Option<Box<str>>,
     pub(super) https_only: bool,
     pub(super) home_ttl_secs: u64,
     pub(super) detail_ttl_secs: u64,
@@ -262,6 +268,14 @@ pub(super) fn build_net_clients(
             .as_deref()
             .unwrap_or(ANIMETHEMES_GRAPHQL_ENDPOINT),
     ));
+    let aniskip = Arc::new(AniSkipClient::with_base_url(
+        Arc::clone(&net),
+        config
+            .aniskip_base
+            .as_deref()
+            .unwrap_or(ANISKIP_API_BASE),
+    ));
+    let jikan = Arc::new(JikanClient::new(Arc::clone(&net)));
     let oauth = Arc::new(OAuthClient::with_endpoints(
         Arc::clone(&net),
         endpoint,
@@ -287,6 +301,8 @@ pub(super) fn build_net_clients(
         aniliberty,
         kodik,
         animethemes,
+        aniskip,
+        jikan,
         oauth,
         images,
         net,
@@ -385,6 +401,7 @@ impl AppCore {
             kodik_search_base: config.kodik_search_base.clone(),
             kodik_player_base: config.kodik_player_base.clone(),
             animethemes_endpoint: config.animethemes_endpoint.clone(),
+            aniskip_base: config.aniskip_base.clone(),
             https_only: config.https_only,
             home_ttl_secs: config.home_ttl_secs,
             detail_ttl_secs: config.detail_ttl_secs,
@@ -763,6 +780,69 @@ impl CoreHandle {
                 let _ = self
                     .resolve_shared_collection(&source_url, *payload)
                     .await?;
+            }
+            CoreCommand::LoadSkipTimes {
+                media_id,
+                mal_id,
+                episode,
+            } => {
+                let _ = self.load_skip_times(media_id, mal_id, episode).await?;
+            }
+            CoreCommand::DeleteWatchHistoryItem { media_id, episode } => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.delete_watch_history_item(media_id, episode)
+                })
+                .await??;
+            }
+            CoreCommand::ClearWatchHistory => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || this.clear_watch_history()).await??;
+            }
+            CoreCommand::SetMediaScore { media_id, score } => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || this.set_media_score(media_id, score))
+                    .await??;
+            }
+            CoreCommand::MarkEpisodeWatched {
+                media_id,
+                episode,
+                watched,
+                duration_sec,
+            } => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.mark_episode_watched(media_id, episode, watched, duration_sec)
+                })
+                .await??;
+            }
+            CoreCommand::BatchSetWatchStatus { media_ids, status } => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.batch_set_watch_status(&media_ids, status)
+                })
+                .await??;
+            }
+            CoreCommand::BatchDeleteCollection(media_ids) => {
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || this.batch_delete_collection(&media_ids))
+                    .await??;
+            }
+            CoreCommand::LoadEpisodeFlags { media_id, mal_id } => {
+                let _ = self.load_episode_flags(media_id, mal_id).await?;
+            }
+            CoreCommand::LoadPersonalRecommendations => {
+                let _ = self.load_personal_recommendations().await?;
+            }
+            CoreCommand::LoadLibraryInsights => {
+                let this = self.clone();
+                let insights =
+                    tokio::task::spawn_blocking(move || this.get_library_insights()).await??;
+                self.0
+                    .emit(CoreEvent::LibraryInsightsLoaded(Box::new(insights)));
+            }
+            CoreCommand::FlushPendingSync => {
+                let _ = self.flush_pending_sync().await?;
             }
         }
         Ok(())

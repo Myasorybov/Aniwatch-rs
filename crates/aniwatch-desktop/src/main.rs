@@ -7,9 +7,21 @@
 use std::str::FromStr;
 
 use aniwatch_desktop::views::shell::AniwatchApp;
-use rust_glass::{Options, run};
+use rust_glass::{Options, WindowIcon, run};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+
+fn load_window_icon() -> Option<WindowIcon> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(WindowIcon {
+        width,
+        height,
+        rgba: img.into_raw(),
+    })
+}
 
 fn default_log_targets() -> Targets {
     Targets::new()
@@ -75,17 +87,19 @@ fn main() -> Result<(), String> {
     }
     aniwatch_desktop::deeplink::register_url_scheme_handler();
 
+    let app = AniwatchApp::new_with_link(initial_link);
     let options = Options {
         title: "Aniwatch".into(),
-        size: (1360.0, 860.0),
+        size: app.saved_window_size(),
         min_size: (960.0, 640.0),
         vsync: true,
         low_power: false,
+        icon: load_window_icon(),
         title_bar_follows_theme: true,
         ..Default::default()
     };
 
-    run(options, AniwatchApp::new_with_link(initial_link))
+    run(options, app)
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{
     ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchPosition,
 };
-use aniwatch_types::{EpisodeNumber, MalId, MediaId, SafeImageUrl};
+use aniwatch_types::{EpisodeNumber, EpisodeSkipTimes, MalId, MediaId, SafeImageUrl, SkipSegment};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
@@ -680,8 +680,153 @@ pub fn merge_watch_positions(episodes: &mut EpisodeTable, positions: &[WatchPosi
 }
 
 const ANIMETHEMES_TTL_SECS: u64 = 7 * 86_400;
+const ANISKIP_TTL_SECS: u64 = 7 * 86_400;
+const ANISKIP_EMPTY_TTL_SECS: u64 = 86_400;
 
 impl CoreHandle {
+    /// Loads OP/ED skip timecodes for `(media_id, episode)`, preferring cached AniLiberty
+    /// timecodes and enriching missing opening/ending markers from AniSkip v2 (cached in SQLite).
+    pub async fn load_skip_times(
+        &self,
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        episode: EpisodeNumber,
+    ) -> Result<EpisodeSkipTimes, CoreError> {
+        let alib_skips = {
+            let cache = self.0.video_sources.lock();
+            cache
+                .get(&media_id)
+                .and_then(|s| s.aniliberty.as_ref())
+                .map(|rel| {
+                    let opening = rel
+                        .episodes
+                        .find_by_number(episode.get())
+                        .and_then(|idx| rel.episodes.get(idx))
+                        .and_then(|ep| {
+                            SkipSegment::new(ep.opening_start_sec?, ep.opening_end_sec?)
+                        });
+                    let ending = rel.ending_for_episode(episode.get());
+                    EpisodeSkipTimes { opening, ending }
+                })
+                .unwrap_or_default()
+        };
+
+        if alib_skips.opening.is_some() && alib_skips.ending.is_some() {
+            self.0.emit(CoreEvent::SkipTimesLoaded {
+                media_id,
+                episode,
+                skips: Box::new(alib_skips),
+            });
+            return Ok(alib_skips);
+        }
+
+        let db = Arc::clone(&self.0.db);
+        let resolved_mal = match mal_id {
+            Some(m) => Some(m),
+            None => tokio::task::spawn_blocking(move || db.lookup_mal_id(media_id)).await??,
+        };
+        let Some(mal) = resolved_mal else {
+            if alib_skips.opening.is_some() || alib_skips.ending.is_some() {
+                self.0.emit(CoreEvent::SkipTimesLoaded {
+                    media_id,
+                    episode,
+                    skips: Box::new(alib_skips),
+                });
+            }
+            return Ok(alib_skips);
+        };
+
+        let key = format!("aniskip:mal:{}:ep:{}:v1", mal.get(), episode.get());
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let key_clone = key.clone();
+        let lookup = tokio::task::spawn_blocking(move || {
+            db.swr_get::<EpisodeSkipTimes>(&key_clone, now_ms)
+        })
+        .await??;
+
+        let merge = |fallback: EpisodeSkipTimes| EpisodeSkipTimes {
+            opening: alib_skips.opening.or(fallback.opening),
+            ending: alib_skips.ending.or(fallback.ending),
+        };
+
+        if let Some((cached, stale)) = lookup.into_hit() {
+            let merged = merge(cached);
+            self.0.emit(CoreEvent::SkipTimesLoaded {
+                media_id,
+                episode,
+                skips: Box::new(merged),
+            });
+            if stale {
+                let bg = self.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    if let Ok(fresh) = bg.0.clients().aniskip.fetch_skip_times(mal, episode, &cancel).await {
+                        let ttl = if fresh.opening.is_some() || fresh.ending.is_some() {
+                            ANISKIP_TTL_SECS
+                        } else {
+                            ANISKIP_EMPTY_TTL_SECS
+                        };
+                        let db = Arc::clone(&bg.0.db);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db.swr_set(&key, &fresh, now_unix_ms(), ttl, None)
+                        })
+                        .await;
+                        let merged_fresh = EpisodeSkipTimes {
+                            opening: alib_skips.opening.or(fresh.opening),
+                            ending: alib_skips.ending.or(fresh.ending),
+                        };
+                        bg.0.emit(CoreEvent::SkipTimesLoaded {
+                            media_id,
+                            episode,
+                            skips: Box::new(merged_fresh),
+                        });
+                    }
+                });
+            }
+            return Ok(merged);
+        }
+
+        let cancel = CancellationToken::new();
+        let fetched = match self
+            .0
+            .clients()
+            .aniskip
+            .fetch_skip_times(mal, episode, &cancel)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(mal_id = mal.get(), episode = episode.get(), %err, "aniskip fetch failed");
+                if alib_skips.opening.is_some() || alib_skips.ending.is_some() {
+                    self.0.emit(CoreEvent::SkipTimesLoaded {
+                        media_id,
+                        episode,
+                        skips: Box::new(alib_skips),
+                    });
+                }
+                return Ok(alib_skips);
+            }
+        };
+
+        let ttl = if fetched.opening.is_some() || fetched.ending.is_some() {
+            ANISKIP_TTL_SECS
+        } else {
+            ANISKIP_EMPTY_TTL_SECS
+        };
+        let db = Arc::clone(&self.0.db);
+        tokio::task::spawn_blocking(move || db.swr_set(&key, &fetched, now_unix_ms(), ttl, None))
+            .await??;
+
+        let merged = merge(fetched);
+        self.0.emit(CoreEvent::SkipTimesLoaded {
+            media_id,
+            episode,
+            skips: Box::new(merged),
+        });
+        Ok(merged)
+    }
+
     /// Loads OP/ED themes from AnimeThemes.moe with 7-day SQLite SWR caching.
     pub async fn load_themes(
         &self,
@@ -741,5 +886,95 @@ impl CoreHandle {
             themes: Box::new(themes.clone()),
         });
         Ok(themes)
+    }
+
+    /// Loads episode filler/recap flags from Jikan v4 with SQLite SWR caching (7d non-empty / 24h empty).
+    pub async fn load_episode_flags(
+        &self,
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+    ) -> Result<Vec<aniwatch_types::EpisodeFlags>, CoreError> {
+        let mal = match mal_id {
+            Some(m) => m,
+            None => {
+                let db = Arc::clone(&self.0.db);
+                match tokio::task::spawn_blocking(move || db.lookup_mal_id(media_id)).await?? {
+                    Some(m) => m,
+                    None => {
+                        self.0.emit(CoreEvent::EpisodeFlagsLoaded {
+                            media_id,
+                            flags: Box::new([]),
+                        });
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        };
+
+        let key = format!("jikan:flags:mal:{}:v1", mal.get());
+        let db = Arc::clone(&self.0.db);
+        let key_c = key.clone();
+        let cached: aniwatch_store::CacheLookup<Vec<aniwatch_types::EpisodeFlags>> =
+            tokio::task::spawn_blocking(move || db.swr_get(&key_c, now_unix_ms())).await??;
+
+        if let Some((flags, stale)) = cached.into_hit() {
+            self.0.emit(CoreEvent::EpisodeFlagsLoaded {
+                media_id,
+                flags: flags.clone().into_boxed_slice(),
+            });
+            if stale {
+                let bg = self.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    if let Ok(fresh) = bg.0.clients().jikan.fetch_episode_flags(mal, &cancel).await {
+                        let ttl = if fresh.is_empty() {
+                            ANISKIP_EMPTY_TTL_SECS
+                        } else {
+                            ANISKIP_TTL_SECS
+                        };
+                        let db = Arc::clone(&bg.0.db);
+                        let store_copy = fresh.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db.swr_set(&key, &store_copy, now_unix_ms(), ttl, None)
+                        })
+                        .await;
+                        bg.0.emit(CoreEvent::EpisodeFlagsLoaded {
+                            media_id,
+                            flags: fresh.into_boxed_slice(),
+                        });
+                    }
+                });
+            }
+            return Ok(flags);
+        }
+
+        let cancel = CancellationToken::new();
+        let fetched = match self
+            .0
+            .clients()
+            .jikan
+            .fetch_episode_flags(mal, &cancel)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::debug!(mal_id = mal.get(), %err, "jikan episode flags fetch failed");
+                return Ok(Vec::new());
+            }
+        };
+        let ttl = if fetched.is_empty() {
+            ANISKIP_EMPTY_TTL_SECS
+        } else {
+            ANISKIP_TTL_SECS
+        };
+        let db = Arc::clone(&self.0.db);
+        let to_store = fetched.clone();
+        tokio::task::spawn_blocking(move || db.swr_set(&key, &to_store, now_unix_ms(), ttl, None))
+            .await??;
+        self.0.emit(CoreEvent::EpisodeFlagsLoaded {
+            media_id,
+            flags: fetched.clone().into_boxed_slice(),
+        });
+        Ok(fetched)
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
-use aniwatch_types::SafeImageUrl;
+use aniwatch_types::{SafeImageUrl, SkipSegment};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -25,9 +25,17 @@ pub struct AnilibertyRelease {
     pub alias: SmolStr,
     pub title: SmolStr,
     pub episodes: EpisodeTable,
+    pub ending_skips: Vec<(u16, SkipSegment)>,
 }
 
 impl AnilibertyRelease {
+    #[must_use]
+    pub fn ending_for_episode(&self, episode: u16) -> Option<SkipSegment> {
+        self.ending_skips
+            .iter()
+            .find(|(num, _)| *num == episode)
+            .map(|(_, seg)| *seg)
+    }
     #[must_use]
     pub fn to_translation_option(&self) -> TranslationOption {
         TranslationOption {
@@ -184,6 +192,7 @@ struct RawAniEpisode<'a> {
     ordinal: Option<f64>,
     duration: Option<f64>,
     opening: Option<RawAniSkip>,
+    ending: Option<RawAniSkip>,
     #[serde(borrow)]
     hls_480: Option<Cow<'a, str>>,
     #[serde(borrow)]
@@ -214,6 +223,7 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
 
     let raw_eps = raw.episodes.unwrap_or_default();
     let mut episodes = EpisodeTable::with_capacity(raw_eps.len());
+    let mut ending_skips = Vec::new();
 
     for (idx, maybe_ep) in raw_eps.into_iter().enumerate() {
         let Some(ep) = maybe_ep else { continue };
@@ -261,6 +271,20 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
             .as_ref()
             .and_then(|s| s.stop)
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v.min(f64::from(u32::MAX)) as u32));
+        if let (Some(es), Some(ee)) = (
+            ep.ending
+                .as_ref()
+                .and_then(|s| s.start)
+                .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v.min(f64::from(u32::MAX)) as u32)),
+            ep.ending
+                .as_ref()
+                .and_then(|s| s.stop)
+                .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v.min(f64::from(u32::MAX)) as u32)),
+        ) {
+            if let Some(seg) = SkipSegment::new(es, ee) {
+                ending_skips.push((number, seg));
+            }
+        }
         let duration_sec = ep
             .duration
             .and_then(|d| (d.is_finite() && d > 0.0).then_some(d.min(f64::from(u32::MAX)) as u32))
@@ -285,6 +309,7 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
         alias: SmolStr::from(alias_str),
         title: SmolStr::from(title_str),
         episodes,
+        ending_skips,
     }
 }
 
@@ -335,6 +360,7 @@ mod tests {
               "name": "Конец приключения",
               "duration": 1440,
               "opening": { "start": 85, "stop": 175 },
+              "ending": { "start": 1330, "stop": 1420 },
               "hls_480": "https://cache.libria.fun/videos/1/480.m3u8",
               "hls_720": "https://cache.libria.fun/videos/1/720.m3u8",
               "hls_1080": "https://cache.libria.fun/videos/1/1080.m3u8"
@@ -365,6 +391,8 @@ mod tests {
         assert_eq!(ep1.number, 1);
         assert_eq!(ep1.opening_start_sec, Some(85));
         assert_eq!(ep1.opening_end_sec, Some(175));
+        assert_eq!(rel.ending_for_episode(1), SkipSegment::new(1330, 1420));
+        assert_eq!(rel.ending_for_episode(2), None);
         assert!(ep1.hls_1080.is_some());
 
         // Unsafe http:// and loopback 127.0.0.1 must be rejected by validate_stream_url.

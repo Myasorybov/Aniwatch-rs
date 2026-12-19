@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,13 +21,17 @@ use crate::scheduler::RequestLane;
 use crate::singleflight::Singleflight;
 
 use super::decode::{
-    decode_airing_schedule, decode_home_shelves, decode_media_detail, decode_search_results,
+    decode_airing_schedule, decode_best_studio_id, decode_home_shelves, decode_media_detail,
+    decode_search_results, decode_studio_media_page,
 };
 use super::queries::{
-    format_to_gql, season_to_gql, AIRING_SCHEDULE_QUERY, HOME_SHELVES_QUERY, MEDIA_DETAIL_QUERY,
-    SEARCH_BY_IDS_QUERY, SEARCH_QUERY,
+    format_to_gql, season_to_gql, AIRING_SCHEDULE_QUERY, FIND_STUDIO_QUERY, HOME_SHELVES_QUERY,
+    MEDIA_DETAIL_QUERY, SEARCH_BY_IDS_QUERY, SEARCH_QUERY, STUDIO_MEDIA_QUERY,
 };
 use super::ANILIST_GRAPHQL_ENDPOINT;
+use crate::util::studio_compact_key;
+
+const MAX_CACHED_STUDIOS: usize = 256;
 
 /// AniList GraphQL client with singleflight coalescing, bounded concurrency, and 429 tracking.
 pub struct AniListClient {
@@ -33,6 +39,7 @@ pub struct AniListClient {
     endpoint: Box<str>,
     home_flight: Singleflight<(MediaSeason, u16, u8, bool), Box<[ShelfSnapshot]>>,
     detail_flight: Singleflight<MediaId, MediaDetail>,
+    studio_ids: parking_lot::RwLock<HashMap<SmolStr, NonZeroU32>>,
     rate_limit_remaining: AtomicU32,
     rate_limited_until_secs: AtomicU64,
     online: AtomicBool,
@@ -51,6 +58,7 @@ impl AniListClient {
             endpoint: endpoint.into(),
             home_flight: Singleflight::new(),
             detail_flight: Singleflight::new(),
+            studio_ids: parking_lot::RwLock::new(HashMap::new()),
             rate_limit_remaining: AtomicU32::new(u32::MAX),
             rate_limited_until_secs: AtomicU64::new(0),
             online: AtomicBool::new(true),
@@ -126,6 +134,17 @@ impl AniListClient {
         censored: bool,
         cancel: &CancellationToken,
     ) -> Result<SearchResults, NetError> {
+        let trimmed_studio = filter
+            .studio
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(studio) = trimmed_studio {
+            return self
+                .search_by_studio(studio, filter, per_page, censored, cancel)
+                .await;
+        }
+
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Vars<'a> {
@@ -174,6 +193,92 @@ impl AniListClient {
         let mut results = decode_search_results(&bytes, filter.query.clone())?;
         results.page = page;
         Ok(results)
+    }
+
+    async fn resolve_studio_id(
+        &self,
+        studio_name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<NonZeroU32>, NetError> {
+        let key = SmolStr::from(studio_compact_key(studio_name));
+        if !key.is_empty() {
+            if let Some(&id) = self.studio_ids.read().get(&key) {
+                return Ok(Some(id));
+            }
+        }
+
+        #[derive(Serialize)]
+        struct Vars<'a> {
+            search: &'a str,
+        }
+
+        let bytes = self
+            .post_graphql(FIND_STUDIO_QUERY, &Vars { search: studio_name }, cancel)
+            .await?;
+        let resolved = decode_best_studio_id(&bytes, studio_name)?;
+        if let Some(id) = resolved {
+            if !key.is_empty() {
+                let mut cache = self.studio_ids.write();
+                if cache.len() >= MAX_CACHED_STUDIOS {
+                    cache.clear();
+                }
+                cache.insert(key, id);
+            }
+        }
+        Ok(resolved)
+    }
+
+    async fn search_by_studio(
+        &self,
+        studio_name: &str,
+        filter: &SearchFilter,
+        per_page: u8,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
+        let page = filter.page.max(1);
+        let Some(studio_id) = self.resolve_studio_id(studio_name, cancel).await? else {
+            return Ok(SearchResults {
+                query: filter.query.clone(),
+                cards: MediaCardTable::new(),
+                has_more: false,
+                page,
+            });
+        };
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vars {
+            id: u32,
+            sort: &'static [&'static str],
+            page: u16,
+            per_page: u8,
+        }
+
+        let has_extra_filters = !filter.query.trim().is_empty()
+            || filter.format.is_some()
+            || filter.season.is_some()
+            || filter.year.is_some()
+            || !filter.genres.is_empty();
+        let req_per_page = if has_extra_filters {
+            50
+        } else {
+            per_page.clamp(1, 50)
+        };
+        let sort: &'static [&'static str] = match filter.sort {
+            CatalogSort::Popularity => &["POPULARITY_DESC"],
+            CatalogSort::Score => &["SCORE_DESC"],
+            CatalogSort::Trending => &["TRENDING_DESC"],
+            CatalogSort::Newest => &["START_DATE_DESC"],
+        };
+        let vars = Vars {
+            id: studio_id.get(),
+            sort,
+            page,
+            per_page: req_per_page,
+        };
+        let bytes = self.post_graphql(STUDIO_MEDIA_QUERY, &vars, cancel).await?;
+        decode_studio_media_page(&bytes, filter, censored)
     }
 
     /// Searches AniList anime restricted to an explicit set of AniList `MediaId`s.

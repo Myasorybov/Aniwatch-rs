@@ -123,6 +123,7 @@ fun CatalogScreen(
         FfiMediaSeason?,
         UShort?,
         List<String>,
+        String?,
         Boolean,
     ) -> Unit,
     onResetFilters: () -> Unit,
@@ -161,6 +162,7 @@ fun CatalogScreen(
         (if (state.searchSeason != null) 1 else 0) +
         (if (state.searchYear != null) 1 else 0) +
         state.searchGenres.size +
+        (if (state.searchStudio != null) 1 else 0) +
         (if (state.hideCompleted) 1 else 0)
 
     val gridState = rememberLazyGridState()
@@ -277,6 +279,7 @@ fun CatalogScreen(
                     state.searchSeason,
                     state.searchYear,
                     state.searchGenres,
+                    state.searchStudio,
                     state.hideCompleted,
                 )
             },
@@ -289,13 +292,32 @@ fun CatalogScreen(
                 contentPadding = PaddingValues(horizontal = Space.MD.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                state.searchStudio?.let { studio ->
+                    item(key = "act_studio") {
+                        AniChip(
+                            label = "Студия: $studio ✕",
+                            selected = true,
+                            onClick = {
+                                onUpdateFilters(
+                                    state.searchSort,
+                                    state.searchFormat,
+                                    state.searchSeason,
+                                    state.searchYear,
+                                    state.searchGenres,
+                                    null,
+                                    state.hideCompleted,
+                                )
+                            },
+                        )
+                    }
+                }
                 state.searchFormat?.let { fmt ->
                     item(key = "act_fmt") {
                         AniChip(
                             label = "${formatLabel(fmt)} ✕",
                             selected = true,
                             onClick = {
-                                onUpdateFilters(state.searchSort, null, state.searchSeason, state.searchYear, state.searchGenres, state.hideCompleted)
+                                onUpdateFilters(state.searchSort, null, state.searchSeason, state.searchYear, state.searchGenres, state.searchStudio, state.hideCompleted)
                             },
                         )
                     }
@@ -306,7 +328,7 @@ fun CatalogScreen(
                             label = "${seasonLabel(ssn)} ✕",
                             selected = true,
                             onClick = {
-                                onUpdateFilters(state.searchSort, state.searchFormat, null, state.searchYear, state.searchGenres, state.hideCompleted)
+                                onUpdateFilters(state.searchSort, state.searchFormat, null, state.searchYear, state.searchGenres, state.searchStudio, state.hideCompleted)
                             },
                         )
                     }
@@ -317,7 +339,7 @@ fun CatalogScreen(
                             label = "$yr ✕",
                             selected = true,
                             onClick = {
-                                onUpdateFilters(state.searchSort, state.searchFormat, state.searchSeason, null, state.searchGenres, state.hideCompleted)
+                                onUpdateFilters(state.searchSort, state.searchFormat, state.searchSeason, null, state.searchGenres, state.searchStudio, state.hideCompleted)
                             },
                         )
                     }
@@ -333,6 +355,7 @@ fun CatalogScreen(
                                 state.searchSeason,
                                 state.searchYear,
                                 state.searchGenres - genre,
+                                state.searchStudio,
                                 state.hideCompleted,
                             )
                         },
@@ -344,7 +367,7 @@ fun CatalogScreen(
                             label = "Скрыть просмотренные ✕",
                             selected = true,
                             onClick = {
-                                onUpdateFilters(state.searchSort, state.searchFormat, state.searchSeason, state.searchYear, state.searchGenres, false)
+                                onUpdateFilters(state.searchSort, state.searchFormat, state.searchSeason, state.searchYear, state.searchGenres, state.searchStudio, false)
                             },
                         )
                     }
@@ -404,9 +427,9 @@ fun CatalogScreen(
         CatalogFilterSheet(
             state = state,
             onDismiss = { filtersSheetOpen = false },
-            onApply = { fmt, ssn, year, genres, hide ->
+            onApply = { fmt, ssn, year, genres, studio, hide ->
                 filtersSheetOpen = false
-                onUpdateFilters(state.searchSort, fmt, ssn, year, genres, hide)
+                onUpdateFilters(state.searchSort, fmt, ssn, year, genres, studio, hide)
             },
             onReset = {
                 filtersSheetOpen = false
@@ -421,7 +444,7 @@ fun CatalogScreen(
 private fun CatalogFilterSheet(
     state: AniwatchUiState,
     onDismiss: () -> Unit,
-    onApply: (FfiMediaFormat?, FfiMediaSeason?, UShort?, List<String>, Boolean) -> Unit,
+    onApply: (FfiMediaFormat?, FfiMediaSeason?, UShort?, List<String>, String?, Boolean) -> Unit,
     onReset: () -> Unit,
 ) {
     val pal = LocalPalette.current
@@ -430,6 +453,7 @@ private fun CatalogFilterSheet(
     var season by remember(state.searchSeason) { mutableStateOf(state.searchSeason) }
     var yearText by remember(state.searchYear) { mutableStateOf(state.searchYear?.toString().orEmpty()) }
     var genres by remember(state.searchGenres) { mutableStateOf(state.searchGenres) }
+    var studio by remember(state.searchStudio) { mutableStateOf(state.searchStudio) }
     var hideCompleted by remember(state.hideCompleted) { mutableStateOf(state.hideCompleted) }
     val focusManager = LocalFocusManager.current
 
@@ -449,6 +473,17 @@ private fun CatalogFilterSheet(
             verticalArrangement = Arrangement.spacedBy(Space.MD.dp),
         ) {
             Text("Фильтры", style = AniType.displayMd, color = pal.ink)
+
+            studio?.let { s ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Студия", style = AniType.captionStrong, color = pal.inkMuted)
+                    AniChip(
+                        label = "$s ✕",
+                        selected = true,
+                        onClick = { studio = null },
+                    )
+                }
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Формат", style = AniType.captionStrong, color = pal.inkMuted)
@@ -566,7 +601,7 @@ private fun CatalogFilterSheet(
                     label = "Применить",
                     onClick = {
                         val parsedYear = yearText.toIntOrNull()?.takeIf { it in 1960..2100 }?.toUShort()
-                        onApply(format, season, parsedYear, genres, hideCompleted)
+                        onApply(format, season, parsedYear, genres, studio, hideCompleted)
                     },
                     modifier = Modifier.weight(1f),
                 )

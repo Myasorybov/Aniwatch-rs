@@ -213,7 +213,7 @@ pub fn register_url_scheme_handler() {
         let desktop_path = apps_dir.join("aniwatch.desktop");
         let escaped_exe = exe_str.replace('"', "\\\"");
         let contents = format!(
-            "[Desktop Entry]\nName=Aniwatch\nExec=\"{escaped_exe}\" %u\nType=Application\nTerminal=false\nNoDisplay=false\nMimeType=x-scheme-handler/aniwatch;\n"
+            "[Desktop Entry]\nType=Application\nName=Aniwatch\nComment=Просмотр и учёт аниме\nExec=\"{escaped_exe}\" %u\nIcon=aniwatch\nTerminal=false\nNoDisplay=false\nCategories=AudioVideo;Video;Player;\nMimeType=x-scheme-handler/aniwatch;\nStartupWMClass=aniwatch-desktop\n"
         );
         if std::fs::write(&desktop_path, contents).is_ok() {
             let _ = std::process::Command::new("xdg-mime")

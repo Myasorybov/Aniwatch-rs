@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -113,6 +114,8 @@ import dev.aniwatch.ui.theme.LocalPalette
 import dev.aniwatch.ui.theme.Radius
 import dev.aniwatch.ui.theme.Space
 import dev.aniwatch.ui.util.formatClock
+import dev.aniwatch.ui.util.pickTitle
+import dev.aniwatch.ui.util.relationLabel
 import java.io.File
 import kotlinx.coroutines.delay
 import uniffi.aniwatch_ffi.FfiEpisodeRow
@@ -141,6 +144,28 @@ internal fun resolvePlayerRequestedOrientation(
     minimized || inPictureInPicture -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     forcePortrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
     else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+}
+
+internal const val ED_AUTO_NEXT_DELAY_MS = 5_000L
+
+internal fun stepEdAutoNext(
+    remainingMs: Long?,
+    elapsedMs: Long,
+    enabled: Boolean,
+    inEnding: Boolean,
+    isPlaying: Boolean,
+    hasNext: Boolean,
+    cancelled: Boolean,
+): Pair<Long?, Boolean> {
+    if (!enabled || !hasNext || cancelled || !inEnding) {
+        return null to false
+    }
+    if (!isPlaying) {
+        return remainingMs to false
+    }
+    val base = remainingMs ?: return ED_AUTO_NEXT_DELAY_MS to false
+    val next = base - elapsedMs.coerceAtLeast(0L)
+    return if (next <= 0L) null to true else next to false
 }
 
 internal fun computeOpeningSegmentRange(
@@ -175,6 +200,10 @@ fun Media3PlayerSlot(
     onMinimize: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    autoSkipEnding: Boolean = false,
+    autoNextOnEnding: Boolean = false,
+    preferRussianTitles: Boolean = true,
+    onOpenRelated: (UInt, UInt?, String) -> Unit = { _, _, _ -> },
 ) {
     if (!minimized && !inPictureInPicture) {
         ImmersiveBarsEffect()
@@ -277,9 +306,12 @@ fun Media3PlayerSlot(
     var posMs by remember(player) { mutableLongStateOf(0L) }
     var durMs by remember(player) { mutableLongStateOf(0L) }
     var speed by remember(player) { mutableFloatStateOf(resumeSpeedOnRebuild) }
-    var hudVisible by remember { mutableStateOf(true) }
+    var hudVisible by remember(streamKey) { mutableStateOf(false) }
     var hudTick by remember { mutableStateOf(0) }
     var autoSkippedThisEp by remember(streamKey) { mutableStateOf(false) }
+    var autoSkippedEndingThisEp by remember(streamKey) { mutableStateOf(false) }
+    var edAutoNextRemainingMs by remember(streamKey) { mutableStateOf<Long?>(null) }
+    var edAutoNextCancelled by remember(streamKey) { mutableStateOf(false) }
 
     var showTrackSheet by remember { mutableStateOf(false) }
     var showEpisodesSheet by remember { mutableStateOf(false) }
@@ -356,16 +388,22 @@ fun Media3PlayerSlot(
         }
     }
 
-    // 500ms UI poll + 3s throttled FFI save + auto-skip OP
-    LaunchedEffect(player, autoSkipOpening) {
-        var saveCounter = 0
+    // 250ms UI poll + 3s throttled FFI save + auto-skip OP/ED + 5s ED auto-next countdown
+    LaunchedEffect(player, autoSkipOpening, autoSkipEnding, autoNextOnEnding, autoNextEpisode, edAutoNextCancelled, playback.openingStartSec, playback.openingEndSec, playback.endingStartSec, playback.endingEndSec, nextEpisode) {
+        var lastSaveMs = SystemClock.elapsedRealtime()
+        var lastEdTickMs: Long? = null
         while (true) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val elapsedMs = lastEdTickMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
+            lastEdTickMs = nowMs
+
             val curPos = player.currentPosition.coerceAtLeast(0L)
             val curDur = player.duration.coerceAtLeast(0L)
-            isPlaying = player.isPlaying
+            val playingNow = player.isPlaying
+            isPlaying = playingNow
             posMs = curPos
             durMs = curDur
-            onUpdateHud(player.isPlaying, curPos / 1000L, curDur / 1000L)
+            onUpdateHud(playingNow, curPos / 1000L, curDur / 1000L)
 
             val posSec = curPos / 1000L
             val opStart = playback.openingStartSec?.toLong() ?: 0L
@@ -374,10 +412,43 @@ fun Media3PlayerSlot(
                 autoSkippedThisEp = true
                 player.seekTo(opEnd * 1000L)
             }
+            val edStart = playback.endingStartSec?.toLong()
+            val edEnd = playback.endingEndSec?.toLong()
+            val inEndingNow = edStart != null && edEnd != null && edEnd > edStart && posSec in edStart until edEnd
+            val (nextRemaining, triggerEdNext) = stepEdAutoNext(
+                remainingMs = edAutoNextRemainingMs,
+                elapsedMs = elapsedMs,
+                enabled = autoNextOnEnding,
+                inEnding = inEndingNow,
+                isPlaying = playingNow,
+                hasNext = nextEpisode != null,
+                cancelled = edAutoNextCancelled,
+            )
+            edAutoNextRemainingMs = nextRemaining
+            if (triggerEdNext && nextEpisode != null) {
+                val durSec = (curDur / 1000L).coerceAtLeast(0L).toUInt()
+                if (durSec > 0u) {
+                    onSavePosition(playback.mediaId, playback.episode, durSec, durSec)
+                }
+                onSwitchEpisode(nextEpisode)
+                return@LaunchedEffect
+            }
+            if (autoSkipEnding && !autoSkippedEndingThisEp && !(autoNextOnEnding && nextEpisode != null) && inEndingNow && edEnd != null) {
+                autoSkippedEndingThisEp = true
+                val nearEnd = curDur > 0L && (edEnd * 1000L + 20_000L >= curDur) && nextEpisode != null
+                if (nearEnd && autoNextEpisode && nextEpisode != null) {
+                    val durSec = (curDur / 1000L).coerceAtLeast(0L).toUInt()
+                    if (durSec > 0u) {
+                        onSavePosition(playback.mediaId, playback.episode, durSec, durSec)
+                    }
+                    onSwitchEpisode(nextEpisode)
+                } else {
+                    player.seekTo(edEnd * 1000L)
+                }
+            }
 
-            saveCounter++
-            if (saveCounter >= 6 && player.isPlaying && curDur > 0L) {
-                saveCounter = 0
+            if (nowMs - lastSaveMs >= 3_000L && playingNow && curDur > 0L) {
+                lastSaveMs = nowMs
                 onSavePosition(
                     playback.mediaId,
                     playback.episode,
@@ -385,7 +456,7 @@ fun Media3PlayerSlot(
                     (curDur / 1000L).toUInt(),
                 )
             }
-            delay(500L)
+            delay(250L)
         }
     }
 
@@ -445,6 +516,11 @@ fun Media3PlayerSlot(
         val opEnd = playback.openingEndSec?.toLong() ?: return@remember false
         val opStart = playback.openingStartSec?.toLong() ?: 0L
         (posMs / 1000L) in opStart until opEnd
+    }
+    val inEnding = remember(posMs, playback.endingStartSec, playback.endingEndSec) {
+        val edEnd = playback.endingEndSec?.toLong() ?: return@remember false
+        val edStart = playback.endingStartSec?.toLong() ?: return@remember false
+        edEnd > edStart && (posMs / 1000L) in edStart until edEnd
     }
 
     Box(
@@ -556,7 +632,7 @@ fun Media3PlayerSlot(
             }
         }
 
-        // Skip opening floating pill
+        // Skip opening / ending floating pill
         if (inOpening && playback.openingEndSec != null) {
             Box(
                 modifier = Modifier
@@ -565,13 +641,81 @@ fun Media3PlayerSlot(
                     .padding(end = Space.MD.dp, bottom = if (hudVisible) 130.dp else 28.dp),
             ) {
                 PrimaryButton(
-                    label = "Пропустить OP",
+                    label = "Пропустить OP → ${formatClock(playback.openingEndSec.toLong())}",
                     icon = Icons.Default.FastForward,
                     onClick = {
                         player.seekTo(playback.openingEndSec.toLong() * 1000L)
                         hudTick++
                     },
                 )
+            }
+        } else {
+            val activeEdRemMs = edAutoNextRemainingMs
+            if (activeEdRemMs != null && nextEpisode != null && !edAutoNextCancelled) {
+                val secsLeft = ((activeEdRemMs + 999L) / 1000L).coerceAtLeast(1L)
+                val btnLabel = if (isPlaying) {
+                    "Серия ${nextEpisode.number} ($secsLeft с)"
+                } else {
+                    "Серия ${nextEpisode.number} (пауза · $secsLeft с)"
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
+                        .padding(end = Space.MD.dp, bottom = if (hudVisible) 130.dp else 28.dp),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PrimaryButton(
+                            label = btnLabel,
+                            icon = Icons.Default.FastForward,
+                            onClick = {
+                                val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
+                                if (durSec > 0u) {
+                                    onSavePosition(playback.mediaId, playback.episode, durSec, durSec)
+                                }
+                                edAutoNextRemainingMs = null
+                                onSwitchEpisode(nextEpisode)
+                            },
+                        )
+                        SecondaryButton(
+                            label = "Отмена",
+                            onClick = {
+                                edAutoNextCancelled = true
+                                edAutoNextRemainingMs = null
+                                hudTick++
+                            },
+                        )
+                    }
+                }
+            } else if (inEnding && playback.endingEndSec != null) {
+                val edEndSec = playback.endingEndSec.toLong()
+                val nearEnd = durMs > 0L && (edEndSec * 1000L + 20_000L >= durMs) && nextEpisode != null
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
+                        .padding(end = Space.MD.dp, bottom = if (hudVisible) 130.dp else 28.dp),
+                ) {
+                    PrimaryButton(
+                        label = if (nearEnd && nextEpisode != null) {
+                            "Серия ${nextEpisode.number} →"
+                        } else {
+                            "Пропустить ED → ${formatClock(edEndSec)}"
+                        },
+                        icon = Icons.Default.FastForward,
+                        onClick = {
+                            if (nearEnd && nextEpisode != null) {
+                                onSwitchEpisode(nextEpisode)
+                            } else {
+                                player.seekTo(edEndSec * 1000L)
+                            }
+                            hudTick++
+                        },
+                    )
+                }
             }
         }
 
@@ -618,6 +762,20 @@ fun Media3PlayerSlot(
                         )
                         if (playback.isOffline) {
                             TagPill("Офлайн", color = pal.green)
+                        }
+                        val opEnd = playback.openingEndSec
+                        val opStart = playback.openingStartSec
+                        if (opStart != null && opEnd != null && opEnd > opStart) {
+                            Text(
+                                text = "OP ${formatClock(opStart.toLong())}–${formatClock(opEnd.toLong())}",
+                                style = AniType.finePrint,
+                                color = pal.gold,
+                                modifier = Modifier
+                                    .clickable {
+                                        player.seekTo(opEnd.toLong() * 1000L)
+                                        hudTick++
+                                    },
+                            )
                         }
                     }
                     // Upscale pill
@@ -704,6 +862,9 @@ fun Media3PlayerSlot(
                     val opRange = remember(playback.openingStartSec, playback.openingEndSec, durMs) {
                         computeOpeningSegmentRange(playback.openingStartSec, playback.openingEndSec, durMs)
                     }
+                    val edRange = remember(playback.endingStartSec, playback.endingEndSec, durMs) {
+                        computeOpeningSegmentRange(playback.endingStartSec, playback.endingEndSec, durMs)
+                    }
                     Box(
                         modifier = Modifier.fillMaxWidth(),
                         contentAlignment = Alignment.Center,
@@ -729,21 +890,33 @@ fun Media3PlayerSlot(
                             ),
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        if (opRange != null) {
+                        if (opRange != null || edRange != null) {
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 10.dp)
                                     .height(4.dp),
                             ) {
-                                val left = size.width * opRange.first
-                                val width = (size.width * (opRange.second - opRange.first)).coerceAtLeast(3.dp.toPx())
-                                drawRoundRect(
-                                    color = pal.gold.copy(alpha = 0.85f),
-                                    topLeft = Offset(left, 0f),
-                                    size = Size(width, size.height),
-                                    cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
-                                )
+                                if (opRange != null) {
+                                    val left = size.width * opRange.first
+                                    val width = (size.width * (opRange.second - opRange.first)).coerceAtLeast(3.dp.toPx())
+                                    drawRoundRect(
+                                        color = pal.gold.copy(alpha = 0.85f),
+                                        topLeft = Offset(left, 0f),
+                                        size = Size(width, size.height),
+                                        cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                                    )
+                                }
+                                if (edRange != null) {
+                                    val left = size.width * edRange.first
+                                    val width = (size.width * (edRange.second - edRange.first)).coerceAtLeast(3.dp.toPx())
+                                    drawRoundRect(
+                                        color = pal.green.copy(alpha = 0.78f),
+                                        topLeft = Offset(left, 0f),
+                                        size = Size(width, size.height),
+                                        cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                                    )
+                                }
                             }
                         }
                     }
@@ -986,6 +1159,28 @@ fun Media3PlayerSlot(
                             },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         )
+                    }
+                    if (playback.related.isNotEmpty()) {
+                        item(key = "player_related_hdr") {
+                            Spacer(Modifier.height(Space.SM.dp))
+                            Text(
+                                "Связанные тайтлы",
+                                style = AniType.captionStrong,
+                                color = pal.inkMuted,
+                            )
+                        }
+                        items(playback.related.take(6), key = { "prel_${it.id}" }) { rel ->
+                            val relTitle = pickTitle(preferRussianTitles, rel.title, rel.russianTitle)
+                            AniChip(
+                                label = "${relationLabel(rel.relationType)}: $relTitle",
+                                selected = false,
+                                onClick = {
+                                    showEpisodesSheet = false
+                                    onOpenRelated(rel.id, rel.malId, relTitle)
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            )
+                        }
                     }
                 }
             }

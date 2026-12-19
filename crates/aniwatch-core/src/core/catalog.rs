@@ -208,9 +208,23 @@ impl CoreHandle {
         if route.active == CatalogSource::AniList {
             let trimmed = filter.query.trim();
             if !trimmed.is_empty() && has_cyrillic(trimmed) {
-                return self
-                    .fetch_cyrillic_search_on_anilist(route, &clients, filter, cancel)
-                    .await;
+                let has_studio = filter
+                    .studio
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_studio {
+                    let allow_shikimori =
+                        !(self.0.anilist_endpoint.is_some() && self.0.shikimori_base.is_none());
+                    if allow_shikimori {
+                        return self
+                            .search_via_shikimori_for_anilist(route, &clients, filter, cancel)
+                            .await;
+                    }
+                } else {
+                    return self
+                        .fetch_cyrillic_search_on_anilist(route, &clients, filter, cancel)
+                        .await;
+                }
             }
         }
         self.fetch_catalog(
@@ -1023,6 +1037,7 @@ impl CoreHandle {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page,
             sort: CatalogSort::Popularity,
         };

@@ -66,6 +66,9 @@ pub fn format_day_count(count: usize) -> SmolStr {
 pub struct CalendarView {
     prefer_russian: bool,
     selected_day: usize,
+    only_my_list: bool,
+    search_query: String,
+    my_media_ids: HashSet<MediaId>,
     airing: AiringTable,
     day_buckets: [Vec<usize>; 7],
     loading: bool,
@@ -87,6 +90,9 @@ impl CalendarView {
         Self {
             prefer_russian,
             selected_day: weekday_index_from_unix_secs(now_secs),
+            only_my_list: false,
+            search_query: String::new(),
+            my_media_ids: HashSet::new(),
             airing: AiringTable::new(),
             day_buckets: std::array::from_fn(|_| Vec::new()),
             loading: true,
@@ -101,6 +107,10 @@ impl CalendarView {
 
     pub fn set_prefer_russian(&mut self, prefer: bool) {
         self.prefer_russian = prefer;
+    }
+
+    pub fn set_my_media_ids(&mut self, ids: HashSet<MediaId>) {
+        self.my_media_ids = ids;
     }
 
     pub fn set_loading(&mut self, loading: bool) {
@@ -249,15 +259,50 @@ impl CalendarView {
                 ui.space(SPACE_SM);
 
                 let prev_day = self.selected_day;
+                let prev_only = self.only_my_list;
+                let prev_q = self.search_query.clone();
                 ui.horizontal(|ui| {
                     ui.spacing = SPACE_MD;
                     ui.add(pal.segmented(&mut self.selected_day, &DAYS_RU).width(420.0));
-                    if !self.airing.is_empty() {
-                        let count_text = format_day_count(self.day_buckets[self.selected_day].len());
-                        ui.styled_text(&count_text, AppleType::caption(), pal.ink_muted);
+                    if ui
+                        .add(
+                            Button::new("Только мои")
+                                .small()
+                                .selected(self.only_my_list),
+                        )
+                        .clicked()
+                    {
+                        self.only_my_list = !self.only_my_list;
                     }
+                    ui.add(
+                        TextEdit::new(&mut self.search_query)
+                            .search()
+                            .hint("Поиск…")
+                            .width(180.0),
+                    );
                 });
-                if self.selected_day != prev_day {
+                if !self.airing.is_empty() {
+                    let q_hdr = self.search_query.trim().to_lowercase();
+                    let count = self.day_buckets[self.selected_day]
+                        .iter()
+                        .filter(|&&idx| {
+                            (!self.only_my_list
+                                || self.my_media_ids.contains(&self.airing.media_ids[idx]))
+                                && (q_hdr.is_empty()
+                                    || self.airing.titles[idx].to_lowercase().contains(&q_hdr)
+                                    || self.airing.russian_titles[idx]
+                                        .as_deref()
+                                        .is_some_and(|ru| ru.to_lowercase().contains(&q_hdr)))
+                        })
+                        .count();
+                    let count_text = format_day_count(count);
+                    ui.space(4.0);
+                    ui.styled_text(&count_text, AppleType::caption(), pal.ink_muted);
+                }
+                if self.selected_day != prev_day
+                    || self.only_my_list != prev_only
+                    || self.search_query != prev_q
+                {
                     self.cancel_active_requests();
                     set_scroll_offset(ui, "calendar-scroll", Vec2::ZERO);
                     ui.ctx.request_repaint();
@@ -265,7 +310,26 @@ impl CalendarView {
                 ui.space(SPACE_MD);
             });
 
-            let day_len = self.day_buckets[self.selected_day].len();
+            let q = self.search_query.trim().to_lowercase();
+            let visible_indices: Vec<usize> = self.day_buckets[self.selected_day]
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    if self.only_my_list
+                        && !self.my_media_ids.contains(&self.airing.media_ids[idx])
+                    {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    self.airing.titles[idx].to_lowercase().contains(&q)
+                        || self.airing.russian_titles[idx]
+                            .as_deref()
+                            .is_some_and(|ru| ru.to_lowercase().contains(&q))
+                })
+                .collect();
+            let day_len = visible_indices.len();
 
             if self.loading && self.airing.is_empty() {
                 ui.with_max_width(1020.0, |ui| {
@@ -358,7 +422,7 @@ impl CalendarView {
                 .show_rows(ui, CALENDAR_ROW_HEIGHT, day_len, |ui, range| {
                     let row_w = ui.available_width();
                     for pos in range.clone() {
-                        let idx = self.day_buckets[self.selected_day][pos];
+                        let idx = visible_indices[pos];
                         let media_id = self.airing.media_ids[idx];
                         let title = if self.prefer_russian {
                             self.airing.russian_titles[idx]

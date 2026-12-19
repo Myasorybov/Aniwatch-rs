@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -31,6 +32,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.aniwatch.core.AniwatchUiState
+import dev.aniwatch.ui.components.AniChip
+import dev.aniwatch.ui.components.AniSearchField
 import dev.aniwatch.ui.components.AppCard
 import dev.aniwatch.ui.components.EmptyState
 import dev.aniwatch.ui.components.IconAction
@@ -50,6 +53,7 @@ import dev.aniwatch.ui.util.timeHm
 import dev.aniwatch.ui.util.weekdayIndex
 import java.time.LocalDate
 import uniffi.aniwatch_ffi.FfiImageVariant
+import uniffi.aniwatch_ffi.FfiWatchStatus
 
 @Composable
 fun CalendarScreen(
@@ -63,10 +67,29 @@ fun CalendarScreen(
     var selectedDay by remember {
         mutableIntStateOf(LocalDate.now().dayOfWeek.value - 1)
     }
+    var onlyMine by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     val nowSecs = remember(state.airing, selectedDay) { System.currentTimeMillis() / 1000L }
-    val dayEntries = remember(state.airing, selectedDay) {
-        state.airing.filter { weekdayIndex(it.airingAtSec) == selectedDay }
+    val myMediaIds = remember(state.collection) {
+        state.collection
+            .asSequence()
+            .filter { it.status != FfiWatchStatus.DROPPED }
+            .mapTo(HashSet()) { it.mediaId }
+    }
+    val dayEntries = remember(state.airing, selectedDay, onlyMine, myMediaIds, searchQuery, state.settings.preferRussianTitles) {
+        val q = searchQuery.trim().lowercase()
+        state.airing.filter { entry ->
+            if (weekdayIndex(entry.airingAtSec) != selectedDay) return@filter false
+            if (onlyMine && entry.mediaId !in myMediaIds) return@filter false
+            if (q.isNotEmpty()) {
+                val title = pickTitle(state.settings.preferRussianTitles, entry.title, entry.russianTitle)
+                if (!title.lowercase().contains(q) && !entry.title.lowercase().contains(q)) {
+                    return@filter false
+                }
+            }
+            true
+        }
     }
 
     Column(modifier = modifier.fillMaxSize().background(pal.canvas)) {
@@ -89,13 +112,41 @@ fun CalendarScreen(
             modifier = Modifier.padding(horizontal = Space.MD.dp),
         )
         Spacer(Modifier.height(Space.SM.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.MD.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AniChip(
+                label = "Только мои",
+                selected = onlyMine,
+                onClick = { onlyMine = !onlyMine },
+            )
+            AniSearchField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                hint = "Поиск…",
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(Space.SM.dp))
 
         if (state.airingLoading && state.airing.isEmpty()) {
             LoadingBox(label = "Загрузка расписания…")
         } else if (dayEntries.isEmpty()) {
             EmptyState(
-                title = "На этот день выходов не запланировано",
-                subtitle = "Выберите другой день недели или обновите расписание.",
+                title = if (onlyMine || searchQuery.isNotBlank()) {
+                    "Ничего не найдено"
+                } else {
+                    "На этот день выходов не запланировано"
+                },
+                subtitle = if (onlyMine || searchQuery.isNotBlank()) {
+                    "Попробуйте сбросить фильтр «Только мои» или изменить запрос."
+                } else {
+                    "Выберите другой день недели или обновите расписание."
+                },
             )
         } else {
             LazyColumn(

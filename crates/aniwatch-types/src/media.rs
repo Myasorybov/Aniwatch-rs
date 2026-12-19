@@ -187,6 +187,8 @@ pub struct SearchFilter {
     pub season: Option<MediaSeason>,
     pub year: Option<u16>,
     pub genres: SmallVec<[SmolStr; 4]>,
+    #[serde(default)]
+    pub studio: Option<SmolStr>,
     pub page: u16,
     #[serde(default)]
     pub sort: CatalogSort,

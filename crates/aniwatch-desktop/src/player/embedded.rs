@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use aniwatch_core::{CoreCommand, CoreHandle, HlsProxySession};
 use aniwatch_store::StoredPlayerState;
-use aniwatch_types::{EpisodeNumber, PlayerUpscaleMode};
+use aniwatch_types::{EpisodeNumber, PlayerUpscaleMode, SkipSegment};
 use parking_lot::Mutex as PlMutex;
 use rust_glass::Waker;
 use smol_str::SmolStr;
@@ -21,8 +21,8 @@ use super::libmpv_ffi::{
     MpvGlRenderer, MpvInstance, MpvSwRenderer, error_string,
 };
 use super::{
-    MpvLaunchRequest, PlayerIpcCmd, PlayerState, RTX_VSR_VF, STREAM_USER_AGENT, VideoFrame,
-    effective_upscale_mode, resolve_shader_chain, shader_cache_dir,
+    MediaTrack, MediaTrackKind, MpvLaunchRequest, PlayerIpcCmd, PlayerState, RTX_VSR_VF,
+    STREAM_USER_AGENT, VideoFrame, effective_upscale_mode, resolve_shader_chain, shader_cache_dir,
 };
 
 const MAX_RENDER_W: u32 = 1920;
@@ -42,6 +42,54 @@ const PROP_SPEED: u64 = 9;
 const PROP_VIDEO_W: u64 = 10;
 const PROP_VIDEO_H: u64 = 11;
 const PROP_OUTPUT_W: u64 = 12;
+const PROP_TRACK_COUNT: u64 = 13;
+
+fn parse_track_list(json: &str) -> Vec<MediaTrack> {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("audio") => MediaTrackKind::Audio,
+            Some("sub") => MediaTrackKind::Sub,
+            _ => continue,
+        };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let lang = item
+            .get("lang")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::from);
+        let selected = item
+            .get("selected")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        out.push(MediaTrack {
+            id,
+            kind,
+            lang,
+            title,
+            selected,
+        });
+    }
+    out
+}
+
+fn refresh_tracks(mpv: &MpvInstance, tracks_slot: &Arc<PlMutex<Vec<MediaTrack>>>) {
+    if let Some(json) = mpv.get_property_string("track-list") {
+        *tracks_slot.lock() = parse_track_list(&json);
+    }
+}
 
 struct RenderSignal {
     dirty: Mutex<bool>,
@@ -272,15 +320,25 @@ pub(super) fn run_embedded_session(
     state_tx: &watch::Sender<PlayerState>,
     frame_slot: &Arc<PlMutex<Option<VideoFrame>>>,
     frame_pool: &Arc<PlMutex<Vec<Vec<u8>>>>,
+    tracks_slot: &Arc<PlMutex<Vec<MediaTrack>>>,
     waker: &Arc<PlMutex<Option<Waker>>>,
     mut ipc_rx: mpsc::UnboundedReceiver<PlayerIpcCmd>,
     cancel: &CancellationToken,
 ) {
     let is_proxied = hls_session.is_some();
     let prefs = core.get_player_state_prefs().unwrap_or_default();
-    let init_vol = prefs.volume.min(100);
-    let init_muted = prefs.muted;
-    let init_speed = prefs.speed_x100.clamp(25, 300);
+    let adv_prefs = core.get_player_advanced_prefs().unwrap_or_default();
+    let init_vol = if adv_prefs.remember_volume {
+        prefs.volume.min(100)
+    } else {
+        100
+    };
+    let init_muted = adv_prefs.remember_volume && prefs.muted;
+    let init_speed = if adv_prefs.remember_speed {
+        prefs.speed_x100.clamp(25, 300)
+    } else {
+        100
+    };
 
     let mpv = match MpvInstance::create() {
         Ok(m) => Arc::new(m),
@@ -327,6 +385,18 @@ pub(super) fn run_embedded_session(
         mpv.set_option("volume", &init_vol.to_string())?;
         mpv.set_option("mute", if init_muted { "yes" } else { "no" })?;
         mpv.set_option("speed", &format!("{:.2}", f64::from(init_speed) / 100.0))?;
+        let _ = mpv.set_option(
+            "sub-scale",
+            &format!("{:.2}", f64::from(adv_prefs.sub_scale_pct.clamp(50, 200)) / 100.0),
+        );
+        let _ = mpv.set_option("sub-pos", &adv_prefs.sub_pos.clamp(50, 100).to_string());
+        let _ = mpv.set_option(
+            "sub-delay",
+            &format!("{:.3}", f64::from(adv_prefs.sub_delay_ms) / 1000.0),
+        );
+        if adv_prefs.audio_normalize {
+            let _ = mpv.set_option("af", "dynaudnorm");
+        }
         if req.resume_sec > 0 {
             mpv.set_option("start", &req.resume_sec.to_string())?;
         }
@@ -375,6 +445,7 @@ pub(super) fn run_embedded_session(
         mpv.observe(PROP_VIDEO_W, "video-params/w", MPV_FORMAT_INT64)?;
         mpv.observe(PROP_VIDEO_H, "video-params/h", MPV_FORMAT_INT64)?;
         mpv.observe(PROP_OUTPUT_W, "video-out-params/w", MPV_FORMAT_INT64)?;
+        mpv.observe(PROP_TRACK_COUNT, "track-list/count", MPV_FORMAT_INT64)?;
         Ok(())
     })();
 
@@ -561,6 +632,10 @@ pub(super) fn run_embedded_session(
     let mut video_w: u32 = 0;
     let mut video_h: u32 = 0;
     let mut op_skipped = false;
+    let mut active_opening_skip: Option<SkipSegment> = req
+        .opening_skip
+        .and_then(|(s, e)| SkipSegment::new(u32::from(s), u32::from(e)));
+    let mut active_ending_skip: Option<SkipSegment> = None;
     let mut file_loaded = false;
     let mut last_save = Instant::now();
     let mut amd_probe = amd_sr::Probe::new(current_upscale);
@@ -630,6 +705,61 @@ pub(super) fn run_embedded_session(
                     wake_render(&signal, true);
                     force_emit = true;
                 }
+                PlayerIpcCmd::SetSkipTimes { opening, ending } => {
+                    if opening.is_some() {
+                        active_opening_skip = opening;
+                    }
+                    if ending.is_some() {
+                        active_ending_skip = ending;
+                    }
+                    force_emit = true;
+                }
+                PlayerIpcCmd::SetAudioTrack(id) => {
+                    let id_s = id.to_string();
+                    if let Err(err) = mpv.command_async(&["set", "aid", &id_s]) {
+                        tracing::warn!(error = %err, id, "failed to set audio track");
+                    }
+                    {
+                        let mut list = tracks_slot.lock();
+                        for t in list.iter_mut() {
+                            if t.kind == MediaTrackKind::Audio {
+                                t.selected = t.id == id;
+                            }
+                        }
+                    }
+                    force_emit = true;
+                }
+                PlayerIpcCmd::SetSubTrack(maybe_id) => {
+                    let val = maybe_id.map_or_else(|| "no".to_owned(), |id| id.to_string());
+                    if let Err(err) = mpv.command_async(&["set", "sid", &val]) {
+                        tracing::warn!(error = %err, ?maybe_id, "failed to set sub track");
+                    }
+                    {
+                        let mut list = tracks_slot.lock();
+                        for t in list.iter_mut() {
+                            if t.kind == MediaTrackKind::Sub {
+                                t.selected = maybe_id == Some(t.id);
+                            }
+                        }
+                    }
+                    force_emit = true;
+                }
+                PlayerIpcCmd::SetSubScale(pct) => {
+                    let val = format!("{:.2}", f64::from(pct.clamp(50, 200)) / 100.0);
+                    let _ = mpv.command_async(&["set", "sub-scale", &val]);
+                }
+                PlayerIpcCmd::SetSubPos(pos) => {
+                    let val = pos.clamp(50, 100).to_string();
+                    let _ = mpv.command_async(&["set", "sub-pos", &val]);
+                }
+                PlayerIpcCmd::SetSubDelayMs(ms) => {
+                    let val = format!("{:.3}", f64::from(ms) / 1000.0);
+                    let _ = mpv.command_async(&["set", "sub-delay", &val]);
+                }
+                PlayerIpcCmd::SetAudioNormalize(on) => {
+                    let val = if on { "dynaudnorm" } else { "" };
+                    let _ = mpv.command_async(&["set", "af", val]);
+                }
             }
         }
 
@@ -684,6 +814,7 @@ pub(super) fn run_embedded_session(
                 }
                 DecodedMpvEvent::FileLoaded => {
                     file_loaded = true;
+                    refresh_tracks(&mpv, tracks_slot);
                     dirty_state = true;
                 }
                 DecodedMpvEvent::EndFile { reason, error } => {
@@ -785,6 +916,10 @@ pub(super) fn run_embedded_session(
                     (PROP_OUTPUT_W, DecodedMpvProperty::Int64(val)) => {
                         output_w = u32::try_from(val).unwrap_or_default();
                     }
+                    (PROP_TRACK_COUNT, DecodedMpvProperty::Int64(_)) if file_loaded => {
+                        refresh_tracks(&mpv, tracks_slot);
+                        dirty_state = true;
+                    }
                     (PROP_VIDEO_W, DecodedMpvProperty::Int64(val)) if val > 0 => {
                         video_w = u32::try_from(val).unwrap_or(MAX_RENDER_W);
                         dims.update(video_w, video_h, is_gpu, current_upscale);
@@ -830,16 +965,23 @@ pub(super) fn run_embedded_session(
 
         let mut in_opening = false;
         let mut opening_end_sec = None;
-        if let Some((start, end)) = req.opening_skip {
-            opening_end_sec = Some(end);
-            let pos_u16 = u16::try_from(position_sec).unwrap_or(u16::MAX);
-            if pos_u16 >= start && pos_u16 < end {
+        if let Some(op) = active_opening_skip {
+            opening_end_sec = Some(u16::try_from(op.end_sec).unwrap_or(u16::MAX));
+            if op.contains(position_sec) {
                 if req.auto_skip_opening && !op_skipped {
                     op_skipped = true;
-                    let _ = mpv.set_double("time-pos", f64::from(end));
+                    let _ = mpv.set_double("time-pos", f64::from(op.end_sec));
                 } else {
                     in_opening = true;
                 }
+            }
+        }
+        let mut in_ending = false;
+        let mut ending_end_sec = None;
+        if let Some(ed) = active_ending_skip {
+            ending_end_sec = Some(u16::try_from(ed.end_sec).unwrap_or(u16::MAX));
+            if ed.contains(position_sec) {
+                in_ending = true;
             }
         }
 
@@ -859,6 +1001,8 @@ pub(super) fn run_embedded_session(
                     upscale_mode: current_upscale,
                     in_opening,
                     opening_end_sec,
+                    in_ending,
+                    ending_end_sec,
                     is_offline: req.source.is_local(),
                 }
             } else {
@@ -875,6 +1019,8 @@ pub(super) fn run_embedded_session(
                     upscale_mode: current_upscale,
                     in_opening,
                     opening_end_sec,
+                    in_ending,
+                    ending_end_sec,
                     is_offline: req.source.is_local(),
                 }
             };
@@ -989,6 +1135,25 @@ mod tests {
         assert_eq!(fit_video_dimensions(3840, 2160), (1920, 1080));
         assert_eq!(fit_video_dimensions(640, 480), (640, 480));
         assert_eq!(fit_video_dimensions(0, 0), (1920, 1080));
+    }
+
+    #[test]
+    fn parse_track_list_extracts_audio_and_sub_tracks() {
+        let json = r#"[
+          {"id":1,"type":"video","selected":true},
+          {"id":1,"type":"audio","lang":"rus","title":"AniLiberty","selected":true},
+          {"id":2,"type":"audio","lang":"jpn","selected":false},
+          {"id":1,"type":"sub","lang":"rus","title":"Full","selected":false}
+        ]"#;
+        let tracks = parse_track_list(json);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].kind, MediaTrackKind::Audio);
+        assert_eq!(tracks[0].id, 1);
+        assert_eq!(tracks[0].title.as_deref(), Some("AniLiberty"));
+        assert!(tracks[0].selected);
+        assert_eq!(tracks[1].lang.as_deref(), Some("jpn"));
+        assert_eq!(tracks[2].kind, MediaTrackKind::Sub);
+        assert!(!tracks[2].selected);
     }
 
     #[test]

@@ -233,7 +233,7 @@ pub(super) fn draw_characters_section(
     });
 }
 
-fn format_relation_label(raw: &str) -> &str {
+pub(crate) fn format_relation_label(raw: &str) -> &str {
     match raw {
         "PREQUEL" => "Предыстория",
         "SEQUEL" => "Продолжение",
@@ -252,6 +252,70 @@ fn format_relation_label(raw: &str) -> &str {
     }
 }
 
+pub(crate) fn relation_order_rank(raw: &str) -> u8 {
+    match raw {
+        "PREQUEL" => 0,
+        "PARENT" => 1,
+        "SEQUEL" => 2,
+        "SIDE_STORY" => 3,
+        "ALTERNATIVE" => 4,
+        "SPIN_OFF" => 5,
+        "COMPILATION" => 6,
+        "SUMMARY" => 7,
+        "ADAPTATION" | "SOURCE" => 8,
+        _ => 9,
+    }
+}
+
+pub(super) fn draw_quick_related_strip(
+    view: &DetailView,
+    ui: &mut Ui,
+    pal: ApplePalette,
+) -> DetailAction {
+    let Some(ref detail) = view.detail else {
+        return DetailAction::None;
+    };
+    if detail.related.is_empty() {
+        return DetailAction::None;
+    }
+
+    let mut ordered: Vec<_> = detail.related.iter().collect();
+    ordered.sort_by_key(|r| relation_order_rank(r.relation.as_str()));
+    let mut action = DetailAction::None;
+
+    ui.space(SPACE_MD);
+    ui.with_max_width(1140.0, |ui| {
+        ui.padded(vec2(SPACE_LG, 0.0), |ui| {
+            ui.styled_text("Связанные тайтлы", AppleType::caption_strong(), pal.ink_muted);
+            ui.space(SPACE_XS);
+            ScrollArea::horizontal()
+                .id("detail-related-quick-strip")
+                .height(38.0)
+                .fade_sides(12.0, 12.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing = 8.0;
+                        for rel in ordered.into_iter().take(12) {
+                            let rel_label = format_relation_label(rel.relation.as_str());
+                            let raw_title = rel
+                                .russian_title
+                                .as_deref()
+                                .filter(|s| view.prefer_russian && !s.trim().is_empty())
+                                .unwrap_or(rel.title.as_str());
+                            let short_title = truncate_text(raw_title, 28);
+                            let chip_text = format!("{rel_label}: {short_title}");
+                            if ui.add(Button::new(&chip_text).small()).clicked() {
+                                action = DetailAction::OpenDetail(rel.id);
+                            }
+                        }
+                    });
+                });
+        });
+    });
+
+    action
+}
+
 pub(super) fn draw_extras_section(
     view: &mut DetailView,
     ui: &mut Ui,
@@ -267,13 +331,42 @@ pub(super) fn draw_extras_section(
         return action;
     }
 
+    let mut ordered_related: Vec<_> = detail.related.iter().collect();
+    ordered_related.sort_by_key(|r| relation_order_rank(r.relation.as_str()));
+    let has_watch_chain = ordered_related
+        .iter()
+        .any(|r| matches!(r.relation.as_str(), "PREQUEL" | "SEQUEL"));
+    let adaptations: Vec<_> = ordered_related
+        .iter()
+        .filter(|r| matches!(r.relation.as_str(), "ADAPTATION" | "SOURCE"))
+        .collect();
+
     ui.space(SPACE_LG);
     ui.with_max_width(1140.0, |ui| {
         ui.padded(vec2(SPACE_LG, 0.0), |ui| {
-
-            // Related / Franchise
-            if !detail.related.is_empty() {
-                ui.styled_text("Связанные тайтлы", AppleType::display_md(), pal.ink);
+            // Related / Franchise Watch Order
+            if !ordered_related.is_empty() {
+                let heading = if has_watch_chain {
+                    "Порядок просмотра и франшиза"
+                } else {
+                    "Связанные тайтлы"
+                };
+                ui.styled_text(heading, AppleType::display_md(), pal.ink);
+                if !adaptations.is_empty() {
+                    ui.space(4.0);
+                    let src_titles: Vec<&str> = adaptations
+                        .iter()
+                        .take(3)
+                        .map(|r| {
+                            r.russian_title
+                                .as_deref()
+                                .filter(|s| view.prefer_russian && !s.is_empty())
+                                .unwrap_or(r.title.as_str())
+                        })
+                        .collect();
+                    let note = format!("Первоисточник / манга: {}", src_titles.join(", "));
+                    ui.styled_text(&note, AppleType::caption(), pal.ink_muted);
+                }
                 ui.space(SPACE_SM);
                 ScrollArea::horizontal()
                     .id("detail-related-rail")
@@ -282,7 +375,7 @@ pub(super) fn draw_extras_section(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing = 14.0;
-                            for rel in &detail.related {
+                            for &rel in &ordered_related {
                                 let card_rect = ui.allocate(vec2(142.0, 240.0));
                                 let resp = ui.interact(
                                     ui.make_id(("detail-rel", rel.id.get())),
@@ -349,6 +442,89 @@ pub(super) fn draw_extras_section(
                         });
                     });
             }
+        });
+    });
+
+    action
+}
+
+pub(super) fn draw_themes_section(
+    view: &DetailView,
+    ui: &mut Ui,
+    pal: ApplePalette,
+) -> DetailAction {
+    let mut action = DetailAction::None;
+    let (Some(ref detail), Some(ref themes)) = (&view.detail, &view.themes) else {
+        return action;
+    };
+    let items: Vec<_> = themes
+        .openings
+        .iter()
+        .chain(themes.endings.iter())
+        .take(8)
+        .collect();
+    if items.is_empty() {
+        return action;
+    }
+
+    let media_id = detail.card.id;
+    let base_title = if view.prefer_russian {
+        detail
+            .russian_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(detail.card.title.as_str())
+    } else {
+        detail.card.title.as_str()
+    };
+
+    ui.space(SPACE_LG);
+    ui.with_max_width(1140.0, |ui| {
+        ui.padded(vec2(SPACE_LG, 0.0), |ui| {
+            ui.styled_text("Опенинги и эндинги", AppleType::display_md(), pal.ink);
+            ui.space(SPACE_SM);
+            ui.card(|ui| {
+                ui.padded(vec2(SPACE_MD, SPACE_SM), |ui| {
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            ui.space(4.0);
+                            ui.separator();
+                            ui.space(4.0);
+                        }
+                        let play_url = item.video_url.as_ref().or(item.audio_url.as_ref());
+                        ui.horizontal(|ui| {
+                            let label = format!("{} · {}", item.slug, item.title);
+                            ui.vertical((ui.available_width() - 120.0).max(160.0), |ui| {
+                                ui.styled_text(&label, AppleType::caption_strong(), pal.ink);
+                                if !item.artist.is_empty() {
+                                    ui.styled_text(
+                                        item.artist.as_str(),
+                                        AppleType::fine_print(),
+                                        pal.ink_muted,
+                                    );
+                                }
+                            });
+                            ui.horizontal_right(|ui| {
+                                if let Some(url) = play_url {
+                                    if ui
+                                        .add(Button::new("Слушать").icon(Icon::Play).small())
+                                        .clicked()
+                                    {
+                                        action = DetailAction::OpenTheme {
+                                            media_id,
+                                            title: SmolStr::from(format!(
+                                                "{base_title} · {}",
+                                                item.title
+                                            )),
+                                            url: url.clone(),
+                                        };
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
         });
     });
 

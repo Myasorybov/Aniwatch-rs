@@ -129,7 +129,9 @@ pub struct AniwatchApp {
     pub(super) active_downloads: usize,
     pub(super) player_state: PlayerState,
     window_focused: bool,
-    last_recovery_at: Option<Instant>,
+    pub(super) last_recovery_at: Option<Instant>,
+    pub(super) pending_autoplay: Option<(MediaId, Option<u16>)>,
+    last_window_size: (f32, f32),
     deeplink_inbox: DeepLinkInbox,
     pending_link: Option<String>,
     link_bar_open: bool,
@@ -180,8 +182,30 @@ impl AniwatchApp {
 
         let home = HomeView::new(prefer_ru);
         let catalog = CatalogView::new(&bridge, completed_ids, prefer_ru, censorship_enabled);
-        let library = LibraryView::new(prefer_ru);
-        let calendar = CalendarView::new(prefer_ru);
+        let mut library = LibraryView::new(prefer_ru);
+        library.reload_tags(&bridge);
+        bridge.dispatch(CoreCommand::LoadLibraryInsights);
+        bridge.dispatch(CoreCommand::LoadPersonalRecommendations);
+        bridge.dispatch(CoreCommand::FlushPendingSync);
+        let mut calendar = CalendarView::new(prefer_ru);
+        let my_ids: HashSet<MediaId> = bridge
+            .core()
+            .list_collection()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|e| e.status != WatchStatus::Dropped)
+                    .map(|e| e.media_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        calendar.set_my_media_ids(my_ids);
+        let last_window_size = bridge
+            .core()
+            .get_window_size()
+            .ok()
+            .flatten()
+            .map_or((1360.0, 860.0), |s| (s.width, s.height));
         let detail = DetailView::new(prefer_ru);
         let player = PlayerView::new(&bridge);
         let settings = SettingsView::new(&bridge, saved_settings);
@@ -200,6 +224,8 @@ impl AniwatchApp {
             player_state,
             window_focused: true,
             last_recovery_at: None,
+            pending_autoplay: None,
+            last_window_size,
             deeplink_inbox: DeepLinkInbox::new(),
             pending_link: initial_link,
             link_bar_open: false,
@@ -272,6 +298,29 @@ impl AniwatchApp {
         }
         self.bridge.reset_network_and_reload(cmds);
         ctx.request_repaint();
+    }
+
+    #[must_use]
+    pub fn saved_window_size(&self) -> (f32, f32) {
+        self.last_window_size
+    }
+
+    pub(super) fn try_pending_autoplay(&mut self, ctx: &mut Context) {
+        let Some((target_id, target_ep)) = self.pending_autoplay else {
+            return;
+        };
+        if !self.detail.is_sources_ready_for(target_id) {
+            return;
+        }
+        self.pending_autoplay = None;
+        if let Some(meta) = self
+            .detail
+            .build_autoplay_session(target_id, target_ep, &self.bridge)
+        {
+            self.nav.open(NavSection::Player);
+            self.player.release_video_texture(ctx);
+            self.player.open_session(&meta, &self.bridge);
+        }
     }
 
     pub(super) fn open_detail(&mut self, id: MediaId) {
@@ -534,12 +583,19 @@ impl App for AniwatchApp {
         self.handle_shortcuts(ctx);
 
         if self.nav.active() == NavSection::Player {
-            if self.player.show(ctx, &self.bridge, pal) {
-                self.nav.back();
-                ctx.request_repaint();
-                if self.nav.active() == NavSection::Detail {
-                    self.detail.refresh_episodes(&self.bridge);
-                    self.bridge.dispatch(CoreCommand::LoadWatchHistory);
+            match self.player.show(ctx, &self.bridge, pal) {
+                crate::views::player::PlayerExitAction::None => {}
+                crate::views::player::PlayerExitAction::Back => {
+                    self.nav.back();
+                    ctx.request_repaint();
+                    if self.nav.active() == NavSection::Detail {
+                        self.detail.refresh_episodes(&self.bridge);
+                        self.bridge.dispatch(CoreCommand::LoadWatchHistory);
+                    }
+                }
+                crate::views::player::PlayerExitAction::OpenRelated(id) => {
+                    self.open_detail(id);
+                    ctx.request_repaint();
                 }
             }
             return;
@@ -547,6 +603,9 @@ impl App for AniwatchApp {
 
         // Extend canvas fill by 64pt so edge Liquid Glass refracts cleanly.
         let screen = ctx.screen;
+        if screen.width() >= 960.0 && screen.height() >= 640.0 {
+            self.last_window_size = (screen.width(), screen.height());
+        }
         ctx.background().fill(screen.expand(64.0), 0.0, pal.canvas);
 
         let active = self.nav.active();
@@ -559,6 +618,7 @@ impl App for AniwatchApp {
         let mut next_quick_nav = None;
         let mut next_offline = None;
         let mut next_player_meta = None;
+        let mut next_theme = None;
         let mut next_skin = None;
 
         let content = Rect {
@@ -571,6 +631,10 @@ impl App for AniwatchApp {
                 NavSection::Home => match self.home.show(ui, &self.bridge, &mut self.cache, pal) {
                     HomeAction::None => {}
                     HomeAction::OpenDetail(id) => next_open_detail = Some(id),
+                    HomeAction::ResumeDetail(id) => {
+                        self.pending_autoplay = Some((id, None));
+                        next_open_detail = Some(id);
+                    }
                     HomeAction::QuickNav(sort) => next_quick_nav = Some(sort),
                 },
                 NavSection::Catalog => {
@@ -581,6 +645,10 @@ impl App for AniwatchApp {
                         LibraryAction::None => {}
                         LibraryAction::OpenCatalog => self.nav.open(NavSection::Catalog),
                         LibraryAction::OpenDetail(id) => next_open_detail = Some(id),
+                        LibraryAction::ResumeEpisode(id, ep) => {
+                            self.pending_autoplay = Some((id, Some(ep)));
+                            next_open_detail = Some(id);
+                        }
                         LibraryAction::PlayOffline(req) => next_offline = Some(req),
                     }
                 }
@@ -594,10 +662,18 @@ impl App for AniwatchApp {
                         DetailAction::OpenGenre(genre) => next_open_genre = Some(genre),
                         DetailAction::OpenStudio(studio) => next_open_studio = Some(studio),
                         DetailAction::OpenInPlayer(meta) => next_player_meta = Some(meta),
+                        DetailAction::OpenTheme {
+                            media_id,
+                            title,
+                            url,
+                        } => next_theme = Some((media_id, title, url)),
                     }
                 }
                 NavSection::Settings => {
                     next_skin = self.settings.show(ui, &self.bridge, &mut self.cache, pal);
+                    if self.settings.take_extra_prefs_dirty() {
+                        self.player.reload_extra_prefs(&self.bridge);
+                    }
                 }
                 NavSection::SharedCollection => {
                     match self
@@ -624,7 +700,7 @@ impl App for AniwatchApp {
             self.nav.open(NavSection::Catalog);
         }
         if let Some(studio) = next_open_studio {
-            self.catalog.apply_query(&studio, &self.bridge);
+            self.catalog.apply_studio(&studio, &self.bridge);
             self.nav.open(NavSection::Catalog);
         }
         if let Some(req) = next_offline {
@@ -635,6 +711,11 @@ impl App for AniwatchApp {
             self.nav.open(NavSection::Player);
             self.player.release_video_texture(ctx);
             self.player.open_session(&meta, &self.bridge);
+        }
+        if let Some((media_id, title, url)) = next_theme {
+            self.nav.open(NavSection::Player);
+            self.player.release_video_texture(ctx);
+            self.player.open_theme(media_id, title, url, &self.bridge);
         }
         if let Some(skin) = next_skin {
             self.theme_skin = skin;
@@ -691,6 +772,15 @@ impl App for AniwatchApp {
         ) {
             self.nav.open(NavSection::Player);
         }
+    }
+
+    fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        let (width, height) = self.last_window_size;
+        let _ = self.bridge.core().save_window_size(aniwatch_store::StoredWindowSize {
+            width,
+            height,
+        });
+        true
     }
 }
 

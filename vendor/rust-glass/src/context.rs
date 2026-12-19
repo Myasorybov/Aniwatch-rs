@@ -220,6 +220,8 @@ pub enum HostCommand {
     Hide,
     /// Show the window and bring it to the front.
     Show,
+    /// Enter or exit borderless fullscreen mode.
+    SetFullscreen(bool),
 }
 
 /// Wakes the window from another thread, for example when a download
@@ -1334,6 +1336,10 @@ impl Context {
     /// Shows the window and brings it to the front.
     pub fn show_window(&mut self) {
         self.host_commands.push(HostCommand::Show);
+    }
+    /// Enters or exits borderless fullscreen mode.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.host_commands.push(HostCommand::SetFullscreen(fullscreen));
     }
 
     /// Puts `text` on the clipboard.

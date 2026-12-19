@@ -119,6 +119,58 @@ pub(crate) fn parse_iso8601_unix_secs(iso: &str) -> Option<i64> {
     Some(total)
 }
 
+/// Returns a compact lowercase alphanumeric key for studio name matching (e.g. `"WIT STUDIO"` -> `"witstudio"`).
+#[must_use]
+pub(crate) fn studio_compact_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Returns a studio key with leading/trailing `"studio"` words stripped (e.g. `"Studio Pierrot"` -> `"pierrot"`).
+///
+/// Falls back to [`studio_compact_key`] when stripping would leave an empty string.
+#[must_use]
+pub(crate) fn studio_core_key(raw: &str) -> String {
+    let mut words: Vec<&str> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() > 1
+        && words
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("studio") || w.eq_ignore_ascii_case("studios"))
+    {
+        words.remove(0);
+    }
+    if words.len() > 1
+        && words
+            .last()
+            .is_some_and(|w| w.eq_ignore_ascii_case("studio") || w.eq_ignore_ascii_case("studios"))
+    {
+        words.pop();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for word in words {
+        for ch in word.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    if out.is_empty() {
+        studio_compact_key(raw)
+    } else {
+        out
+    }
+}
+
 fn parse_tz_offset(rest: &str) -> Option<(i64, i64)> {
     let b = rest.as_bytes();
     if b.len() >= 5 && b[2] == b':' {

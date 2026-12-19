@@ -280,6 +280,26 @@ pub(super) fn draw_hero(
                             view.save_collection(bridge);
                         }
 
+                        const SCORE_LABELS: [&str; 11] = [
+                            "★ —", "★ 1", "★ 2", "★ 3", "★ 4", "★ 5", "★ 6", "★ 7", "★ 8", "★ 9",
+                            "★ 10",
+                        ];
+                        let mut score_idx = view
+                            .edit_score
+                            .map_or(0, |s| (s.get() / 10).clamp(1, 10) as usize);
+                        let prev_score_idx = score_idx;
+                        ComboBox::new(&mut score_idx, &SCORE_LABELS)
+                            .width(78.0)
+                            .show(ui);
+                        if score_idx != prev_score_idx {
+                            let next_score = if score_idx == 0 {
+                                None
+                            } else {
+                                aniwatch_types::Score100::try_from((score_idx as u8) * 10).ok()
+                            };
+                            view.save_score(next_score, bridge);
+                        }
+
                         if view.in_collection
                             && ui
                                 .add(Button::icon_only(Icon::Trash).tinted(pal.red))
@@ -287,6 +307,7 @@ pub(super) fn draw_hero(
                         {
                             view.in_collection = false;
                             view.edit_progress = 0;
+                            view.edit_score = None;
                             bridge.dispatch(aniwatch_core::CoreCommand::DeleteCollection(media_id));
                         }
 

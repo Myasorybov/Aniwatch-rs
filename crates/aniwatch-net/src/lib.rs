@@ -2,12 +2,14 @@
 
 pub mod aniliberty;
 pub mod anilist;
+pub mod aniskip;
 pub mod animethemes;
 pub mod client;
 pub mod dataset;
 pub mod download;
 pub mod error;
 pub mod hls_proxy;
+pub mod jikan;
 pub mod kodik;
 pub mod oauth;
 pub mod scheduler;
@@ -24,6 +26,7 @@ pub use anilist::{
     encode_graphql_body_into, parse_rate_limit_headers, rate_limit_error_from_headers,
     relation_sort_rank, AniListClient, RateLimitHeaders, ANILIST_GRAPHQL_ENDPOINT,
 };
+pub use aniskip::{decode_aniskip_response, AniSkipClient, ANISKIP_API_BASE};
 pub use animethemes::{
     decode_animethemes_response, AnimeThemesClient, ANIMETHEMES_GRAPHQL_ENDPOINT,
 };
@@ -41,6 +44,7 @@ pub use download::{
 };
 pub use error::NetError;
 pub use hls_proxy::{is_hls_playlist_url, resume_segment_index, HlsProxy, HlsProxySession};
+pub use jikan::{decode_jikan_episodes_flags, JikanClient, JIKAN_API_BASE};
 pub use kodik::{
     decode_ftor_link, decode_kodik_search, extract_origin, extract_page_fields, pick_ftor_stream,
     KodikClient, KodikPageFields, KodikTranslationData, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,

@@ -171,6 +171,10 @@ async fn run_ipc_loop<S>(
     let mut muted = false;
     let mut speed_x100: u16 = 100;
     let mut op_skipped = false;
+    let mut active_opening_skip = req
+        .opening_skip
+        .and_then(|(s, e)| aniwatch_types::SkipSegment::new(u32::from(s), u32::from(e)));
+    let mut active_ending_skip: Option<aniwatch_types::SkipSegment> = None;
     let mut finished_emitted = false;
 
     loop {
@@ -226,6 +230,45 @@ async fn run_ipc_loop<S>(
                             format!("Апскейл: {}", upscale_mode_label(current_mode))
                         };
                         send_command(&mut writer, &["show-text", &message, "2500"]).await;
+                    }
+                    PlayerIpcCmd::SetSkipTimes { opening, ending } => {
+                        if opening.is_some() {
+                            active_opening_skip = opening;
+                        }
+                        if ending.is_some() {
+                            active_ending_skip = ending;
+                        }
+                    }
+                    PlayerIpcCmd::SetAudioTrack(id) => {
+                        let msg = format!("{{\"command\":[\"set_property\",\"aid\",{id}]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SetSubTrack(maybe_id) => {
+                        let msg = match maybe_id {
+                            Some(id) => format!("{{\"command\":[\"set_property\",\"sid\",{id}]}}\n"),
+                            None => "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n".to_owned(),
+                        };
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SetSubScale(pct) => {
+                        let val = f64::from(pct.clamp(50, 200)) / 100.0;
+                        let msg = format!("{{\"command\":[\"set_property\",\"sub-scale\",{val:.2}]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SetSubPos(pos) => {
+                        let val = pos.clamp(50, 100);
+                        let msg = format!("{{\"command\":[\"set_property\",\"sub-pos\",{val}]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SetSubDelayMs(ms) => {
+                        let val = f64::from(ms) / 1000.0;
+                        let msg = format!("{{\"command\":[\"set_property\",\"sub-delay\",{val:.3}]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SetAudioNormalize(on) => {
+                        let val = if on { "dynaudnorm" } else { "" };
+                        let msg = format!("{{\"command\":[\"set_property\",\"af\",\"{val}\"]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
                     }
                 }
             }
@@ -289,13 +332,13 @@ async fn run_ipc_loop<S>(
 
                 let mut in_opening = false;
                 let mut opening_end_sec = None;
-                if let Some((start, end)) = req.opening_skip {
-                    opening_end_sec = Some(end);
-                    let pos_u16 = u16::try_from(position_sec).unwrap_or(u16::MAX);
-                    if pos_u16 >= start && pos_u16 < end {
+                if let Some(op) = active_opening_skip {
+                    opening_end_sec = Some(u16::try_from(op.end_sec).unwrap_or(u16::MAX));
+                    if op.contains(position_sec) {
                         if req.auto_skip_opening && !op_skipped {
                             op_skipped = true;
-                            let seek_cmd = format!("{{\"command\":[\"seek\",{end},\"absolute\"]}}\n");
+                            let seek_cmd =
+                                format!("{{\"command\":[\"seek\",{},\"absolute\"]}}\n", op.end_sec);
                             let _ = writer.write_all(seek_cmd.as_bytes()).await;
                             let _ = writer
                                 .write_all(
@@ -306,6 +349,14 @@ async fn run_ipc_loop<S>(
                         } else {
                             in_opening = true;
                         }
+                    }
+                }
+                let mut in_ending = false;
+                let mut ending_end_sec = None;
+                if let Some(ed) = active_ending_skip {
+                    ending_end_sec = Some(u16::try_from(ed.end_sec).unwrap_or(u16::MAX));
+                    if ed.contains(position_sec) {
+                        in_ending = true;
                     }
                 }
 
@@ -334,6 +385,8 @@ async fn run_ipc_loop<S>(
                             upscale_mode: current_mode,
                             in_opening,
                             opening_end_sec,
+                            in_ending,
+                            ending_end_sec,
                             is_offline: req.source.is_local(),
                         }
                     } else {
@@ -350,6 +403,8 @@ async fn run_ipc_loop<S>(
                             upscale_mode: current_mode,
                             in_opening,
                             opening_end_sec,
+                            in_ending,
+                            ending_end_sec,
                             is_offline: req.source.is_local(),
                         }
                     };

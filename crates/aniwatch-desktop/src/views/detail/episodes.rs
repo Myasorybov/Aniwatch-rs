@@ -169,22 +169,32 @@ pub(super) fn draw_episodes_section(
             }
 
             let q = view.ep_query.trim().to_lowercase();
-            let filtered: Vec<usize> = if q.is_empty() {
-                ordered
-            } else {
-                ordered
-                    .into_iter()
-                    .filter(|&idx| {
-                        let num_s = view.episodes.numbers[idx].to_string();
-                        let title_match = view
-                            .episodes
-                            .titles
-                            .get(idx)
-                            .is_some_and(|t| t.to_lowercase().contains(&q));
-                        num_s.contains(&q) || title_match
-                    })
-                    .collect()
-            };
+            let has_filler_flags = !view.episode_flags.is_empty();
+            let filtered: Vec<usize> = ordered
+                .into_iter()
+                .filter(|&idx| {
+                    let ep_num = view.episodes.numbers[idx];
+                    if view.hide_fillers
+                        && has_filler_flags
+                        && view
+                            .episode_flags
+                            .get(&ep_num)
+                            .is_some_and(|f| f.filler || f.recap)
+                    {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let num_s = ep_num.to_string();
+                    let title_match = view
+                        .episodes
+                        .titles
+                        .get(idx)
+                        .is_some_and(|t| t.to_lowercase().contains(&q));
+                    num_s.contains(&q) || title_match
+                })
+                .collect();
 
             // Row 2: Episode search + 50-ep range picker + Reverse + List/Grid toggle
             ui.space(SPACE_SM);
@@ -242,6 +252,19 @@ pub(super) fn draw_episodes_section(
                     view.ep_block = 0;
                 }
 
+                if has_filler_flags
+                    && ui
+                        .add(
+                            Button::new("Только канон")
+                                .small()
+                                .selected(view.hide_fillers),
+                        )
+                        .clicked()
+                {
+                    view.hide_fillers = !view.hide_fillers;
+                    view.ep_block = 0;
+                }
+
                 ui.add(Segmented::new(&mut view.ep_view_mode, &VIEW_MODE_LABELS).width(156.0));
 
                 let count_str = format!("{} из {count}", visible_indices.len());
@@ -265,6 +288,7 @@ pub(super) fn draw_episodes_section(
 
             // Bounded-height scrollable Apple utility card (never requires scrolling down the whole page)
             let mut play_req: Option<(u16, bool)> = None;
+            let mut toggle_watched_idx: Option<usize> = None;
             ui.card(|ui| {
                 ui.padded(vec2(SPACE_SM, SPACE_SM), |ui| {
                     let list_h = 380.0;
@@ -347,7 +371,7 @@ pub(super) fn draw_episodes_section(
                                         ui.make_id(("detail-ep", ep_num)),
                                         Rect {
                                             min: row_rect.min,
-                                            max: vec2(row_rect.max.x - 224.0, row_rect.max.y),
+                                            max: vec2(row_rect.max.x - 258.0, row_rect.max.y),
                                         },
                                         Sense::Click,
                                     );
@@ -367,7 +391,20 @@ pub(super) fn draw_episodes_section(
                                     let label_layout =
                                         ui.layout_text(&label, &AppleType::caption_strong());
 
-                                    let status_str = if let Some(ref d) = dl {
+                                    let op_timecode = match (
+                                        view.episodes.opening_start_sec.get(idx).copied().flatten(),
+                                        view.episodes.opening_end_sec.get(idx).copied().flatten(),
+                                    ) {
+                                        (Some(s), Some(e)) if e > s => Some(format!(
+                                            "OP {}:{:02}–{}:{:02}",
+                                            s / 60,
+                                            s % 60,
+                                            e / 60,
+                                            e % 60
+                                        )),
+                                        _ => None,
+                                    };
+                                    let base_status = if let Some(ref d) = dl {
                                         match d.status {
                                             DownloadStatus::Completed => "Офлайн".to_owned(),
                                             DownloadStatus::Downloading => {
@@ -383,6 +420,31 @@ pub(super) fn draw_episodes_section(
                                         format!("{} / {} мин", pos_sec / 60, dur_sec / 60)
                                     } else {
                                         String::new()
+                                    };
+                                    let flag_badge =
+                                        view.episode_flags.get(&ep_num).and_then(|f| {
+                                            if f.filler && f.recap {
+                                                Some("ФИЛЛЕР · РЕКАП")
+                                            } else if f.filler {
+                                                Some("ФИЛЛЕР")
+                                            } else if f.recap {
+                                                Some("РЕКАП")
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    let status_str = {
+                                        let mut parts: Vec<String> = Vec::new();
+                                        if let Some(badge) = flag_badge {
+                                            parts.push(badge.to_owned());
+                                        }
+                                        if !base_status.is_empty() {
+                                            parts.push(base_status);
+                                        }
+                                        if let Some(tc) = op_timecode {
+                                            parts.push(tc);
+                                        }
+                                        parts.join("  ·  ")
                                     };
                                     let st_layout = if status_str.is_empty() {
                                         None
@@ -410,10 +472,17 @@ pub(super) fn draw_episodes_section(
                                         };
                                         p.text(vec2(tx, ty), &label_layout, pal.ink);
                                         if let Some(ref sl) = st_layout {
+                                            let st_color = if flag_badge.is_some() {
+                                                pal.orange
+                                            } else if watched {
+                                                pal.green
+                                            } else {
+                                                pal.ink_muted
+                                            };
                                             p.text(
                                                 vec2(tx, row_rect.min.y + 28.0),
                                                 sl,
-                                                if watched { pal.green } else { pal.ink_muted },
+                                                st_color,
                                             );
                                         }
                                         if pos_sec > 0 && dur_sec > 0 {
@@ -421,7 +490,7 @@ pub(super) fn draw_episodes_section(
                                                 (pos_sec as f32 / dur_sec as f32).clamp(0.0, 1.0);
                                             let track = Rect::from_min_size(
                                                 vec2(tx, row_rect.max.y - 4.0),
-                                                vec2((row_rect.width() - 252.0).max(40.0), 2.5),
+                                                vec2((row_rect.width() - 286.0).max(40.0), 2.5),
                                             );
                                             p.fill(track, Corner::Capsule, pal.divider_soft);
                                             p.fill(
@@ -436,12 +505,33 @@ pub(super) fn draw_episodes_section(
                                     }
 
                                     let btn_rect = Rect::from_min_size(
-                                        vec2(row_rect.max.x - 216.0, row_rect.center().y - 14.0),
-                                        vec2(206.0, 28.0),
+                                        vec2(row_rect.max.x - 250.0, row_rect.center().y - 14.0),
+                                        vec2(240.0, 28.0),
                                     );
                                     ui.in_rect(("detail-ep-btns", ep_num), btn_rect, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing = 6.0;
+                                            let w_btn = if watched {
+                                                Button::icon_only(Icon::Check)
+                                                    .small()
+                                                    .tinted(pal.green)
+                                            } else {
+                                                Button::icon_only(Icon::Check).small()
+                                            };
+                                            if ui
+                                                .add(w_btn)
+                                                .on_hover_text(
+                                                    ui,
+                                                    if watched {
+                                                        "Снять отметку просмотра"
+                                                    } else {
+                                                        "Отметить просмотренной"
+                                                    },
+                                                )
+                                                .clicked()
+                                            {
+                                                toggle_watched_idx = Some(idx);
+                                            }
                                             if ui
                                                 .add(
                                                     Button::new("Смотреть")
@@ -543,6 +633,9 @@ pub(super) fn draw_episodes_section(
                 });
             });
 
+            if let Some(idx) = toggle_watched_idx {
+                view.toggle_episode_watched(idx, bridge);
+            }
             if let Some((ep_num, external)) = play_req {
                 let res = view.play_episode(ep_num, external, bridge);
                 if !external {

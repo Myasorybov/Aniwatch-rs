@@ -209,6 +209,63 @@ fn truncated_settings_are_evicted_instead_of_shifting_preferences() {
 }
 
 #[test]
+fn player_extra_prefs_round_trip_and_legacy_migration() {
+    use aniwatch_store::StoredPlayerExtraPrefs;
+    use smol_str::SmolStr;
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    assert_eq!(
+        store.get_player_extra_prefs().unwrap(),
+        StoredPlayerExtraPrefs::default()
+    );
+    assert!(!store.get_player_extra_prefs().unwrap().auto_next_on_ending);
+
+    let custom = StoredPlayerExtraPrefs {
+        auto_skip_ending: true,
+        hud_auto_hide_ms: 4000,
+        preferred_audio_lang: Some(SmolStr::new_static("rus")),
+        preferred_sub_lang: Some(SmolStr::new_static("off")),
+        auto_next_on_ending: true,
+    };
+    store.set_player_extra_prefs(&custom, 1_000).unwrap();
+    assert_eq!(store.get_player_extra_prefs().unwrap(), custom);
+
+    for auto_skip_ending in [false, true] {
+        let legacy = (
+            auto_skip_ending,
+            6000u32,
+            Some(SmolStr::new_static("jpn")),
+            None::<SmolStr>,
+        );
+        store
+            .set_setting("player_extra_prefs", &legacy, 2_000)
+            .unwrap();
+        let migrated = store.get_player_extra_prefs().unwrap();
+        assert_eq!(
+            migrated,
+            StoredPlayerExtraPrefs {
+                auto_skip_ending,
+                hud_auto_hide_ms: 6000,
+                preferred_audio_lang: Some(SmolStr::new_static("jpn")),
+                preferred_sub_lang: None,
+                auto_next_on_ending: false,
+            }
+        );
+    }
+
+    let mut blob = store.get_setting_raw("player_extra_prefs").unwrap().unwrap();
+    blob.pop();
+    store
+        .set_setting_raw("player_extra_prefs", &blob, 3_000)
+        .unwrap();
+    assert_eq!(
+        store.get_player_extra_prefs().unwrap(),
+        StoredPlayerExtraPrefs::default()
+    );
+    assert!(store.get_setting_raw("player_extra_prefs").unwrap().is_none());
+}
+
+#[test]
 fn blob_store_put_get_and_lru_eviction() {
     let dir = tempdir().unwrap();
     let db = Arc::new(SqliteStore::open(&dir.path().join("aniwatch.db")).unwrap());

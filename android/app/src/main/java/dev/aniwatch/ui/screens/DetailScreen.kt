@@ -133,6 +133,8 @@ fun DetailScreen(
     onOpenStudio: (String) -> Unit,
     onSetStatus: (UInt, FfiWatchStatus, UShort) -> Unit,
     onDeleteCollection: (UInt) -> Unit,
+    onSetScore: (UInt, UByte?) -> Unit = { _, _ -> },
+    onToggleEpisodeWatched: (UInt, UShort, Boolean, UInt) -> Unit = { _, _, _, _ -> },
     onSelectTranslation: (UInt, FfiVideoSourceKind, String) -> Unit,
     onChangePreferredQuality: (FfiVideoQuality) -> Unit,
     onPlayEpisode: (UInt, String, FfiTranslationOption, FfiEpisodeRow, FfiVideoQuality, List<FfiEpisodeRow>) -> Unit,
@@ -253,6 +255,7 @@ fun DetailScreen(
 
     var epQuery by remember(mediaId) { mutableStateOf("") }
     var epReverse by remember(mediaId) { mutableStateOf(false) }
+    var hideFillers by remember(mediaId, state.hideFillersDefault) { mutableStateOf(state.hideFillersDefault) }
     var epBlock by remember(mediaId) { mutableIntStateOf(0) }
     var userPickedBlock by remember(mediaId) { mutableStateOf(false) }
 
@@ -263,10 +266,15 @@ fun DetailScreen(
     val orderedEpisodes = remember(state.episodes, epReverse) {
         if (epReverse) state.episodes.asReversed() else state.episodes
     }
-    val filteredEpisodes = remember(orderedEpisodes, epQuery) {
+    val hasFillerFlags = state.episodeFlags.isNotEmpty()
+    val filteredEpisodes = remember(orderedEpisodes, epQuery, hideFillers, state.episodeFlags) {
         val q = epQuery.trim().lowercase()
-        if (q.isEmpty()) orderedEpisodes else orderedEpisodes.filter {
-            it.number.toString().contains(q) || it.title.lowercase().contains(q)
+        orderedEpisodes.filter { ep ->
+            if (hideFillers && hasFillerFlags) {
+                val f = state.episodeFlags[ep.number]
+                if (f != null && (f.filler || f.recap)) return@filter false
+            }
+            if (q.isEmpty()) true else ep.number.toString().contains(q) || ep.title.lowercase().contains(q)
         }
     }
     val blocksCount = remember(filteredEpisodes, epQuery) {
@@ -321,6 +329,7 @@ fun DetailScreen(
                 subtitle = subtitle,
                 collectionStatus = collectionItem?.status,
                 collectionProgress = collectionItem?.progress ?: 0u,
+                collectionScore = collectionItem?.score,
                 episodes = state.episodes,
                 sourcesLoading = state.sourcesLoading,
                 hasTranslations = state.translations.isNotEmpty(),
@@ -355,6 +364,50 @@ fun DetailScreen(
                 onOpenGenre = onOpenGenre,
                 onOpenStudio = onOpenStudio,
             )
+        }
+
+        // 2.5 Quick Related Titles Strip (visible above long episode lists)
+        if (detail.related.isNotEmpty()) {
+            item(key = "detail_related_quick") {
+                val quickOrdered = remember(detail.related) {
+                    detail.related.sortedBy { rel ->
+                        when (rel.relationType) {
+                            "PREQUEL" -> 0
+                            "PARENT" -> 1
+                            "SEQUEL" -> 2
+                            "SIDE_STORY" -> 3
+                            "ALTERNATIVE" -> 4
+                            "SPIN_OFF" -> 5
+                            "COMPILATION" -> 6
+                            "SUMMARY" -> 7
+                            "ADAPTATION", "SOURCE" -> 8
+                            else -> 9
+                        }
+                    }.take(12)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Связанные тайтлы",
+                        style = AniType.captionStrong,
+                        color = pal.inkMuted,
+                        modifier = Modifier.padding(horizontal = Space.MD.dp),
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = Space.MD.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(quickOrdered, key = { "qrel_${it.id}" }) { rel ->
+                            val relTitle = pickTitle(state.settings.preferRussianTitles, rel.title, rel.russianTitle)
+                            val shortTitle = if (relTitle.length > 26) relTitle.take(25) + "…" else relTitle
+                            AniChip(
+                                label = "${relationLabel(rel.relationType)}: $shortTitle",
+                                selected = false,
+                                onClick = { onOpenRelated(rel.id, rel.malId, relTitle) },
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Episodes & Video Sources Header
@@ -561,6 +614,16 @@ fun DetailScreen(
                                     epBlock = 0
                                 },
                             )
+                            if (hasFillerFlags) {
+                                AniChip(
+                                    label = "Канон",
+                                    selected = hideFillers,
+                                    onClick = {
+                                        hideFillers = !hideFillers
+                                        epBlock = 0
+                                    },
+                                )
+                            }
                         }
 
                         if (blocksCount > 1) {
@@ -622,7 +685,16 @@ fun DetailScreen(
                                     ep = ep,
                                     downloadStatus = downloadsByEp[ep.number]?.status,
                                     downloadProgressPct = downloadsByEp[ep.number]?.progressPct,
+                                    flagLabel = state.episodeFlags[ep.number]?.let { f ->
+                                        when {
+                                            f.filler && f.recap -> "ФИЛЛЕР · РЕКАП"
+                                            f.filler -> "ФИЛЛЕР"
+                                            f.recap -> "РЕКАП"
+                                            else -> null
+                                        }
+                                    },
                                     onPlay = { onPlayEpisode(mediaId, title, tr, ep, selectedQuality, state.episodes) },
+                                    onToggleWatched = { onToggleEpisodeWatched(mediaId, ep.number, !ep.watched, ep.durationSec) },
                                     onDownload = { onDownloadEpisode(detail, tr, ep, selectedQuality) },
                                     onCancelDownload = { onCancelDownload(mediaId, ep.number) },
                                     onDeleteDownload = { onDeleteDownload(mediaId, ep.number) },
@@ -691,21 +763,50 @@ fun DetailScreen(
             }
         }
 
-        // 6. Related / Franchise Rail
+        // 6. Related / Franchise Watch Order Rail
         if (detail.related.isNotEmpty()) {
             item(key = "detail_related") {
+                val orderedRelated = remember(detail.related) {
+                    detail.related.sortedBy { rel ->
+                        when (rel.relationType) {
+                            "PREQUEL" -> 0
+                            "PARENT" -> 1
+                            "SEQUEL" -> 2
+                            "SIDE_STORY" -> 3
+                            "ALTERNATIVE" -> 4
+                            "SPIN_OFF" -> 5
+                            "COMPILATION" -> 6
+                            "SUMMARY" -> 7
+                            "ADAPTATION", "SOURCE" -> 8
+                            else -> 9
+                        }
+                    }
+                }
+                val hasWatchChain = orderedRelated.any { it.relationType == "PREQUEL" || it.relationType == "SEQUEL" }
+                val adaptations = orderedRelated.filter { it.relationType == "ADAPTATION" || it.relationType == "SOURCE" }
                 Column(verticalArrangement = Arrangement.spacedBy(Space.SM.dp)) {
                     Text(
-                        "Связанные тайтлы",
+                        if (hasWatchChain) "Порядок просмотра и франшиза" else "Связанные тайтлы",
                         style = AniType.displayMd,
                         color = pal.ink,
                         modifier = Modifier.padding(horizontal = Space.MD.dp),
                     )
+                    if (adaptations.isNotEmpty()) {
+                        val srcLine = adaptations.take(3).joinToString(", ") {
+                            pickTitle(state.settings.preferRussianTitles, it.title, it.russianTitle)
+                        }
+                        Text(
+                            "Первоисточник / манга: $srcLine",
+                            style = AniType.caption,
+                            color = pal.inkMuted,
+                            modifier = Modifier.padding(horizontal = Space.MD.dp),
+                        )
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = Space.MD.dp),
                         horizontalArrangement = Arrangement.spacedBy(Space.SM.dp),
                     ) {
-                        items(detail.related, key = { it.id.toLong() }) { rel ->
+                        items(orderedRelated, key = { it.id.toLong() }) { rel ->
                             val relTitle = pickTitle(state.settings.preferRussianTitles, rel.title, rel.russianTitle)
                             val relVariant = if (rel.coverUrl != null) FfiImageVariant.COVER else FfiImageVariant.THUMB
                             val relUrl = rel.coverUrl ?: rel.thumbUrl
@@ -932,6 +1033,26 @@ fun DetailScreen(
                         if (active) Icon(Icons.Default.Check, null, tint = pal.accent)
                     }
                 }
+                Text("Личная оценка", style = AniType.bodyStrong, color = pal.ink)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val curScore = collectionItem?.score?.toInt()?.let { (it + 5) / 10 }
+                    AniChip(
+                        label = "—",
+                        selected = curScore == null || curScore == 0,
+                        onClick = { onSetScore(mediaId, null) },
+                    )
+                    (1..10).forEach { n ->
+                        AniChip(
+                            label = "★ $n",
+                            selected = curScore == n,
+                            onClick = { onSetScore(mediaId, (n * 10).toUByte()) },
+                        )
+                    }
+                }
                 if (collectionItem != null) {
                     SecondaryButton(
                         label = "Удалить из списка",
@@ -1028,7 +1149,9 @@ private fun EpisodeListRow(
     ep: FfiEpisodeRow,
     downloadStatus: FfiDownloadStatus?,
     downloadProgressPct: UByte?,
+    flagLabel: String?,
     onPlay: () -> Unit,
+    onToggleWatched: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
@@ -1047,7 +1170,16 @@ private fun EpisodeListRow(
     } else {
         "Серия ${ep.number}  ·  ${ep.title}"
     }
-    val subLabel = when {
+    val opTimecode = run {
+        val os = ep.openingStartSec
+        val oe = ep.openingEndSec
+        if (os != null && oe != null && oe > os) {
+            "OP ${os / 60u}:${(os % 60u).toString().padStart(2, '0')}–${oe / 60u}:${(oe % 60u).toString().padStart(2, '0')}"
+        } else {
+            null
+        }
+    }
+    val baseSubLabel = when {
         downloadStatus == FfiDownloadStatus.COMPLETED -> "Офлайн готово"
         downloadStatus == FfiDownloadStatus.DOWNLOADING -> "Загрузка ${downloadProgressPct ?: 0u}%"
         downloadStatus == FfiDownloadStatus.QUEUED -> "В очереди загрузки"
@@ -1055,6 +1187,9 @@ private fun EpisodeListRow(
         ep.positionSec > 0u && ep.durationSec > 0u -> "${ep.positionSec / 60u} / ${ep.durationSec / 60u} мин"
         else -> null
     }
+    val subLabel = listOfNotNull(flagLabel, baseSubLabel, opTimecode)
+        .takeIf { it.isNotEmpty() }
+        ?.joinToString("  ·  ")
 
     Row(
         modifier = Modifier
@@ -1086,7 +1221,11 @@ private fun EpisodeListRow(
                 Text(
                     text = subLabel,
                     style = AniType.finePrint,
-                    color = if (ep.watched || downloadStatus == FfiDownloadStatus.COMPLETED) pal.green else pal.inkMuted,
+                    color = when {
+                        flagLabel != null -> pal.orange
+                        ep.watched || downloadStatus == FfiDownloadStatus.COMPLETED -> pal.green
+                        else -> pal.inkMuted
+                    },
                 )
             }
             if (pct > 0f) {
@@ -1107,6 +1246,12 @@ private fun EpisodeListRow(
                 }
             }
         }
+        IconAction(
+            icon = Icons.Default.Check,
+            contentDescription = if (ep.watched) "Снять отметку просмотра" else "Отметить просмотренной",
+            onClick = onToggleWatched,
+            tint = if (ep.watched) pal.green else pal.inkMuted,
+        )
         when (downloadStatus) {
             FfiDownloadStatus.COMPLETED -> IconAction(
                 icon = Icons.Default.DeleteOutline,
@@ -1137,6 +1282,7 @@ private fun DetailHeroSection(
     subtitle: String?,
     collectionStatus: FfiWatchStatus?,
     collectionProgress: UShort,
+    collectionScore: UByte?,
     episodes: List<FfiEpisodeRow>,
     sourcesLoading: Boolean,
     hasTranslations: Boolean,
@@ -1160,6 +1306,7 @@ private fun DetailHeroSection(
     val bannerPath = imageVariantPaths[bannerId to bannerVar]
 
     val meta = buildList {
+        collectionScore?.toInt()?.takeIf { it > 0 }?.let { add("Моя ★ ${(it + 5) / 10}") }
         scoreText(detail.card.score)?.let { add("AL ★ $it") }
         scoreText(detail.shikimoriScore)?.let { add("SH ★ $it") }
         detail.card.year?.let { add(it.toString()) }

@@ -10,6 +10,7 @@ import uniffi.aniwatch_ffi.AniwatchClient
 import uniffi.aniwatch_ffi.FfiAccountProfile
 import uniffi.aniwatch_ffi.FfiAccountSyncSummary
 import uniffi.aniwatch_ffi.FfiAiringEntry
+import uniffi.aniwatch_ffi.FfiAiringNotification
 import uniffi.aniwatch_ffi.FfiAnimeThemesList
 import uniffi.aniwatch_ffi.FfiAppSettings
 import uniffi.aniwatch_ffi.FfiAuthStatus
@@ -20,14 +21,19 @@ import uniffi.aniwatch_ffi.FfiConnectAccountRequest
 import uniffi.aniwatch_ffi.FfiDatasetStats
 import uniffi.aniwatch_ffi.FfiDownloadEpisodeRequest
 import uniffi.aniwatch_ffi.FfiDownloadedEpisode
+import uniffi.aniwatch_ffi.FfiEpisodeFlags
+import uniffi.aniwatch_ffi.FfiEpisodeSkipTimes
 import uniffi.aniwatch_ffi.FfiEvent
 import uniffi.aniwatch_ffi.FfiHomeFeedPage
 import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
 import uniffi.aniwatch_ffi.FfiImageVariant
+import uniffi.aniwatch_ffi.FfiLibraryInsights
 import uniffi.aniwatch_ffi.FfiLoadPriority
 import uniffi.aniwatch_ffi.FfiMagicLink
+import uniffi.aniwatch_ffi.FfiMediaCard
 import uniffi.aniwatch_ffi.FfiMediaDetail
+import uniffi.aniwatch_ffi.FfiMediaTags
 import uniffi.aniwatch_ffi.FfiNetHealth
 import uniffi.aniwatch_ffi.FfiOAuthProvider
 import uniffi.aniwatch_ffi.FfiProxyConfig
@@ -99,6 +105,41 @@ class AniwatchRepository(context: Context) {
 
     fun deleteCollection(mediaId: UInt): Boolean = client.deleteCollection(mediaId)
 
+    fun setMediaScore(mediaId: UInt, score: UByte?) = client.setMediaScore(mediaId, score)
+
+    fun markEpisodeWatched(mediaId: UInt, episode: UShort, watched: Boolean, durationSec: UInt) =
+        client.markEpisodeWatched(mediaId, episode, watched, durationSec)
+
+    fun deleteWatchHistoryItem(mediaId: UInt, episode: UShort) =
+        client.deleteWatchHistoryItem(mediaId, episode)
+
+    fun clearWatchHistory() = client.clearWatchHistory()
+
+    fun batchSetWatchStatus(mediaIds: List<UInt>, status: FfiWatchStatus): UInt =
+        client.batchSetWatchStatus(mediaIds, status)
+
+    fun batchDeleteCollection(mediaIds: List<UInt>): UInt =
+        client.batchDeleteCollection(mediaIds)
+
+    fun getCollectionTags(): List<FfiMediaTags> = client.getCollectionTags()
+
+    fun setMediaTags(mediaId: UInt, tags: List<String>) = client.setMediaTags(mediaId, tags)
+
+    fun getLibraryInsights(): FfiLibraryInsights = client.getLibraryInsights()
+
+    fun getPendingSyncCount(): UInt = client.getPendingSyncCount()
+
+    suspend fun flushPendingSync(): UInt = client.flushPendingSync()
+
+    suspend fun loadEpisodeFlags(mediaId: UInt, malId: UInt?): List<FfiEpisodeFlags> =
+        client.loadEpisodeFlags(mediaId, malId)
+
+    suspend fun loadPersonalRecommendations(): List<FfiMediaCard> =
+        client.loadPersonalRecommendations()
+
+    suspend fun checkAiringNotifications(): List<FfiAiringNotification> =
+        client.checkAiringNotifications()
+
     fun selectTranslation(mediaId: UInt, source: FfiVideoSourceKind, translationId: String) =
         client.selectTranslation(mediaId, source, translationId)
 
@@ -150,6 +191,9 @@ class AniwatchRepository(context: Context) {
 
     suspend fun loadThemes(mediaId: UInt, malId: UInt): FfiAnimeThemesList =
         client.loadThemes(mediaId, malId)
+
+    suspend fun loadSkipTimes(mediaId: UInt, malId: UInt?, episode: UShort): FfiEpisodeSkipTimes =
+        client.loadSkipTimes(mediaId, malId, episode)
 
     suspend fun syncDataset() = client.syncDataset()
     suspend fun testProxy() = client.testProxy()

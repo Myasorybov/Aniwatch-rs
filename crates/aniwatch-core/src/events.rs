@@ -2,16 +2,16 @@ use std::sync::Arc;
 
 use aniwatch_net::ProxySettings;
 use aniwatch_store::BlobStats;
-use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable};
+use aniwatch_types::soa::{AiringTable, CollectionTable, EpisodeTable, MediaCardTable};
 use aniwatch_types::video::{
-    AnimeThemesList, ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind,
-    WatchHistoryEntry,
+    AnimeThemesList, EpisodeFlags, EpisodeSkipTimes, LibraryInsights, ResolvedStream,
+    TranslationOption, VideoQuality, VideoSourceKind, WatchHistoryEntry,
 };
 use aniwatch_types::{
     AccountSyncSummary, AppSettings, AuthStatus, CollectionEntry, ConnectAccountRequest,
     DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, HomeFeedPage, HomeSnapshot, ImageKey,
     MalId, MediaDetail, MediaId, NetHealth, OAuthProvider, ProxyDiagnostics, SafeImageUrl,
-    SearchFilter, SearchResults, SharedCollectionPayload, SharedCollectionSnapshot,
+    Score100, SearchFilter, SearchResults, SharedCollectionPayload, SharedCollectionSnapshot,
     ShikimoriCommentsPage, UiCommand, ViewportRange, WatchStatus,
 };
 use smol_str::SmolStr;
@@ -132,6 +132,38 @@ pub enum CoreCommand {
         source_url: Box<str>,
         payload: Box<SharedCollectionPayload>,
     },
+    LoadSkipTimes {
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+        episode: EpisodeNumber,
+    },
+    DeleteWatchHistoryItem {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    },
+    ClearWatchHistory,
+    SetMediaScore {
+        media_id: MediaId,
+        score: Option<Score100>,
+    },
+    MarkEpisodeWatched {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        watched: bool,
+        duration_sec: u32,
+    },
+    BatchSetWatchStatus {
+        media_ids: Box<[MediaId]>,
+        status: WatchStatus,
+    },
+    BatchDeleteCollection(Box<[MediaId]>),
+    LoadEpisodeFlags {
+        media_id: MediaId,
+        mal_id: Option<MalId>,
+    },
+    LoadPersonalRecommendations,
+    LoadLibraryInsights,
+    FlushPendingSync,
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -204,6 +236,18 @@ pub enum CoreEvent {
         message: SmolStr,
     },
     SharedCollectionLoaded(Arc<SharedCollectionSnapshot>),
+    SkipTimesLoaded {
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        skips: Box<EpisodeSkipTimes>,
+    },
+    EpisodeFlagsLoaded {
+        media_id: MediaId,
+        flags: Box<[EpisodeFlags]>,
+    },
+    RecommendationsLoaded(Arc<MediaCardTable>),
+    LibraryInsightsLoaded(Box<LibraryInsights>),
+    PendingSyncCountChanged(u32),
     Error(SmolStr),
 }
 

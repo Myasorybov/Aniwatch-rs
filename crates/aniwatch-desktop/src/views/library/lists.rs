@@ -21,6 +21,78 @@ const STATUS_TABS: [(WatchStatus, &str); 6] = [
     (WatchStatus::Dropped, "Брошено"),
 ];
 
+fn collection_backup_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))?;
+    let base = std::path::PathBuf::from(home);
+    let downloads = base.join("Downloads");
+    if downloads.is_dir() {
+        Some(downloads.join("aniwatch-backup.json"))
+    } else {
+        Some(base.join("aniwatch-backup.json"))
+    }
+}
+
+fn backup_to_json(
+    collection: &[aniwatch_types::CollectionEntry],
+    watch_positions: &[aniwatch_types::WatchPosition],
+    tags: &[(u32, Vec<smol_str::SmolStr>)],
+) -> Result<String, serde_json::Error> {
+    let tags_map: serde_json::Map<String, serde_json::Value> = tags
+        .iter()
+        .map(|(id, list)| {
+            (
+                id.to_string(),
+                serde_json::Value::Array(
+                    list.iter()
+                        .map(|t| serde_json::Value::String(t.to_string()))
+                        .collect(),
+                ),
+            )
+        })
+        .collect();
+    let root = serde_json::json!({
+        "collection": collection,
+        "watch_positions": watch_positions,
+        "tags": tags_map,
+    });
+    serde_json::to_string_pretty(&root)
+}
+
+type ParsedBackup = (
+    Vec<aniwatch_types::CollectionEntry>,
+    Vec<aniwatch_types::WatchPosition>,
+    Vec<(u32, Vec<smol_str::SmolStr>)>,
+);
+
+fn parse_backup_json(raw: &str) -> Option<ParsedBackup> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(obj) = val.as_object() {
+        let collection = serde_json::from_value(obj.get("collection")?.clone()).ok()?;
+        let watch_positions = obj
+            .get("watch_positions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let mut tags = Vec::new();
+        if let Some(tmap) = obj.get("tags").and_then(|v| v.as_object()) {
+            for (k, v) in tmap {
+                if let (Ok(id), Some(arr)) = (k.parse::<u32>(), v.as_array()) {
+                    let list: Vec<smol_str::SmolStr> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(smol_str::SmolStr::from))
+                        .collect();
+                    if !list.is_empty() {
+                        tags.push((id, list));
+                    }
+                }
+            }
+        }
+        return Some((collection, watch_positions, tags));
+    }
+    let collection = serde_json::from_value(val).ok()?;
+    Some((collection, Vec::new(), Vec::new()))
+}
+
 pub(super) fn draw_lists_tab(
     view: &mut LibraryView,
     ui: &mut Ui,
@@ -93,6 +165,212 @@ pub(super) fn draw_lists_tab(
         }
     });
 
+    ui.space(SPACE_SM);
+    ui.horizontal(|ui| {
+        ui.spacing = SPACE_SM;
+        let prev_q = view.list_query.clone();
+        ui.add(
+            TextEdit::new(&mut view.list_query)
+                .search()
+                .hint("Поиск в списке…")
+                .width(240.0),
+        );
+        if view.list_query != prev_q {
+            view.cached_rows_dirty = true;
+        }
+        if ui
+            .add(Button::new("Экспорт JSON").icon(Icon::Download).small())
+            .on_hover_text(ui, "Сохранить коллекцию, историю и теги в Downloads/aniwatch-backup.json")
+            .clicked()
+        {
+            match (
+                collection_backup_path(),
+                bridge.core().list_collection(),
+                bridge.core().list_all_watch_positions(),
+                bridge.core().get_collection_tags(),
+            ) {
+                (Some(path), Ok(collection), Ok(watch_positions), Ok(tags)) => {
+                    match backup_to_json(&collection, &watch_positions, &tags) {
+                        Ok(json) => match std::fs::write(&path, json) {
+                            Ok(()) => ui.ctx.toast(
+                                Some(Icon::Check),
+                                format!("Сохранено: {}", path.display()),
+                            ),
+                            Err(err) => ui.ctx.toast(Some(Icon::Warning), err.to_string()),
+                        },
+                        Err(err) => ui.ctx.toast(Some(Icon::Warning), err.to_string()),
+                    }
+                }
+                (None, _, _, _) => ui
+                    .ctx
+                    .toast(Some(Icon::Warning), "Не найден домашний каталог"),
+                _ => ui
+                    .ctx
+                    .toast(Some(Icon::Warning), "Не удалось собрать данные для экспорта"),
+            }
+        }
+        if ui
+            .add(Button::new("Импорт JSON").small())
+            .on_hover_text(ui, "Загрузить из Downloads/aniwatch-backup.json (или старый aniwatch-collection.json)")
+            .clicked()
+        {
+            match collection_backup_path() {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        if let Some((collection, watch_positions, tags)) = parse_backup_json(&raw) {
+                            let c_n = bridge
+                                .core()
+                                .import_collection_entries(&collection)
+                                .unwrap_or(0);
+                            let h_n = bridge
+                                .core()
+                                .import_watch_positions(&watch_positions)
+                                .unwrap_or(0);
+                            let _ = bridge.core().import_collection_tags(&tags);
+                            view.reload_tags(bridge);
+                            ui.ctx.toast(
+                                Some(Icon::Check),
+                                format!("Импортировано: {c_n} тайтлов, {h_n} позиций"),
+                            );
+                        } else {
+                            ui.ctx
+                                .toast(Some(Icon::Warning), "Неверный формат JSON-бэкапа");
+                        }
+                    }
+                    Err(err) => ui.ctx.toast(Some(Icon::Warning), err.to_string()),
+                },
+                None => ui
+                    .ctx
+                    .toast(Some(Icon::Warning), "Не найден домашний каталог"),
+            }
+        }
+        if ui
+            .add(
+                Button::new(if view.batch_mode {
+                    "Готово"
+                } else {
+                    "Выбрать"
+                })
+                .small()
+                .selected(view.batch_mode),
+            )
+            .clicked()
+        {
+            view.batch_mode = !view.batch_mode;
+            if !view.batch_mode {
+                view.batch_selected.clear();
+            }
+        }
+    });
+
+    let all_tags = view.all_unique_tags();
+    if !all_tags.is_empty() {
+        ui.space(SPACE_XS);
+        ui.horizontal(|ui| {
+            ui.spacing = SPACE_XS;
+            ui.styled_text("Теги:", AppleType::fine_print(), pal.ink_muted);
+            if ui
+                .add(
+                    Button::new("Все")
+                        .small()
+                        .selected(view.active_tag.is_none()),
+                )
+                .clicked()
+                && view.active_tag.is_some()
+            {
+                view.active_tag = None;
+                view.cached_rows_dirty = true;
+            }
+            for tag in all_tags.iter().take(10) {
+                let active = view.active_tag.as_ref() == Some(tag);
+                if ui.add(Button::new(tag.as_str()).small().selected(active)).clicked() {
+                    view.active_tag = if active { None } else { Some(tag.clone()) };
+                    view.cached_rows_dirty = true;
+                }
+            }
+        });
+    }
+
+    if view.batch_mode {
+        ui.space(SPACE_XS);
+        let sel_count = view.batch_selected.len();
+        ui.horizontal(|ui| {
+            ui.spacing = SPACE_XS;
+            if ui.add(Button::new("Выбрать все").small()).clicked() {
+                if let Some(ref table) = view.collection {
+                    for &idx in &view.cached_rows {
+                        view.batch_selected.insert(table.media_ids[idx]);
+                    }
+                }
+            }
+            if sel_count > 0 {
+                let ids: Box<[aniwatch_types::MediaId]> =
+                    view.batch_selected.iter().copied().collect();
+                let done_lbl = format!("В «Просмотрено» ({sel_count})");
+                if ui.add(Button::new(&done_lbl).small()).clicked() {
+                    bridge.dispatch(CoreCommand::BatchSetWatchStatus {
+                        media_ids: ids.clone(),
+                        status: WatchStatus::Completed,
+                    });
+                    view.batch_selected.clear();
+                }
+                let plan_lbl = format!("В «В планах» ({sel_count})");
+                if ui.add(Button::new(&plan_lbl).small()).clicked() {
+                    bridge.dispatch(CoreCommand::BatchSetWatchStatus {
+                        media_ids: ids.clone(),
+                        status: WatchStatus::Planning,
+                    });
+                    view.batch_selected.clear();
+                }
+                let del_lbl = format!("Удалить ({sel_count})");
+                if ui
+                    .add(Button::new(&del_lbl).small().tinted(pal.red))
+                    .clicked()
+                {
+                    bridge.dispatch(CoreCommand::BatchDeleteCollection(ids));
+                    view.batch_selected.clear();
+                }
+            }
+        });
+    }
+
+    if let Some(edit_id) = view.tag_editor_for {
+        ui.space(SPACE_XS);
+        ui.horizontal(|ui| {
+            ui.spacing = SPACE_XS;
+            ui.styled_text("Тег:", AppleType::caption_strong(), pal.ink_muted);
+            ui.add(
+                TextEdit::new(&mut view.tag_input)
+                    .hint("Например: любимое")
+                    .width(200.0),
+            );
+            if ui.add(Button::new("Добавить").small().prominent()).clicked() {
+                let new_tag = view.tag_input.trim().to_owned();
+                if !new_tag.is_empty() {
+                    let mut list = view.tags_for(edit_id).to_vec();
+                    list.push(smol_str::SmolStr::from(new_tag));
+                    let _ = bridge.core().set_media_tags(edit_id, list);
+                    view.tag_input.clear();
+                    view.reload_tags(bridge);
+                }
+            }
+            let cur_tags = view.tags_for(edit_id).to_vec();
+            for t in cur_tags {
+                let chip_lbl = format!("{t} ×");
+                if ui.add(Button::new(&chip_lbl).small()).clicked() {
+                    let mut next = view.tags_for(edit_id).to_vec();
+                    next.retain(|item| item != &t);
+                    let _ = bridge.core().set_media_tags(edit_id, next);
+                    view.reload_tags(bridge);
+                }
+            }
+            if ui.add(Button::new("Закрыть").plain().small()).clicked() {
+                view.tag_editor_for = None;
+                view.tag_input.clear();
+            }
+        });
+    }
+
     ui.space(SPACE_MD);
 
     view.ensure_sorted_rows();
@@ -154,12 +432,18 @@ pub(super) fn draw_lists_tab(
                     ui.make_id(("lib-list-row", media_id.get())),
                     Rect {
                         min: row_rect.min,
-                        max: vec2(row_rect.max.x - 190.0, row_rect.max.y),
+                        max: vec2(row_rect.max.x - 240.0, row_rect.max.y),
                     },
                     Sense::Click,
                 );
                 if card_resp.clicked() {
-                    action = LibraryAction::OpenDetail(media_id);
+                    if view.batch_mode {
+                        if !view.batch_selected.insert(media_id) {
+                            view.batch_selected.remove(&media_id);
+                        }
+                    } else {
+                        action = LibraryAction::OpenDetail(media_id);
+                    }
                 }
 
                 let tex = bridge.cached_image(
@@ -170,12 +454,19 @@ pub(super) fn draw_lists_tab(
                 );
 
                 let title_s = truncate_text(title, 52);
+                let score_part = row
+                    .score
+                    .map(|s| format!("  ·  ★ {}", s.get() / 10))
+                    .unwrap_or_default();
                 let sub_s = match episodes {
                     Some(tot) => format!(
-                        "{}  ·  {progress} / {tot} эп.",
+                        "{}  ·  {progress} / {tot} эп.{score_part}",
                         format_watch_status_short(status)
                     ),
-                    None => format!("{}  ·  {progress} эп.", format_watch_status_short(status)),
+                    None => format!(
+                        "{}  ·  {progress} эп.{score_part}",
+                        format_watch_status_short(status)
+                    ),
                 };
                 let t_layout = ui.layout_text(&title_s, &AppleType::body_strong());
                 let sub_layout = ui.layout_text(&sub_s, &AppleType::caption());
@@ -223,24 +514,44 @@ pub(super) fn draw_lists_tab(
                 }
 
                 let btn_rect = Rect::from_min_size(
-                    vec2(row_rect.max.x - 176.0, row_rect.center().y - 18.0),
-                    vec2(164.0, 36.0),
+                    vec2(row_rect.max.x - 230.0, row_rect.center().y - 18.0),
+                    vec2(218.0, 36.0),
                 );
                 ui.in_rect(("lib-actions", media_id.get()), btn_rect, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing = 8.0;
-                        if ui.add(Button::new("+1 эп.").small().prominent()).clicked() {
-                            bridge.dispatch(CoreCommand::SetWatchStatus {
-                                media_id,
-                                status,
-                                progress: progress.saturating_add(1),
-                            });
-                        }
-                        if ui
-                            .add(Button::icon_only(Icon::Trash).small().tinted(pal.red))
-                            .clicked()
-                        {
-                            bridge.dispatch(CoreCommand::DeleteCollection(media_id));
+                        ui.spacing = 6.0;
+                        if view.batch_mode {
+                            let mut checked = view.batch_selected.contains(&media_id);
+                            if ui.checkbox(&mut checked, "").clicked() {
+                                if checked {
+                                    view.batch_selected.insert(media_id);
+                                } else {
+                                    view.batch_selected.remove(&media_id);
+                                }
+                            }
+                        } else {
+                            let tag_active = view.tag_editor_for == Some(media_id);
+                            if ui
+                                .add(Button::icon_only(Icon::Star).small().selected(tag_active))
+                                .on_hover_text(ui, "Теги")
+                                .clicked()
+                            {
+                                view.tag_editor_for = if tag_active { None } else { Some(media_id) };
+                                view.tag_input.clear();
+                            }
+                            if ui.add(Button::new("+1 эп.").small().prominent()).clicked() {
+                                bridge.dispatch(CoreCommand::SetWatchStatus {
+                                    media_id,
+                                    status,
+                                    progress: progress.saturating_add(1),
+                                });
+                            }
+                            if ui
+                                .add(Button::icon_only(Icon::Trash).small().tinted(pal.red))
+                                .clicked()
+                            {
+                                bridge.dispatch(CoreCommand::DeleteCollection(media_id));
+                            }
                         }
                     });
                 });

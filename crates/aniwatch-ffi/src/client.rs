@@ -17,12 +17,13 @@ use crate::types::{
     airing_from_soa, collection_from_soa, episodes_from_soa, probes_from_diagnostics,
     FfiAccountProfile, FfiAccountSyncSummary, FfiAiringEntry, FfiAnimeThemesList, FfiAppSettings,
     FfiAuthStatus, FfiBlobStats, FfiCollectionItem, FfiCommentsPage, FfiConnectAccountRequest,
-    FfiDatasetStats, FfiDownloadEpisodeRequest, FfiDownloadedEpisode, FfiEvent, FfiHomeFeedPage,
-    FfiHomeSnapshot, FfiImageTarget, FfiImageVariant, FfiLoadPriority, FfiMagicLink,
-    FfiMediaDetail, FfiNetHealth, FfiOAuthProvider, FfiProxyConfig, FfiProxyMode,
-    FfiResolvedStream, FfiSearchFilter, FfiSearchResults, FfiSharedCollectionEntry,
+    FfiDatasetStats, FfiDownloadEpisodeRequest, FfiDownloadedEpisode, FfiEpisodeFlags,
+    FfiEpisodeSkipTimes, FfiEvent, FfiHomeFeedPage,
+    FfiHomeSnapshot, FfiImageTarget, FfiImageVariant, FfiLibraryInsights, FfiLoadPriority,
+    FfiMagicLink, FfiMediaDetail, FfiMediaTags, FfiNetHealth, FfiOAuthProvider, FfiProxyConfig,
+    FfiProxyMode, FfiResolvedStream, FfiSearchFilter, FfiSearchResults, FfiSharedCollectionEntry,
     FfiSharedCollectionSnapshot, FfiTranslationPref, FfiVideoQuality, FfiVideoSourceKind,
-    FfiViewportRange, FfiWatchHistoryEntry, FfiWatchStatus,
+    FfiViewportRange, FfiWatchHistoryEntry, FfiWatchStatus, FfiAiringNotification,
 };
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -223,6 +224,173 @@ impl AniwatchClient {
     pub fn delete_collection(&self, media_id: u32) -> Result<bool, AniwatchFfiError> {
         let id = MediaId::try_from(media_id)?;
         Ok(self.core.delete_collection(id)?)
+    }
+
+    pub fn set_media_score(
+        &self,
+        media_id: u32,
+        score: Option<u8>,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let sc = score.map(Score100::try_from).transpose()?;
+        let _guard = self.rt()?.enter();
+        self.core.set_media_score(id, sc)?;
+        Ok(())
+    }
+
+    pub fn mark_episode_watched(
+        &self,
+        media_id: u32,
+        episode: u16,
+        watched: bool,
+        duration_sec: u32,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core
+            .mark_episode_watched(id, ep, watched, duration_sec)?;
+        Ok(())
+    }
+
+    pub fn delete_watch_history_item(
+        &self,
+        media_id: u32,
+        episode: u16,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let _guard = self.rt()?.enter();
+        self.core.delete_watch_history_item(id, ep)?;
+        Ok(())
+    }
+
+    pub fn clear_watch_history(&self) -> Result<(), AniwatchFfiError> {
+        let _guard = self.rt()?.enter();
+        self.core.clear_watch_history()?;
+        Ok(())
+    }
+
+    pub fn batch_set_watch_status(
+        &self,
+        media_ids: Vec<u32>,
+        status: FfiWatchStatus,
+    ) -> Result<u32, AniwatchFfiError> {
+        let ids: Vec<MediaId> = media_ids
+            .into_iter()
+            .filter_map(|raw| MediaId::try_from(raw).ok())
+            .collect();
+        let _guard = self.rt()?.enter();
+        let changed = self.core.batch_set_watch_status(&ids, status.into())?;
+        Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+    }
+
+    pub fn batch_delete_collection(&self, media_ids: Vec<u32>) -> Result<u32, AniwatchFfiError> {
+        let ids: Vec<MediaId> = media_ids
+            .into_iter()
+            .filter_map(|raw| MediaId::try_from(raw).ok())
+            .collect();
+        let _guard = self.rt()?.enter();
+        let changed = self.core.batch_delete_collection(&ids)?;
+        Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+    }
+
+    pub fn get_collection_tags(&self) -> Result<Vec<FfiMediaTags>, AniwatchFfiError> {
+        Ok(self
+            .core
+            .get_collection_tags()?
+            .into_iter()
+            .map(|(media_id, tags)| FfiMediaTags {
+                media_id,
+                tags: tags.into_iter().map(|t| t.to_string()).collect(),
+            })
+            .collect())
+    }
+
+    pub fn set_media_tags(
+        &self,
+        media_id: u32,
+        tags: Vec<String>,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let smols = tags.into_iter().map(smol_str::SmolStr::from).collect();
+        self.core.set_media_tags(id, smols)?;
+        Ok(())
+    }
+
+    pub fn get_library_insights(&self) -> Result<FfiLibraryInsights, AniwatchFfiError> {
+        Ok((&self.core.get_library_insights()?).into())
+    }
+
+    pub fn get_pending_sync_count(&self) -> Result<u32, AniwatchFfiError> {
+        Ok(self.core.get_pending_sync_count()?)
+    }
+
+    pub async fn flush_pending_sync(&self) -> Result<u32, AniwatchFfiError> {
+        let core = self.core.clone();
+        Ok(self
+            .rt()?
+            .spawn(async move { core.flush_pending_sync().await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??)
+    }
+
+    pub async fn load_episode_flags(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+    ) -> Result<Vec<FfiEpisodeFlags>, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        let core = self.core.clone();
+        let list = self
+            .rt()?
+            .spawn(async move { core.load_episode_flags(id, mal).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(list
+            .into_iter()
+            .map(|f| FfiEpisodeFlags {
+                episode: f.episode,
+                filler: f.filler,
+                recap: f.recap,
+            })
+            .collect())
+    }
+
+    pub async fn load_personal_recommendations(
+        &self,
+    ) -> Result<Vec<crate::types::FfiMediaCard>, AniwatchFfiError> {
+        let core = self.core.clone();
+        let table = self
+            .rt()?
+            .spawn(async move { core.load_personal_recommendations().await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(crate::types::cards_from_soa(&table))
+    }
+
+    pub async fn check_airing_notifications(
+        &self,
+    ) -> Result<Vec<FfiAiringNotification>, AniwatchFfiError> {
+        let core = self.core.clone();
+        let now_secs = i64::try_from(now_unix_ms() / 1000).unwrap_or(0);
+        let list = self
+            .rt()?
+            .spawn(async move {
+                let airing = core.load_airing_schedule().await?;
+                core.check_new_airing_notifications(&airing, now_secs)
+            })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(list
+            .into_iter()
+            .map(|n| FfiAiringNotification {
+                media_id: n.media_id.get(),
+                episode: n.episode.get(),
+                title: n.title.to_string(),
+            })
+            .collect())
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -518,6 +686,24 @@ impl AniwatchClient {
             .await
             .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
         Ok((&list).into())
+    }
+
+    pub async fn load_skip_times(
+        &self,
+        media_id: u32,
+        mal_id: Option<u32>,
+        episode: u16,
+    ) -> Result<FfiEpisodeSkipTimes, AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let mal = mal_id.map(MalId::try_from).transpose()?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let core = self.core.clone();
+        let skips = self
+            .rt()?
+            .spawn(async move { core.load_skip_times(id, mal, ep).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&skips).into())
     }
 
     pub async fn sync_dataset(&self) -> Result<(), AniwatchFfiError> {
@@ -817,6 +1003,33 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiEvent> {
         CoreEvent::SharedCollectionLoaded(snapshot) => FfiEvent::SharedCollectionLoaded {
             snapshot: snapshot.as_ref().into(),
         },
+        CoreEvent::SkipTimesLoaded {
+            media_id,
+            episode,
+            skips,
+        } => FfiEvent::SkipTimesLoaded {
+            media_id: media_id.get(),
+            episode: episode.get(),
+            skips: skips.as_ref().into(),
+        },
+        CoreEvent::EpisodeFlagsLoaded { media_id, flags } => FfiEvent::EpisodeFlagsLoaded {
+            media_id: media_id.get(),
+            flags: flags
+                .iter()
+                .map(|f| FfiEpisodeFlags {
+                    episode: f.episode,
+                    filler: f.filler,
+                    recap: f.recap,
+                })
+                .collect(),
+        },
+        CoreEvent::RecommendationsLoaded(table) => FfiEvent::RecommendationsLoaded {
+            cards: crate::types::cards_from_soa(&table),
+        },
+        CoreEvent::LibraryInsightsLoaded(insights) => FfiEvent::LibraryInsightsLoaded {
+            insights: insights.as_ref().into(),
+        },
+        CoreEvent::PendingSyncCountChanged(count) => FfiEvent::PendingSyncCountChanged { count },
         CoreEvent::Error(msg) => FfiEvent::Error {
             message: msg.to_string(),
         },

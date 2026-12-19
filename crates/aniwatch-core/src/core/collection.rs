@@ -104,13 +104,15 @@ impl CoreHandle {
                 return;
             };
 
+            let mut failed = false;
             if let Some(al_tok) = al_tok_opt {
                 if let Err(err) = clients
                     .oauth
                     .push_anilist_entry(&al_tok, &entry, &cancel)
                     .await
                 {
-                    tracing::warn!(%err, "background AniList entry push failed");
+                    failed = true;
+                    tracing::warn!(%err, "background AniList entry push failed; queuing retry");
                 }
             }
             if let Some((user_id, sh_tok)) = sh_tok_opt {
@@ -120,7 +122,8 @@ impl CoreHandle {
                         .push_shikimori_rate(user_id, mal_id, &sh_tok, &entry, &cancel)
                         .await
                     {
-                        tracing::warn!(%err, "background Shikimori rate push failed");
+                        failed = true;
+                        tracing::warn!(%err, "background Shikimori rate push failed; queuing retry");
                     }
                 } else {
                     tracing::warn!(
@@ -129,7 +132,201 @@ impl CoreHandle {
                     );
                 }
             }
+            if failed {
+                let db = Arc::clone(&core.0.db);
+                if let Ok(Ok(count)) = tokio::task::spawn_blocking(move || {
+                    let mut ids = db.get_pending_sync_ids()?;
+                    if !ids.contains(&media_id) {
+                        ids.push(media_id);
+                        db.set_pending_sync_ids(&ids, now_unix_ms())?;
+                    }
+                    Ok::<_, aniwatch_store::StoreError>(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+                })
+                .await
+                {
+                    core.0.emit(CoreEvent::PendingSyncCountChanged(count));
+                }
+            }
         });
+    }
+
+    /// Retries any collection updates that failed to push to AniList/Shikimori while offline.
+    pub async fn flush_pending_sync(&self) -> Result<u32, CoreError> {
+        let db = Arc::clone(&self.0.db);
+        let (pending, al_tok_opt, sh_tok_opt, entries) = tokio::task::spawn_blocking(
+            move || -> Result<_, aniwatch_store::StoreError> {
+                let pending = db.get_pending_sync_ids()?;
+                if pending.is_empty() {
+                    return Ok((pending, None, None, Vec::new()));
+                }
+                let al = db
+                    .load_oauth_token(OAuthProvider::AniList)?
+                    .and_then(|(_, tok, _, _)| tok);
+                let sh = db
+                    .load_oauth_token(OAuthProvider::Shikimori)?
+                    .and_then(|(prof, tok, _, _)| tok.map(|t| (prof.user_id, t)));
+                let mut rows = Vec::with_capacity(pending.len());
+                for &id in &pending {
+                    if let Some(entry) = db.get_collection_entry(id)? {
+                        let mal = match entry.mal_id {
+                            Some(m) => Some(m),
+                            None if sh.is_some() => db.lookup_mal_id(id)?,
+                            None => None,
+                        };
+                        rows.push((entry, mal));
+                    }
+                }
+                Ok((pending, al, sh, rows))
+            },
+        )
+        .await??;
+
+        if pending.is_empty() || (al_tok_opt.is_none() && sh_tok_opt.is_none()) {
+            return Ok(u32::try_from(pending.len()).unwrap_or(u32::MAX));
+        }
+
+        let cancel = CancellationToken::new();
+        let clients = self.0.clients();
+        let mut remaining = Vec::new();
+        for (entry, resolved_mal) in entries {
+            let mut ok = true;
+            if let Some(ref al_tok) = al_tok_opt {
+                if clients
+                    .oauth
+                    .push_anilist_entry(al_tok, &entry, &cancel)
+                    .await
+                    .is_err()
+                {
+                    ok = false;
+                }
+            }
+            if let Some((user_id, ref sh_tok)) = sh_tok_opt {
+                if let Some(mal_id) = resolved_mal {
+                    if clients
+                        .oauth
+                        .push_shikimori_rate(user_id, mal_id, sh_tok, &entry, &cancel)
+                        .await
+                        .is_err()
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                remaining.push(entry.media_id);
+            }
+        }
+
+        let db = Arc::clone(&self.0.db);
+        let rem_len = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
+        tokio::task::spawn_blocking(move || db.set_pending_sync_ids(&remaining, now_unix_ms()))
+            .await??;
+        self.0.emit(CoreEvent::PendingSyncCountChanged(rem_len));
+        Ok(rem_len)
+    }
+
+    pub fn batch_set_watch_status(
+        &self,
+        media_ids: &[MediaId],
+        status: WatchStatus,
+    ) -> Result<usize, CoreError> {
+        let changed = self
+            .0
+            .db
+            .batch_set_watch_status(media_ids, status, now_unix_ms())?;
+        if changed > 0 {
+            let table = self.0.db.load_collection_table()?;
+            self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+            for &id in media_ids {
+                if let Ok(Some(entry)) = self.0.db.get_collection_entry(id) {
+                    self.spawn_background_push(entry);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn batch_delete_collection(&self, media_ids: &[MediaId]) -> Result<usize, CoreError> {
+        let changed = self.0.db.batch_delete_collection(media_ids)?;
+        if changed > 0 {
+            let table = self.0.db.load_collection_table()?;
+            self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        }
+        Ok(changed)
+    }
+
+    pub fn get_library_insights(&self) -> Result<aniwatch_types::LibraryInsights, CoreError> {
+        Ok(self.0.db.compute_library_insights()?)
+    }
+
+    /// Loads personalized recommendations based on top weighted genres from the user's collection.
+    pub async fn load_personal_recommendations(&self) -> Result<MediaCardTable, CoreError> {
+        let db = Arc::clone(&self.0.db);
+        let (insights, existing_ids) = tokio::task::spawn_blocking(move || {
+            let insights = db.compute_library_insights()?;
+            let existing: std::collections::HashSet<MediaId> = db
+                .list_collection()?
+                .into_iter()
+                .map(|e| e.media_id)
+                .collect();
+            Ok::<_, aniwatch_store::StoreError>((insights, existing))
+        })
+        .await??;
+
+        let genres: smallvec::SmallVec<[SmolStr; 4]> =
+            insights.recommended_genres.into_iter().take(2).collect();
+        if genres.is_empty() {
+            let empty = MediaCardTable::default();
+            self.0
+                .emit(CoreEvent::RecommendationsLoaded(Arc::new(empty.clone())));
+            return Ok(empty);
+        }
+
+        let filter = SearchFilter {
+            query: SmolStr::default(),
+            format: None,
+            season: None,
+            year: None,
+            genres,
+            studio: None,
+            page: 1,
+            sort: CatalogSort::Score,
+        };
+        let cancel = CancellationToken::new();
+        let clients = self.0.clients();
+        let censorship = self.0.settings.read().censorship_enabled;
+        let fetched = match clients
+            .anilist
+            .search(&filter, 24, censorship, &cancel)
+            .await
+        {
+            Ok(r) => r.cards,
+            Err(_) => {
+                clients
+                    .shikimori
+                    .search(&filter, 24, censorship, &cancel)
+                    .await
+                    .map(|r| r.cards)
+                    .unwrap_or_default()
+            }
+        };
+
+        let mut filtered = MediaCardTable::with_capacity(fetched.len());
+        for i in 0..fetched.len() {
+            let id = fetched.ids[i];
+            if existing_ids.contains(&id) {
+                continue;
+            }
+            if let Some(card) = fetched.to_card(i) {
+                filtered.push(card, fetched.russian_titles[i].clone());
+            }
+            if filtered.len() >= 14 {
+                break;
+            }
+        }
+        self.0
+            .emit(CoreEvent::RecommendationsLoaded(Arc::new(filtered.clone())));
+        Ok(filtered)
     }
 
     pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, CoreError> {
@@ -155,6 +352,97 @@ impl CoreHandle {
             updated_at_ms: now_unix_ms(),
         };
         self.upsert_collection(&entry)
+    }
+
+    pub fn set_media_score(
+        &self,
+        media_id: MediaId,
+        score: Option<aniwatch_types::Score100>,
+    ) -> Result<(), CoreError> {
+        let existing = self.0.db.get_collection_entry(media_id)?;
+        let entry = CollectionEntry {
+            media_id,
+            mal_id: existing.as_ref().and_then(|e| e.mal_id),
+            status: existing
+                .as_ref()
+                .map_or(WatchStatus::Planning, |e| e.status),
+            progress: existing.as_ref().map_or(0, |e| e.progress),
+            score,
+            updated_at_ms: now_unix_ms(),
+        };
+        self.upsert_collection(&entry)
+    }
+
+    pub fn mark_episode_watched(
+        &self,
+        media_id: MediaId,
+        episode: EpisodeNumber,
+        watched: bool,
+        duration_sec: u32,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_unix_ms();
+        let dur = duration_sec.max(61);
+        if watched {
+            self.0.db.upsert_watch_position(&WatchPosition {
+                media_id,
+                episode,
+                position_sec: dur,
+                duration_sec: dur,
+                updated_at_ms: now_ms,
+            })?;
+            let existing = self.0.db.get_collection_entry(media_id)?;
+            let ep_num = episode.get();
+            if existing.as_ref().is_none_or(|e| ep_num > e.progress) {
+                let entry = CollectionEntry {
+                    media_id,
+                    mal_id: existing.as_ref().and_then(|e| e.mal_id),
+                    status: existing
+                        .as_ref()
+                        .map_or(WatchStatus::Watching, |e| e.status),
+                    progress: ep_num,
+                    score: existing.and_then(|e| e.score),
+                    updated_at_ms: now_ms,
+                };
+                self.upsert_collection(&entry)?;
+            }
+        } else {
+            self.0.db.delete_watch_position(media_id, episode)?;
+        }
+        let history = self.0.db.list_recent_watch_history(50)?;
+        self.0
+            .emit(CoreEvent::WatchHistoryLoaded(history.into_boxed_slice()));
+        Ok(())
+    }
+
+    pub fn delete_watch_history_item(
+        &self,
+        media_id: MediaId,
+        episode: EpisodeNumber,
+    ) -> Result<(), CoreError> {
+        self.0.db.delete_watch_position(media_id, episode)?;
+        let history = self.0.db.list_recent_watch_history(50)?;
+        self.0
+            .emit(CoreEvent::WatchHistoryLoaded(history.into_boxed_slice()));
+        Ok(())
+    }
+
+    pub fn clear_watch_history(&self) -> Result<(), CoreError> {
+        self.0.db.clear_watch_history()?;
+        self.0
+            .emit(CoreEvent::WatchHistoryLoaded(Box::new([])));
+        Ok(())
+    }
+
+    /// Batch-upserts imported collection entries and emits a single `CollectionUpdated` event.
+    pub fn import_collection_entries(&self, entries: &[CollectionEntry]) -> Result<usize, CoreError> {
+        let mut count = 0usize;
+        for entry in entries {
+            self.0.db.upsert_collection(entry)?;
+            count += 1;
+        }
+        let table = self.0.db.load_collection_table()?;
+        self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        Ok(count)
     }
 
     pub async fn load_watch_history(&self) -> Result<(), CoreError> {
@@ -281,6 +569,7 @@ impl CoreHandle {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 1,
             sort: CatalogSort::Popularity,
         };

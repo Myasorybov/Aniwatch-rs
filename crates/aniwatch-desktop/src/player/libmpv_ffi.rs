@@ -9,6 +9,7 @@ pub const LC_NUMERIC_PLATFORM: c_int = 4;
 pub const LC_NUMERIC_PLATFORM: c_int = 1;
 
 pub const MPV_FORMAT_NONE: c_int = 0;
+pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
 pub const MPV_FORMAT_INT64: c_int = 4;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
@@ -123,6 +124,8 @@ unsafe extern "C" {
         format: c_int,
         data: *mut c_void,
     ) -> c_int;
+    fn mpv_get_property_string(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
+    fn mpv_free(data: *mut c_void);
     fn mpv_observe_property(
         mpv: *mut MpvHandle,
         reply_userdata: u64,
@@ -346,6 +349,20 @@ impl MpvInstance {
             ))
         } else {
             Ok(())
+        }
+    }
+
+    pub fn get_property_string(&self, name: &str) -> Option<String> {
+        let c_name = CString::new(name).ok()?;
+        // SAFETY: Valid handle and NUL-terminated property name; returned pointer must be freed via `mpv_free`.
+        unsafe {
+            let ptr = mpv_get_property_string(self.ptr.as_ptr(), c_name.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let out = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            mpv_free(ptr.cast::<c_void>());
+            Some(out)
         }
     }
 

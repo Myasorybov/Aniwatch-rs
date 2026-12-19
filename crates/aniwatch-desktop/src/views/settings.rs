@@ -18,6 +18,11 @@ use crate::theme::{ApplePalette, AppleType, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_
 
 const SKIN_LABELS: [&str; 3] = ["AMOLED", "Тёмная", "Светлая"];
 const SOURCE_LABELS: [&str; 3] = ["Авто", "Shikimori", "AniList"];
+const QUALITY_LABELS: [&str; 3] = ["1080p", "720p", "480p"];
+const CACHE_BUDGET_MIB: [u16; 4] = [128, 256, 512, 1024];
+const CACHE_BUDGET_LABELS: [&str; 4] = ["128 МБ", "256 МБ", "512 МБ", "1 ГБ"];
+const HUD_TIMEOUT_MS: [u32; 4] = [1500, 2500, 4000, 6000];
+const HUD_TIMEOUT_LABELS: [&str; 4] = ["1.5 с", "2.5 с", "4 с", "6 с"];
 const PROXY_LABELS: [&str; 4] = ["Выкл", "Система", "HTTP", "SOCKS5"];
 
 pub struct SettingsView {
@@ -38,6 +43,12 @@ pub struct SettingsView {
     pub(super) last_sync: Option<AccountSyncSummary>,
     pub(super) auth_error: Option<String>,
     pub(super) shaders_installed: bool,
+    pub(super) extra_prefs: aniwatch_store::StoredPlayerExtraPrefs,
+    pub(super) adv_prefs: aniwatch_store::StoredPlayerAdvancedPrefs,
+    pub(super) pending_sync_count: u32,
+    pub(super) audio_lang_input: String,
+    pub(super) sub_lang_input: String,
+    pub(super) extra_prefs_dirty: bool,
 }
 
 impl SettingsView {
@@ -53,6 +64,19 @@ impl SettingsView {
         let net_health = bridge.core().net_health();
         let auth_status = bridge.core().auth_status().unwrap_or_default();
         let stored_proxy = bridge.core().get_proxy_config().ok();
+        let extra_prefs = bridge.core().get_player_extra_prefs().unwrap_or_default();
+        let adv_prefs = bridge.core().get_player_advanced_prefs().unwrap_or_default();
+        let pending_sync_count = bridge.core().get_pending_sync_count().unwrap_or(0);
+        let audio_lang_input = extra_prefs
+            .preferred_audio_lang
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
+        let sub_lang_input = extra_prefs
+            .preferred_sub_lang
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
         let (proxy_mode, proxy_url) = match stored_proxy {
             Some(cfg) => (cfg.mode, cfg.url.to_string()),
             None => (StoredProxyMode::None, String::new()),
@@ -76,6 +100,12 @@ impl SettingsView {
             last_sync: None,
             auth_error: None,
             shaders_installed: anime4k_shaders_installed(),
+            extra_prefs,
+            adv_prefs,
+            pending_sync_count,
+            audio_lang_input,
+            sub_lang_input,
+            extra_prefs_dirty: false,
         }
     }
 
@@ -114,6 +144,30 @@ impl SettingsView {
     pub fn apply_error(&mut self, msg: String) {
         self.testing_proxy = false;
         self.auth_error = Some(msg);
+    }
+
+    pub fn take_extra_prefs_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.extra_prefs_dirty)
+    }
+
+    pub fn apply_pending_sync_count(&mut self, count: u32) {
+        self.pending_sync_count = count;
+    }
+
+    fn save_adv_prefs(&mut self, bridge: &CoreBridge) {
+        let _ = bridge.core().save_player_advanced_prefs(&self.adv_prefs);
+        self.extra_prefs_dirty = true;
+    }
+
+    fn save_extra_prefs(&mut self, bridge: &CoreBridge) {
+        self.extra_prefs.preferred_audio_lang = Some(self.audio_lang_input.trim())
+            .filter(|s| !s.is_empty())
+            .map(smol_str::SmolStr::from);
+        self.extra_prefs.preferred_sub_lang = Some(self.sub_lang_input.trim())
+            .filter(|s| !s.is_empty())
+            .map(smol_str::SmolStr::from);
+        let _ = bridge.core().save_player_extra_prefs(&self.extra_prefs);
+        self.extra_prefs_dirty = true;
     }
 
     fn save_settings(&self, bridge: &CoreBridge) {
@@ -236,6 +290,175 @@ impl SettingsView {
                                     self.save_settings(bridge);
                                 }
                             });
+
+                        SettingsRow::new("Автопереключение серий")
+                            .icon(Icon::Layers, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.settings.auto_next_episode;
+                                ui.add(Toggle::new(&mut self.settings.auto_next_episode));
+                                if self.settings.auto_next_episode != prev {
+                                    self.save_settings(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Качество видео по умолчанию")
+                            .icon(Icon::Sliders, pal.accent)
+                            .show(ui, |ui| {
+                                let mut q_idx = match self.settings.preferred_quality {
+                                    720 => 1,
+                                    480 => 2,
+                                    _ => 0,
+                                };
+                                let prev = q_idx;
+                                ComboBox::new(&mut q_idx, &QUALITY_LABELS).width(180.0).show(ui);
+                                if q_idx != prev {
+                                    self.settings.preferred_quality = match q_idx {
+                                        1 => 720,
+                                        2 => 480,
+                                        _ => 1080,
+                                    };
+                                    self.save_settings(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Автопропуск эндинга")
+                            .icon(Icon::Forward, pal.green)
+                            .show(ui, |ui| {
+                                let prev = self.extra_prefs.auto_skip_ending;
+                                ui.add(Toggle::new(&mut self.extra_prefs.auto_skip_ending));
+                                if self.extra_prefs.auto_skip_ending != prev {
+                                    self.save_extra_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Автопереключение при начале ED (5 с)")
+                            .icon(Icon::Forward, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.extra_prefs.auto_next_on_ending;
+                                ui.add(Toggle::new(&mut self.extra_prefs.auto_next_on_ending));
+                                if self.extra_prefs.auto_next_on_ending != prev {
+                                    self.save_extra_prefs(bridge);
+                                }
+                            });
+                        ui.caption("Через 5 секунд после начала эндинга автоматически включится следующая серия. Во время отсчёта можно нажать «Отмена».");
+
+                        SettingsRow::new("Автоскрытие HUD")
+                            .icon(Icon::Eye, pal.accent)
+                            .show(ui, |ui| {
+                                let mut idx = HUD_TIMEOUT_MS
+                                    .iter()
+                                    .position(|&ms| ms == self.extra_prefs.hud_auto_hide_ms)
+                                    .unwrap_or(1);
+                                let prev = idx;
+                                ComboBox::new(&mut idx, &HUD_TIMEOUT_LABELS).width(180.0).show(ui);
+                                if idx != prev {
+                                    self.extra_prefs.hud_auto_hide_ms = HUD_TIMEOUT_MS[idx];
+                                    self.save_extra_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Приоритет источников")
+                            .icon(Icon::Layers, pal.accent)
+                            .show(ui, |ui| {
+                                let mut src_p = usize::from(self.adv_prefs.source_priority.min(1));
+                                let prev = src_p;
+                                ComboBox::new(&mut src_p, &["AniLiberty → Kodik", "Kodik → AniLiberty"])
+                                    .width(190.0)
+                                    .show(ui);
+                                if src_p != prev {
+                                    self.adv_prefs.source_priority = src_p as u8;
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Авто-переключение при ошибке")
+                            .icon(Icon::Warning, pal.orange)
+                            .show(ui, |ui| {
+                                let prev = self.adv_prefs.auto_fallback_source;
+                                ui.add(Toggle::new(&mut self.adv_prefs.auto_fallback_source));
+                                if self.adv_prefs.auto_fallback_source != prev {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Запоминать громкость / скорость")
+                            .icon(Icon::Volume, pal.accent)
+                            .show(ui, |ui| {
+                                let prev_v = self.adv_prefs.remember_volume;
+                                let prev_s = self.adv_prefs.remember_speed;
+                                ui.toggle(&mut self.adv_prefs.remember_volume, "Громк.");
+                                ui.space(SPACE_XS);
+                                ui.toggle(&mut self.adv_prefs.remember_speed, "Скор.");
+                                if self.adv_prefs.remember_volume != prev_v
+                                    || self.adv_prefs.remember_speed != prev_s
+                                {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Нормализация звука (dynaudnorm)")
+                            .icon(Icon::Volume, pal.green)
+                            .show(ui, |ui| {
+                                let prev = self.adv_prefs.audio_normalize;
+                                ui.add(Toggle::new(&mut self.adv_prefs.audio_normalize));
+                                if self.adv_prefs.audio_normalize != prev {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Скрывать филлеры по умолчанию")
+                            .icon(Icon::Check, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.adv_prefs.hide_fillers_default;
+                                ui.add(Toggle::new(&mut self.adv_prefs.hide_fillers_default));
+                                if self.adv_prefs.hide_fillers_default != prev {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Уведомления о новых сериях")
+                            .icon(Icon::Bell, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.adv_prefs.airing_notifications;
+                                ui.add(Toggle::new(&mut self.adv_prefs.airing_notifications));
+                                if self.adv_prefs.airing_notifications != prev {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Discord Rich Presence")
+                            .icon(Icon::User, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.adv_prefs.discord_rpc_enabled;
+                                let prev_h = self.adv_prefs.discord_rpc_hide_adult;
+                                ui.toggle(&mut self.adv_prefs.discord_rpc_enabled, "Вкл");
+                                ui.space(SPACE_XS);
+                                ui.toggle(&mut self.adv_prefs.discord_rpc_hide_adult, "Скрыть 18+");
+                                if self.adv_prefs.discord_rpc_enabled != prev
+                                    || self.adv_prefs.discord_rpc_hide_adult != prev_h
+                                {
+                                    self.save_adv_prefs(bridge);
+                                }
+                            });
+
+                        ui.space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            ui.spacing = SPACE_SM;
+                            ui.add(
+                                TextEdit::new(&mut self.audio_lang_input)
+                                    .hint("Аудио (напр. rus, jpn)")
+                                    .width(180.0),
+                            );
+                            ui.add(
+                                TextEdit::new(&mut self.sub_lang_input)
+                                    .hint("Субтитры (rus, off)")
+                                    .width(180.0),
+                            );
+                            if ui.add(Button::new("Применить").small()).clicked() {
+                                self.save_extra_prefs(bridge);
+                                ui.ctx.toast(Some(Icon::Check), "Предпочтения дорожек сохранены");
+                            }
+                        });
 
                         let shader_note = if active_mode == PlayerUpscaleMode::AmdVideoSr {
                             "Увеличение до 2×. Нужны совместимая Radeon, AMD AMF и фильтр sr_amf в mpv. Если фильтр недоступен, апскейл отключится для этой серии."
@@ -456,6 +679,21 @@ impl SettingsView {
                             }
                         });
 
+                        if self.pending_sync_count > 0 {
+                            ui.space(SPACE_XS);
+                            ui.horizontal(|ui| {
+                                ui.spacing = SPACE_SM;
+                                ui.styled_text(
+                                    &format!("Очередь авто-синхронизации: {}", self.pending_sync_count),
+                                    AppleType::caption_strong(),
+                                    pal.orange,
+                                );
+                                if ui.add(Button::new("Повторить отправку").small()).clicked() {
+                                    bridge.dispatch(CoreCommand::FlushPendingSync);
+                                }
+                            });
+                        }
+
                         if let Some(ref sync) = self.last_sync {
                             ui.space(SPACE_XS);
                             ui.caption(&format!(
@@ -473,6 +711,21 @@ impl SettingsView {
 
                     // 5. Хранилище и кэш
                     section(ui, "Хранилище и кэш", |ui| {
+                        SettingsRow::new("Лимит кэша обложек")
+                            .icon(Icon::Folder, pal.accent)
+                            .show(ui, |ui| {
+                                let mut b_idx = CACHE_BUDGET_MIB
+                                    .iter()
+                                    .position(|&m| m == self.settings.cover_cache_budget_mib)
+                                    .unwrap_or(1);
+                                let prev = b_idx;
+                                ComboBox::new(&mut b_idx, &CACHE_BUDGET_LABELS).width(180.0).show(ui);
+                                if b_idx != prev {
+                                    self.settings.cover_cache_budget_mib = CACHE_BUDGET_MIB[b_idx];
+                                    self.save_settings(bridge);
+                                }
+                            });
+
                         let used_mb = self.blob_stats.total_bytes as f64 / (1024.0 * 1024.0);
                         let max_mb = self.blob_stats.max_bytes as f64 / (1024.0 * 1024.0);
                         let cache_label = format!(

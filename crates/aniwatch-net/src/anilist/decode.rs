@@ -1,18 +1,21 @@
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use aniwatch_types::soa::{AiringTable, MediaCardTable};
 use aniwatch_types::{
     CharacterCard, EpisodeNumber, MalId, MediaCard, MediaDetail, MediaFormat, MediaId,
-    MediaSeason, RelatedMedia, SafeImageUrl, Score100, SearchResults, ShelfKind, ShelfSnapshot,
+    MediaSeason, RelatedMedia, SafeImageUrl, Score100, SearchFilter, SearchResults, ShelfKind,
+    ShelfSnapshot,
 };
 use serde::Deserialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::error::NetError;
+use crate::util::{studio_compact_key, studio_core_key};
 
-use super::raw::{GqlEnvelope, RawCoverImage, RawMedia, RawMediaPage, RawTitle};
+use super::raw::{GqlEnvelope, RawCoverImage, RawMedia, RawMediaPage, RawPageInfo, RawTitle};
 
 fn parse_format(raw: Option<&str>) -> MediaFormat {
     match raw {
@@ -184,6 +187,178 @@ pub fn decode_search_results(
         cards,
         has_more: data.page.page_info.is_some_and(|p| p.has_next_page),
         page: 1,
+    })
+}
+
+/// Resolves the best AniList studio ID matching `studio_name` from a `FindStudio` response.
+pub fn decode_best_studio_id(
+    json_bytes: &[u8],
+    studio_name: &str,
+) -> Result<Option<NonZeroU32>, NetError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct FindStudioData<'a> {
+        #[serde(borrow)]
+        page: StudioPage<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct StudioPage<'a> {
+        #[serde(default, borrow)]
+        studios: Vec<RawStudioCandidate<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawStudioCandidate<'a> {
+        id: u32,
+        #[serde(borrow)]
+        name: std::borrow::Cow<'a, str>,
+        #[serde(default)]
+        is_animation_studio: bool,
+    }
+
+    let env: GqlEnvelope<'_, FindStudioData<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let data = check_gql_data(env)?;
+
+    let valid: Vec<(NonZeroU32, &str, bool)> = data
+        .page
+        .studios
+        .iter()
+        .filter_map(|s| {
+            let id = NonZeroU32::new(s.id)?;
+            Some((id, s.name.as_ref(), s.is_animation_studio))
+        })
+        .collect();
+    if valid.is_empty() {
+        return Ok(None);
+    }
+
+    let target_compact = studio_compact_key(studio_name);
+    let target_core = studio_core_key(studio_name);
+
+    let pick_matching = |key_fn: fn(&str) -> String, target: &str| -> Option<NonZeroU32> {
+        if target.is_empty() {
+            return None;
+        }
+        let mut first_match = None;
+        for &(id, name, is_anim) in &valid {
+            if key_fn(name) == target {
+                if is_anim {
+                    return Some(id);
+                }
+                if first_match.is_none() {
+                    first_match = Some(id);
+                }
+            }
+        }
+        first_match
+    };
+
+    let chosen = pick_matching(studio_compact_key, &target_compact)
+        .or_else(|| pick_matching(studio_core_key, &target_core))
+        .or_else(|| valid.iter().find(|&&(_, _, anim)| anim).map(|&(id, _, _)| id))
+        .or_else(|| valid.first().map(|&(id, _, _)| id));
+
+    Ok(chosen)
+}
+
+fn title_matches_query(title: Option<&RawTitle<'_>>, query_lower: &str) -> bool {
+    let Some(t) = title else {
+        return false;
+    };
+    let contains = |field: Option<&std::borrow::Cow<'_, str>>| {
+        field.is_some_and(|s| s.to_lowercase().contains(query_lower))
+    };
+    contains(t.romaji.as_ref()) || contains(t.english.as_ref()) || contains(t.native.as_ref())
+}
+
+/// Decodes a `Studio(id) { media(...) }` GraphQL response, applying censorship and local filters.
+pub fn decode_studio_media_page(
+    json_bytes: &[u8],
+    filter: &SearchFilter,
+    censored: bool,
+) -> Result<SearchResults, NetError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct StudioData<'a> {
+        #[serde(borrow)]
+        studio: Option<RawStudioWithMedia<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawStudioWithMedia<'a> {
+        #[serde(borrow)]
+        media: Option<RawStudioMediaConn<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawStudioMediaConn<'a> {
+        page_info: Option<RawPageInfo>,
+        #[serde(default, borrow)]
+        nodes: Vec<RawMedia<'a>>,
+    }
+
+    let env: GqlEnvelope<'_, StudioData<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let data = check_gql_data(env)?;
+    let page = filter.page.max(1);
+    let Some(conn) = data.studio.and_then(|s| s.media) else {
+        return Ok(SearchResults {
+            query: filter.query.clone(),
+            cards: MediaCardTable::new(),
+            has_more: false,
+            page,
+        });
+    };
+
+    let query_lower = filter.query.trim().to_lowercase();
+    let mut cards = MediaCardTable::with_capacity(conn.nodes.len());
+    for raw in &conn.nodes {
+        if raw.media_type.as_deref().is_some_and(|t| t != "ANIME") {
+            continue;
+        }
+        if censored && raw.is_adult {
+            continue;
+        }
+        if let Some(season) = filter.season {
+            if parse_season(raw.season.as_deref()) != Some(season) {
+                continue;
+            }
+        }
+        if !query_lower.is_empty() && !title_matches_query(raw.title.as_ref(), &query_lower) {
+            continue;
+        }
+        let Some(card) = convert_card(raw) else {
+            continue;
+        };
+        if let Some(fmt) = filter.format {
+            if card.format != fmt {
+                continue;
+            }
+        }
+        if let Some(year) = filter.year {
+            if card.year != Some(year) {
+                continue;
+            }
+        }
+        if !filter.genres.is_empty()
+            && !filter.genres.iter().all(|wanted| {
+                card.genres
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(wanted.as_str()))
+            })
+        {
+            continue;
+        }
+        cards.push(card, None);
+    }
+
+    Ok(SearchResults {
+        query: filter.query.clone(),
+        cards,
+        has_more: conn.page_info.is_some_and(|p| p.has_next_page),
+        page,
     })
 }
 

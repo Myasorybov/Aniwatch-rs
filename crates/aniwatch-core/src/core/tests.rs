@@ -1127,6 +1127,7 @@ async fn rapid_search_filter_switching_cancels_silently_without_error_event() {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 1,
             sort,
         })
@@ -1204,6 +1205,7 @@ async fn censorship_setting_controls_anilist_and_shikimori_requests() {
         season: None,
         year: None,
         genres: smallvec::SmallVec::new(),
+        studio: None,
         page: 1,
         sort: CatalogSort::Popularity,
     };
@@ -1478,6 +1480,7 @@ async fn cyrillic_search_uses_local_dataset_and_anilist_id_in() {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 1,
             sort: CatalogSort::Popularity,
         })
@@ -1496,6 +1499,7 @@ async fn cyrillic_search_uses_local_dataset_and_anilist_id_in() {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 1,
             sort: CatalogSort::Popularity,
         })
@@ -1577,6 +1581,7 @@ async fn cyrillic_search_falls_back_to_shikimori_and_resolves_anilist_ids() {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 2,
             sort: CatalogSort::Popularity,
         })
@@ -1667,6 +1672,7 @@ async fn cyrillic_search_trips_breaker_to_shikimori_when_anilist_fails() {
             season: None,
             year: None,
             genres: smallvec::SmallVec::new(),
+            studio: None,
             page: 1,
             sort: CatalogSort::Popularity,
         })
@@ -1856,4 +1862,77 @@ async fn magic_link_shared_collection_resolves_and_imports_without_overwriting()
     assert_eq!(existing.status, WatchStatus::Watching);
     let new_item = list.iter().find(|e| e.media_id == id2).unwrap();
     assert_eq!(new_item.progress, 12);
+}
+
+#[tokio::test]
+async fn studio_search_with_cyrillic_query_routes_through_shikimori() {
+    let shiki_reqs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shiki_reqs_srv = Arc::clone(&shiki_reqs);
+    let ani_reqs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ani_reqs_srv = Arc::clone(&ani_reqs);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = raw.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+            let body = if path == "/api/studios" {
+                shiki_reqs_srv.lock().unwrap().push(path.to_owned());
+                r#"[{"id":11,"name":"Madhouse","filtered_name":"Madhouse"}]"#.to_owned()
+            } else if path.starts_with("/api/animes?") {
+                shiki_reqs_srv.lock().unwrap().push(path.to_owned());
+                r#"[{"id":52991,"name":"Sousou no Frieren","russian":"Провожающая в последний путь Фрирен","kind":"tv","score":"9.2","episodes":28,"aired_on":"2023-09-29"}]"#.to_owned()
+            } else {
+                let payload = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+                ani_reqs_srv.lock().unwrap().push(payload);
+                r#"{"data":{"Page":{"pageInfo":{"hasNextPage":false},"media":[{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":null,"large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV"}]}}}"#.to_owned()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    let base = format!("http://{addr}");
+    cfg.anilist_endpoint = Some(base.clone().into_boxed_str());
+    cfg.shikimori_base = Some(base.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let res = handle
+        .search(SearchFilter {
+            query: SmolStr::new_static("фрирен"),
+            format: None,
+            season: None,
+            year: None,
+            genres: smallvec::SmallVec::new(),
+            studio: Some(SmolStr::new_static("Madhouse")),
+            page: 1,
+            sort: CatalogSort::Score,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.cards.ids.iter().map(|id| id.get()).collect::<Vec<_>>(), vec![154587]);
+
+    let shiki = shiki_reqs.lock().unwrap();
+    assert!(shiki.iter().any(|p| p == "/api/studios"));
+    assert!(
+        shiki.iter().any(|p| p.contains("studio=11") && p.contains("order=ranked") && p.contains("search=")),
+        "expected studio+sort+search on Shikimori: {shiki:?}"
+    );
+    let ani = ani_reqs.lock().unwrap();
+    assert_eq!(ani.len(), 1);
+    assert!(ani[0].contains("\"idMalIn\":[52991]"), "expected MAL resolution: {}", ani[0]);
 }

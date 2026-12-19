@@ -111,7 +111,9 @@ fun HomeScreen(
         val cols = posterColumns(maxWidth.value - 2 * Space.MD)
         val rowCount = (feedCards.size + cols - 1) / cols
         // Hero, optional continue rail, shelves and the discovery heading.
-        val firstFeedRow = 2 + shelves.size + if (continueItems.isEmpty()) 0 else 1
+        val firstFeedRow = 2 + shelves.size +
+            (if (continueItems.isEmpty()) 0 else 1) +
+            (if (state.recommendations.isEmpty()) 0 else 1)
         val page = state.homeFeedPage
         val hasMore = state.homeFeedHasMore
         LaunchedEffect(listState, feedCards, cols, firstFeedRow, page, hasMore) {
@@ -177,6 +179,30 @@ fun HomeScreen(
                                                 pickTitle(state.settings.preferRussianTitles, item.title, item.russianTitle),
                                             )
                                         },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2.5 Personalized recommendations
+                if (state.recommendations.isNotEmpty()) {
+                    item(key = "home_personal_recs") {
+                        Column(verticalArrangement = Arrangement.spacedBy(Space.SM.dp)) {
+                            SectionHeader("Рекомендации для вас")
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = Space.MD.dp),
+                                horizontalArrangement = Arrangement.spacedBy(Space.SM.dp),
+                            ) {
+                                items(state.recommendations, key = { "rec_${it.id}" }) { card ->
+                                    MediaCardItem(
+                                        card = card,
+                                        preferRussian = state.settings.preferRussianTitles,
+                                        cachedPath = state.imageVariantPaths[card.id to card.posterVariant],
+                                        resolveImage = resolveImage,
+                                        onClick = { onOpenMedia(card.id, card.malId, card.title) },
+                                        modifier = Modifier.width(156.dp),
                                     )
                                 }
                             }
