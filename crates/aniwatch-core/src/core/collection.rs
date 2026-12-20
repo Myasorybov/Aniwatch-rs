@@ -260,7 +260,11 @@ impl CoreHandle {
     }
 
     /// Loads personalized recommendations based on top weighted genres from the user's collection.
+    /// Uses SQLite SWR caching (6h TTL), singleflight deduplication, circuit-breaker routing,
+    /// and the background API lane.
     pub async fn load_personal_recommendations(&self) -> Result<MediaCardTable, CoreError> {
+        const RECOMMENDATIONS_TTL_SECS: u64 = 6 * 60 * 60;
+
         let db = Arc::clone(&self.0.db);
         let (insights, existing_ids) = tokio::task::spawn_blocking(move || {
             let insights = db.compute_library_insights()?;
@@ -282,6 +286,58 @@ impl CoreHandle {
             return Ok(empty);
         }
 
+        let route = self.0.catalog_route();
+        let genre_key = genres
+            .iter()
+            .map(SmolStr::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        let cache_key = SmolStr::from(format!(
+            "recommendations:v1:s{}:c{}:{genre_key}",
+            route.active as u8,
+            u8::from(route.censored),
+        ));
+        let now_ms = now_unix_ms();
+
+        let filter_existing = |raw: &MediaCardTable| -> MediaCardTable {
+            let mut filtered = MediaCardTable::with_capacity(raw.len().min(14));
+            for i in 0..raw.len() {
+                let id = raw.ids[i];
+                if existing_ids.contains(&id) {
+                    continue;
+                }
+                if let Some(card) = raw.to_card(i) {
+                    filtered.push(card, raw.russian_titles[i].clone());
+                }
+                if filtered.len() >= 14 {
+                    break;
+                }
+            }
+            filtered
+        };
+
+        let db_read = Arc::clone(&self.0.db);
+        let key_read = cache_key.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            let mut hit = db_read
+                .swr_get::<MediaCardTable>(key_read.as_str(), now_ms)?
+                .into_hit();
+            if let Some((table, _)) = &mut hit {
+                let _ = db_read.enrich_cards_with_russian_titles(table);
+            }
+            Ok::<_, aniwatch_store::StoreError>(hit)
+        })
+        .await??;
+
+        if let Some((table, stale)) = cached {
+            let filtered = filter_existing(&table);
+            self.0
+                .emit(CoreEvent::RecommendationsLoaded(Arc::new(filtered.clone())));
+            if !stale {
+                return Ok(filtered);
+            }
+        }
+
         let filter = SearchFilter {
             query: SmolStr::default(),
             format: None,
@@ -292,38 +348,60 @@ impl CoreHandle {
             page: 1,
             sort: CatalogSort::Score,
         };
-        let cancel = CancellationToken::new();
-        let clients = self.0.clients();
-        let censorship = self.0.settings.read().censorship_enabled;
-        let fetched = match clients
-            .anilist
-            .search(&filter, 24, censorship, &cancel)
-            .await
-        {
-            Ok(r) => r.cards,
-            Err(_) => {
-                clients
-                    .shikimori
-                    .search(&filter, 24, censorship, &cancel)
-                    .await
-                    .map(|r| r.cards)
-                    .unwrap_or_default()
-            }
-        };
+        let cache_key_flight = cache_key.clone();
+        let fetched_res = self
+            .0
+            .recommendations_flight
+            .execute(cache_key_flight, async {
+                let cancel = CancellationToken::new();
+                let clients = self.0.clients();
+                let (mut cards, _) = self
+                    .fetch_catalog(
+                        route,
+                        &clients,
+                        async {
+                            clients
+                                .anilist
+                                .search_background(&filter, 24, route.censored, &cancel)
+                                .await
+                                .map(|r| r.cards)
+                        },
+                        async {
+                            clients
+                                .shikimori
+                                .search_background(&filter, 24, route.censored, &cancel)
+                                .await
+                                .map(|r| r.cards)
+                        },
+                    )
+                    .await?;
+                let db_write = Arc::clone(&self.0.db);
+                let key_write = cache_key.clone();
+                let ts = now_unix_ms();
+                if let Ok(Ok(enriched)) = tokio::task::spawn_blocking(move || {
+                    let _ = db_write.enrich_cards_with_russian_titles(&mut cards);
+                    let _ = db_write.swr_set(
+                        key_write.as_str(),
+                        &cards,
+                        ts,
+                        RECOMMENDATIONS_TTL_SECS,
+                        None,
+                    );
+                    Ok::<_, aniwatch_store::StoreError>(cards)
+                })
+                .await
+                {
+                    Ok(enriched)
+                } else {
+                    Err(NetError::Transport(SmolStr::new_static(
+                        "failed to persist recommendations",
+                    )))
+                }
+            })
+            .await;
 
-        let mut filtered = MediaCardTable::with_capacity(fetched.len());
-        for i in 0..fetched.len() {
-            let id = fetched.ids[i];
-            if existing_ids.contains(&id) {
-                continue;
-            }
-            if let Some(card) = fetched.to_card(i) {
-                filtered.push(card, fetched.russian_titles[i].clone());
-            }
-            if filtered.len() >= 14 {
-                break;
-            }
-        }
+        let fetched = fetched_res.unwrap_or_default();
+        let filtered = filter_existing(&fetched);
         self.0
             .emit(CoreEvent::RecommendationsLoaded(Arc::new(filtered.clone())));
         Ok(filtered)

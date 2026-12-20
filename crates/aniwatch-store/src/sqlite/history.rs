@@ -52,7 +52,7 @@ impl SqliteStore {
     /// Lists all saved playback positions across all titles (for backup/sync export).
     pub fn list_all_watch_positions(&self) -> Result<Vec<WatchPosition>, StoreError> {
         let rows: Vec<(i64, i64, i64, i64, i64)> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT media_id, episode, position_sec, duration_sec, updated_at_ms
                  FROM watch_positions
@@ -121,7 +121,7 @@ impl SqliteStore {
     /// Lists all saved playback positions for `media_id` ordered by episode ascending.
     pub fn list_watch_positions(&self, media_id: MediaId) -> Result<Vec<WatchPosition>, StoreError> {
         let rows: Vec<(i64, i64, i64, i64)> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT episode, position_sec, duration_sec, updated_at_ms
                  FROM watch_positions
@@ -162,7 +162,7 @@ impl SqliteStore {
         }
         type RawHistoryRow = (i64, i64, i64, i64, i64, Option<Vec<u8>>, Option<String>);
         let rows: Vec<RawHistoryRow> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT w.media_id, w.episode, w.position_sec, w.duration_sec, w.updated_at_ms,
                         m.payload_blob, dt.ru_title

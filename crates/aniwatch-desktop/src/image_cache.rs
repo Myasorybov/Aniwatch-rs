@@ -50,9 +50,16 @@ impl DecodedImageKey {
         Self::new(id, ImageVariant::Thumb, 112, 156)
     }
 
-    pub(crate) fn banner(url: &SafeImageUrl) -> Self {
+    pub(crate) fn banner_for_width(url: &SafeImageUrl, viewport_w: f32) -> Self {
         let id = synthetic_image_media_id(url.as_str());
-        Self::new(id, ImageVariant::Banner, 2560, 1440)
+        let (w, h) = if viewport_w <= 1280.0 {
+            (1280, 720)
+        } else if viewport_w <= 1600.0 {
+            (1600, 900)
+        } else {
+            (1920, 1080)
+        };
+        Self::new(id, ImageVariant::Banner, w, h)
     }
 }
 

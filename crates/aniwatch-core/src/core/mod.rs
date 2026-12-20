@@ -1,23 +1,24 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aniwatch_net::{
     AniListClient, AniSkipClient, AnilibertyClient, AnilibertyRelease, AnimeThemesClient,
-    DatasetClient, HlsProxy, JikanClient, KodikClient, KodikTranslationData, NetClient, NetConfig,
-    OAuthClient, ProxyMode, ProxySettings, ShikimoriClient, Singleflight, ANILIBERTY_API_BASE,
-    ANILIST_GRAPHQL_ENDPOINT, ANILIST_OAUTH_BASE, ANIMETHEMES_GRAPHQL_ENDPOINT, ANISKIP_API_BASE,
-    KODIK_PLAYER_BASE, KODIK_SEARCH_BASE, SHIKIMORI_OAUTH_BASE,
+    DatasetClient, HlsProxy, HlsProxySession, JikanClient, KodikClient, KodikTranslationData,
+    NetClient, NetConfig, OAuthClient, ProxyMode, ProxySettings, ShikimoriClient, Singleflight,
+    ANILIBERTY_API_BASE, ANILIST_GRAPHQL_ENDPOINT, ANILIST_OAUTH_BASE,
+    ANIMETHEMES_GRAPHQL_ENDPOINT, ANISKIP_API_BASE, KODIK_PLAYER_BASE, KODIK_SEARCH_BASE,
+    SHIKIMORI_OAUTH_BASE,
 };
 use aniwatch_store::{BlobStore, SqliteStore, StoredProxyConfig, StoredProxyMode};
 pub(crate) use aniwatch_types::now_unix_ms;
 use aniwatch_types::soa::AiringTable;
 use aniwatch_types::video::{ResolvedStream, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
-    AppSettings, CatalogSource, EpisodeNumber, MediaDetail, MediaId, MediaSeason, NetHealth,
-    UiCommand,
+    AnimeThemesList, AppSettings, CatalogSource, EpisodeNumber, MediaDetail, MediaId, MediaSeason,
+    NetHealth, UiCommand,
 };
 use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
@@ -90,6 +91,14 @@ pub(super) struct VideoSourcesState {
     pub(super) kodik: Vec<KodikTranslationData>,
     pub(super) fetched_at_ms: u64,
     pub(super) complete: bool,
+}
+
+pub(super) struct StandbyHlsEntry {
+    pub(super) url: Box<str>,
+    pub(super) referer: Option<Box<str>>,
+    pub(super) resume_sec: u32,
+    pub(super) created_at_ms: u64,
+    pub(super) session: HlsProxySession,
 }
 
 /// Configuration for initializing [`AppCore`] / [`CoreHandle`].
@@ -181,6 +190,7 @@ pub(super) struct NetClients {
     pub(super) oauth: Arc<OAuthClient>,
     pub(super) images: Arc<ImagePipeline>,
     pub(super) net: Arc<NetClient>,
+    pub(super) preconnected: AtomicBool,
 }
 
 /// Core application engine owning local storage, HTTP/2 networking, SWR cache, and image pipeline.
@@ -208,12 +218,15 @@ pub struct AppCore {
     pub(super) search_cancel: Mutex<Option<CancellationToken>>,
     pub(super) detail_flight: Singleflight<MediaId, MediaDetail>,
     pub(super) shiki_enrich_flight: Singleflight<MediaId, ()>,
+    pub(super) themes_flight: Singleflight<MediaId, AnimeThemesList>,
+    pub(super) recommendations_flight: Singleflight<SmolStr, aniwatch_types::soa::MediaCardTable>,
     pub(super) airing_flight: Singleflight<(CatalogSource, bool), AiringTable>,
     pub(super) video_sources: Mutex<HashMap<MediaId, VideoSourcesState>>,
     pub(super) video_sources_flight: Singleflight<MediaId, ()>,
     pub(super) resolved_streams: Mutex<HashMap<StreamCacheKey, (ResolvedStream, u64)>>,
     pub(super) stream_resolve_flight: Singleflight<StreamCacheKey, ResolvedStream>,
     pub(super) hls_proxy: Mutex<Option<Arc<HlsProxy>>>,
+    pub(super) standby_hls: Mutex<Vec<StandbyHlsEntry>>,
     pub(super) speculative_sem: Arc<Semaphore>,
     pub(super) hover_cancel: Mutex<Option<CancellationToken>>,
     pub(super) idle_cancel: Mutex<Option<CancellationToken>>,
@@ -306,6 +319,7 @@ pub(super) fn build_net_clients(
         oauth,
         images,
         net,
+        preconnected: AtomicBool::new(false),
     }))
 }
 
@@ -409,12 +423,15 @@ impl AppCore {
             search_cancel: Mutex::new(None),
             detail_flight: Singleflight::new(),
             shiki_enrich_flight: Singleflight::new(),
+            themes_flight: Singleflight::new(),
+            recommendations_flight: Singleflight::new(),
             airing_flight: Singleflight::new(),
             video_sources: Mutex::new(HashMap::new()),
             video_sources_flight: Singleflight::new(),
             resolved_streams: Mutex::new(HashMap::new()),
             stream_resolve_flight: Singleflight::new(),
             hls_proxy: Mutex::new(None),
+            standby_hls: Mutex::new(Vec::new()),
             speculative_sem: Arc::new(Semaphore::new(1)),
             hover_cancel: Mutex::new(None),
             idle_cancel: Mutex::new(None),
@@ -673,16 +690,16 @@ impl CoreHandle {
                 translation_id,
                 episode,
                 quality,
+                resume_sec,
             } => {
                 let _ = self
-                    .resolve_stream_inner(
+                    .prefetch_stream(
                         media_id,
                         source,
                         &translation_id,
                         episode,
                         quality,
-                        false,
-                        &CancellationToken::new(),
+                        resume_sec,
                     )
                     .await;
             }

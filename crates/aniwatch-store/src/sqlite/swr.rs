@@ -26,7 +26,7 @@ impl SqliteStore {
         if key.is_empty() {
             return Err(StoreError::InvalidKey("empty SWR key"));
         }
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT payload_blob, fetched_at_ms, ttl_secs FROM swr_cache WHERE key = ?1",
         )?;
@@ -40,6 +40,17 @@ impl SqliteStore {
         let mut stmt = conn.prepare_cached("DELETE FROM swr_cache WHERE key = ?1")?;
         stmt.execute(params![key])?;
         Ok(())
+    }
+
+    /// Removes all `swr_cache` rows whose key starts with `prefix`.
+    pub fn delete_swr_prefix(&self, prefix: &str) -> Result<usize, StoreError> {
+        if prefix.is_empty() {
+            return Err(StoreError::InvalidKey("empty SWR prefix"));
+        }
+        let pattern = format!("{prefix}%");
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("DELETE FROM swr_cache WHERE key LIKE ?1")?;
+        Ok(stmt.execute(params![pattern])?)
     }
 
     /// Looks up an SWR-cached value, returning `Fresh`, `Stale`, or `Miss`.
@@ -150,7 +161,7 @@ impl SqliteStore {
 
     /// Reads the stored ETag for an SWR key if present.
     pub fn swr_etag(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached("SELECT etag FROM swr_cache WHERE key = ?1")?;
         let etag: Option<Option<String>> = stmt
             .query_row(params![key], |r| r.get(0))

@@ -69,6 +69,30 @@ impl FfiEventStream {
     }
 }
 
+/// RAII wrapper for a local loopback HTTP/2 HLS accelerator session.
+/// Dropping or calling `close()` cancels in-flight prefetches and frees buffered segments.
+#[derive(uniffi::Object)]
+pub struct FfiHlsProxySession {
+    url: String,
+    inner: std::sync::Mutex<Option<aniwatch_core::HlsProxySession>>,
+}
+
+#[uniffi::export]
+impl FfiHlsProxySession {
+    #[must_use]
+    pub fn local_url(&self) -> String {
+        self.url.clone()
+    }
+
+    pub fn shutdown(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.take();
+    }
+}
+
 /// Primary UniFFI entry point owning the Tokio runtime and `CoreHandle`.
 #[derive(uniffi::Object)]
 pub struct AniwatchClient {
@@ -97,8 +121,9 @@ impl AniwatchClient {
     #[uniffi::constructor]
     pub fn new(db_path: String, blob_dir: String) -> Result<Arc<Self>, AniwatchFfiError> {
         install_panic_hook();
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .thread_name("aniwatch-ffi")
             .build()
@@ -543,6 +568,28 @@ impl AniwatchClient {
         self.core.retry_download(id, ep)?;
         Ok(())
     }
+
+    /// Starts (or reuses a pre-warmed standby) local loopback HTTP/2 HLS accelerator session.
+    /// Returns `None` for non-HLS URLs or invalid URLs.
+    #[allow(clippy::needless_pass_by_value)]
+    #[must_use]
+    pub fn start_hls_proxy_session(
+        &self,
+        url: String,
+        referer: Option<String>,
+        resume_sec: u32,
+    ) -> Option<Arc<FfiHlsProxySession>> {
+        let safe_url = SafeImageUrl::try_from(url).ok()?;
+        let _guard = self.rt().ok()?.enter();
+        let session = self
+            .core
+            .start_hls_proxy_session(&safe_url, referer.as_deref(), resume_sec)?;
+        let local_url = session.local_url().to_owned();
+        Some(Arc::new(FfiHlsProxySession {
+            url: local_url,
+            inner: std::sync::Mutex::new(Some(session)),
+        }))
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -670,6 +717,35 @@ impl AniwatchClient {
             .await
             .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
         Ok((&stream).into())
+    }
+
+    pub async fn prefetch_stream(
+        &self,
+        media_id: u32,
+        source: FfiVideoSourceKind,
+        translation_id: String,
+        episode: u16,
+        quality: FfiVideoQuality,
+        resume_sec: u32,
+    ) -> Result<(), AniwatchFfiError> {
+        let id = MediaId::try_from(media_id)?;
+        let ep = EpisodeNumber::try_from(episode)?;
+        let core = self.core.clone();
+        self.rt()?
+            .spawn(async move {
+                core.prefetch_stream(
+                    id,
+                    source.into(),
+                    &translation_id,
+                    ep,
+                    quality.into(),
+                    resume_sec,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok(())
     }
 
     pub async fn load_themes(
@@ -852,6 +928,22 @@ impl AniwatchClient {
             .await
             .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
         Ok((&detail).into())
+    }
+
+    pub async fn prefetch_spotlight(&self, media_ids: Vec<u32>) -> Result<(), AniwatchFfiError> {
+        let ids: Vec<MediaId> = media_ids
+            .into_iter()
+            .filter_map(|id| MediaId::try_from(id).ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let core = self.core.clone();
+        self.rt()?
+            .spawn(async move { core.prefetch_spotlight(&ids).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
+        Ok(())
     }
 
     pub async fn load_airing_schedule(&self) -> Result<Vec<FfiAiringEntry>, AniwatchFfiError> {

@@ -74,6 +74,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,11 +84,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.abs
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -99,7 +102,6 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.PlayerView
 import dev.aniwatch.core.ActivePlayback
@@ -182,6 +184,29 @@ internal fun computeOpeningSegmentRange(
     return if (endFrac > startFrac) startFrac to endFrac else null
 }
 
+internal fun computeSeekTargetMs(
+    currentPosMs: Long,
+    deltaMs: Long,
+    durationMs: Long,
+): Long {
+    val raw = (currentPosMs + deltaMs).coerceAtLeast(0L)
+    if (durationMs <= 0L) return raw
+    val maxSeek = (durationMs - 1_000L).coerceAtLeast(0L)
+    return raw.coerceAtMost(maxSeek)
+}
+
+internal fun consumeVolumeDragSteps(
+    accumulatedPx: Float,
+    stepPx: Float,
+): Pair<Int, Float> {
+    if (stepPx <= 0f) return 0 to 0f
+    val stepsDown = (accumulatedPx / stepPx).toInt()
+    if (stepsDown == 0) return 0 to accumulatedPx
+    val remaining = accumulatedPx - stepsDown * stepPx
+    // Upward drag produces negative dragAmount -> positive volume step (+1 = raise).
+    return -stepsDown to remaining
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun Media3PlayerSlot(
@@ -204,6 +229,7 @@ fun Media3PlayerSlot(
     autoNextOnEnding: Boolean = false,
     preferRussianTitles: Boolean = true,
     onOpenRelated: (UInt, UInt?, String) -> Unit = { _, _, _ -> },
+    onPrefetchNextEpisode: () -> Unit = {},
 ) {
     if (!minimized && !inPictureInPicture) {
         ImmersiveBarsEffect()
@@ -229,28 +255,16 @@ fun Media3PlayerSlot(
         longSide to shortSide
     }
 
-    val streamKey = playback.localFilePath ?: playback.stream.url
-    var effectsPipelineActive by remember(streamKey) {
+    val streamKey = playback.localFilePath ?: playback.proxyUrl ?: playback.stream.url
+    var effectsPipelineActive by remember {
         mutableStateOf(normalizedUpscale != FfiPlayerUpscaleMode.OFF)
     }
-    var resumePosOnRebuildMs by remember(streamKey) {
+    var resumePosOnRebuildMs by remember {
         mutableLongStateOf(playback.initialPositionSec.toLong() * 1000L)
     }
-    var resumeSpeedOnRebuild by remember(streamKey) { mutableFloatStateOf(1.0f) }
+    var resumeSpeedOnRebuild by remember { mutableFloatStateOf(1.0f) }
 
-    val player = remember(streamKey, effectsPipelineActive) {
-        val httpFactory = DefaultHttpDataSource.Factory().apply {
-            setUserAgent(
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
-            )
-            setAllowCrossProtocolRedirects(true)
-            setConnectTimeoutMs(8_000)
-            setReadTimeoutMs(15_000)
-            playback.stream.referer?.let { ref ->
-                setDefaultRequestProperties(mapOf("Referer" to ref))
-            }
-        }
-        val dsFactory = DefaultDataSource.Factory(context, httpFactory)
+    val player = remember(effectsPipelineActive) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
@@ -270,35 +284,61 @@ fun Media3PlayerSlot(
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
             .build()
             .apply {
                 if (effectsPipelineActive) {
                     setVideoEffects(buildVideoUpscaleEffects(modeHolder, maxUpscaleW, maxUpscaleH))
                 }
-                val uri = playback.localFilePath?.let { Uri.fromFile(File(it)) }
-                    ?: Uri.parse(playback.stream.url)
-                val item = MediaItem.fromUri(uri)
-                val isHls = playback.localFilePath == null &&
-                    playback.stream.url.substringBefore('?').substringBefore('#')
-                        .lowercase().endsWith(".m3u8")
-                if (isHls) {
-                    val hlsSource = HlsMediaSource.Factory(dsFactory)
-                        .setAllowChunklessPreparation(true)
-                        .createMediaSource(item)
-                    setMediaSource(hlsSource)
-                } else {
-                    setMediaItem(item)
-                }
-                if (resumePosOnRebuildMs > 5_000L) {
-                    seekTo(resumePosOnRebuildMs)
-                }
-                if (resumeSpeedOnRebuild != 1.0f) {
-                    setPlaybackSpeed(resumeSpeedOnRebuild)
-                }
-                prepare()
-                playWhenReady = true
             }
+    }
+
+    var lastLoadedStreamKey by remember(player) { mutableStateOf<String?>(null) }
+    LaunchedEffect(player, streamKey) {
+        val isEpisodeSwitch = lastLoadedStreamKey != null && lastLoadedStreamKey != streamKey
+        lastLoadedStreamKey = streamKey
+        val startMs = if (isEpisodeSwitch) {
+            playback.initialPositionSec.toLong() * 1000L
+        } else {
+            resumePosOnRebuildMs.takeIf { it > 0L } ?: (playback.initialPositionSec.toLong() * 1000L)
+        }
+        resumePosOnRebuildMs = 0L
+        val httpFactory = DefaultHttpDataSource.Factory().apply {
+            setUserAgent(
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+            )
+            setAllowCrossProtocolRedirects(true)
+            setConnectTimeoutMs(8_000)
+            setReadTimeoutMs(15_000)
+            if (playback.proxyUrl == null) {
+                playback.stream.referer?.let { ref ->
+                    setDefaultRequestProperties(mapOf("Referer" to ref))
+                }
+            }
+        }
+        val dsFactory = DefaultDataSource.Factory(context, httpFactory)
+        val uri = playback.localFilePath?.let { Uri.fromFile(File(it)) }
+            ?: Uri.parse(playback.proxyUrl ?: playback.stream.url)
+        val item = MediaItem.fromUri(uri)
+        val isHls = playback.localFilePath == null &&
+            (playback.proxyUrl != null ||
+                playback.stream.url.substringBefore('?').substringBefore('#')
+                    .lowercase().endsWith(".m3u8"))
+        if (isHls) {
+            val hlsSource = HlsMediaSource.Factory(dsFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(item)
+            player.setMediaSource(hlsSource)
+        } else {
+            player.setMediaItem(item)
+        }
+        if (startMs > 5_000L) {
+            player.seekTo(startMs)
+        }
+        if (resumeSpeedOnRebuild != 1.0f) {
+            player.setPlaybackSpeed(resumeSpeedOnRebuild)
+        }
+        player.prepare()
+        player.playWhenReady = true
     }
 
     var isPlaying by remember(player) { mutableStateOf(true) }
@@ -312,6 +352,7 @@ fun Media3PlayerSlot(
     var autoSkippedEndingThisEp by remember(streamKey) { mutableStateOf(false) }
     var edAutoNextRemainingMs by remember(streamKey) { mutableStateOf<Long?>(null) }
     var edAutoNextCancelled by remember(streamKey) { mutableStateOf(false) }
+    var nextEpisodePrefetched by remember(streamKey) { mutableStateOf(false) }
 
     var showTrackSheet by remember { mutableStateOf(false) }
     var showEpisodesSheet by remember { mutableStateOf(false) }
@@ -349,18 +390,37 @@ fun Media3PlayerSlot(
         null
     }
 
+    val latestPlayback by rememberUpdatedState(playback)
+    val latestAutoNextEpisode by rememberUpdatedState(autoNextEpisode)
+    val latestNextEpisode by rememberUpdatedState(nextEpisode)
+    val latestOnSavePosition by rememberUpdatedState(onSavePosition)
+    val latestOnSwitchEpisode by rememberUpdatedState(onSwitchEpisode)
+
+    DisposableEffect(streamKey) {
+        val outgoingMediaId = playback.mediaId
+        val outgoingEpisode = playback.episode
+        onDispose {
+            val posSec = (player.currentPosition / 1000L).coerceAtLeast(0L).toUInt()
+            val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
+            if (durSec > 0u) {
+                latestOnSavePosition(outgoingMediaId, outgoingEpisode, posSec, durSec)
+            }
+        }
+    }
+
     DisposableEffect(player) {
         controller.player = player
         val session = MediaSession.Builder(context, player).build()
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_ENDED && autoNextEpisode && nextEpisode != null) {
+                val nextEp = latestNextEpisode
+                if (playbackState == Player.STATE_ENDED && latestAutoNextEpisode && nextEp != null) {
                     val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
                     if (durSec > 0u) {
-                        onSavePosition(playback.mediaId, playback.episode, durSec, durSec)
+                        latestOnSavePosition(latestPlayback.mediaId, latestPlayback.episode, durSec, durSec)
                     }
-                    onSwitchEpisode(nextEpisode)
+                    latestOnSwitchEpisode(nextEp)
                 }
             }
         }
@@ -371,7 +431,7 @@ fun Media3PlayerSlot(
             val posSec = (player.currentPosition / 1000L).coerceAtLeast(0L).toUInt()
             val durSec = (player.duration / 1000L).coerceAtLeast(0L).toUInt()
             if (durSec > 0u) {
-                onSavePosition(playback.mediaId, playback.episode, posSec, durSec)
+                latestOnSavePosition(latestPlayback.mediaId, latestPlayback.episode, posSec, durSec)
             }
             session.release()
             player.release()
@@ -388,8 +448,8 @@ fun Media3PlayerSlot(
         }
     }
 
-    // 250ms UI poll + 3s throttled FFI save + auto-skip OP/ED + 5s ED auto-next countdown
-    LaunchedEffect(player, autoSkipOpening, autoSkipEnding, autoNextOnEnding, autoNextEpisode, edAutoNextCancelled, playback.openingStartSec, playback.openingEndSec, playback.endingStartSec, playback.endingEndSec, nextEpisode) {
+    // 250ms UI poll + 3s throttled FFI save + auto-skip OP/ED + 5s ED auto-next countdown + late next-ep prefetch
+    LaunchedEffect(player, streamKey, autoSkipOpening, autoSkipEnding, autoNextOnEnding, autoNextEpisode, edAutoNextCancelled, playback.openingStartSec, playback.openingEndSec, playback.endingStartSec, playback.endingEndSec, nextEpisode) {
         var lastSaveMs = SystemClock.elapsedRealtime()
         var lastEdTickMs: Long? = null
         while (true) {
@@ -414,6 +474,15 @@ fun Media3PlayerSlot(
             }
             val edStart = playback.endingStartSec?.toLong()
             val edEnd = playback.endingEndSec?.toLong()
+            if (!nextEpisodePrefetched && nextEpisode != null && curDur > 0L) {
+                val nearEnd = (curDur - curPos <= 90_000L) ||
+                    (curPos * 100L >= curDur * 80L) ||
+                    (edStart != null && posSec + 30L >= edStart)
+                if (nearEnd) {
+                    nextEpisodePrefetched = true
+                    onPrefetchNextEpisode()
+                }
+            }
             val inEndingNow = edStart != null && edEnd != null && edEnd > edStart && posSec in edStart until edEnd
             val (nextRemaining, triggerEdNext) = stepEdAutoNext(
                 remainingMs = edAutoNextRemainingMs,
@@ -501,6 +570,9 @@ fun Media3PlayerSlot(
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = false
+                        isClickable = false
+                        isFocusable = false
+                        isFocusableInTouchMode = false
                     }
                 },
                 update = { view -> view.player = player },
@@ -526,59 +598,99 @@ fun Media3PlayerSlot(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent(PointerEventPass.Main).changes.forEach { it.consume() }
+                    }
+                }
+            },
     ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = false
+                    isClickable = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                 }
             },
             update = { view -> view.player = player },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // Dedicated Compose gesture layer sitting above AndroidView so touches never leak via PointerInteropFilter.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .let { base ->
+                .pointerInput(player, inPictureInPicture) {
                     if (inPictureInPicture) {
-                        base
-                    } else {
-                        base
-                            .pointerInput(player) {
-                                detectTapGestures(
-                                    onTap = {
-                                        hudVisible = !hudVisible
-                                        if (hudVisible) hudTick++
-                                    },
-                                    onDoubleTap = { offset ->
-                                        val forward = offset.x >= size.width / 2f
-                                        val deltaMs = if (forward) 10_000L else -10_000L
-                                        player.seekTo((player.currentPosition + deltaMs).coerceAtLeast(0L))
-                                        seekFlashText = if (forward) "+10 сек" else "-10 сек"
-                                    },
-                                )
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Main).changes.forEach { it.consume() }
                             }
-                            .pointerInput(player) {
-                                detectVerticalDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val isLeft = change.position.x < size.width / 2f
-                                    if (isLeft && activity != null) {
-                                        val lp = activity.window.attributes
-                                        val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
-                                        val next = (cur - dragAmount / 600f).coerceIn(0.05f, 1.0f)
-                                        lp.screenBrightness = next
-                                        activity.window.attributes = lp
-                                        gestureHudText = true to "${(next * 100).toInt()}%"
-                                    } else if (!isLeft) {
-                                        val dir = if (dragAmount < 0f) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                                        audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+                        }
+                    } else {
+                        detectTapGestures(
+                            onTap = {
+                                hudVisible = !hudVisible
+                                if (hudVisible) hudTick++
+                            },
+                            onDoubleTap = { offset ->
+                                val forward = offset.x >= size.width / 2f
+                                val deltaMs = if (forward) 10_000L else -10_000L
+                                val targetMs = computeSeekTargetMs(
+                                    currentPosMs = player.currentPosition,
+                                    deltaMs = deltaMs,
+                                    durationMs = player.duration,
+                                )
+                                player.seekTo(targetMs)
+                                seekFlashText = if (forward) "+10 сек" else "-10 сек"
+                            },
+                        )
+                    }
+                }
+                .then(
+                    if (inPictureInPicture) {
+                        Modifier
+                    } else {
+                        Modifier.pointerInput(player, activity) {
+                            val stepPx = 36.dp.toPx()
+                            var volumeDragAccumPx = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { volumeDragAccumPx = 0f },
+                                onDragEnd = { volumeDragAccumPx = 0f },
+                                onDragCancel = { volumeDragAccumPx = 0f },
+                            ) { change, dragAmount ->
+                                change.consume()
+                                val isLeft = change.position.x < size.width / 2f
+                                if (isLeft && activity != null) {
+                                    val lp = activity.window.attributes
+                                    val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                    val next = (cur - dragAmount / 600f).coerceIn(0.05f, 1.0f)
+                                    lp.screenBrightness = next
+                                    activity.window.attributes = lp
+                                    gestureHudText = true to "${(next * 100).toInt()}%"
+                                } else if (!isLeft) {
+                                    volumeDragAccumPx += dragAmount
+                                    val (steps, remaining) = consumeVolumeDragSteps(volumeDragAccumPx, stepPx)
+                                    volumeDragAccumPx = remaining
+                                    if (steps != 0) {
+                                        val dir = if (steps > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                                        repeat(abs(steps)) {
+                                            audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0)
+                                        }
                                         val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                                         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                                         gestureHudText = false to "${(cur * 100 / max)}%"
                                     }
                                 }
                             }
-                    }
-                },
+                        }
+                    },
+                ),
         )
 
         if (!inPictureInPicture) {
@@ -720,8 +832,12 @@ fun Media3PlayerSlot(
         }
 
         // Controls HUD overlay
+        val controlsVisible = shouldShowPlayerControls(hudVisible, inPictureInPicture)
+        fun hudClick(action: () -> Unit): () -> Unit = {
+            if (controlsVisible) action()
+        }
         AnimatedVisibility(
-            visible = shouldShowPlayerControls(hudVisible, inPictureInPicture),
+            visible = controlsVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -735,6 +851,11 @@ fun Media3PlayerSlot(
                         .background(
                             Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)),
                         )
+                        .pointerInput(controlsVisible) {
+                            if (controlsVisible) {
+                                detectTapGestures { hudTick++ }
+                            }
+                        }
                         .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
                         .padding(horizontal = Space.SM.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -743,13 +864,13 @@ fun Media3PlayerSlot(
                     IconAction(
                         icon = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Закрыть плеер",
-                        onClick = onClose,
+                        onClick = hudClick(onClose),
                         tint = Color.White,
                     )
                     IconAction(
                         icon = Icons.Default.KeyboardArrowDown,
                         contentDescription = "Свернуть в мини-плеер",
-                        onClick = onMinimize,
+                        onClick = hudClick(onMinimize),
                         tint = Color.White,
                     )
                     Column(Modifier.weight(1f)) {
@@ -771,10 +892,10 @@ fun Media3PlayerSlot(
                                 style = AniType.finePrint,
                                 color = pal.gold,
                                 modifier = Modifier
-                                    .clickable {
+                                    .clickable(onClick = hudClick {
                                         player.seekTo(opEnd.toLong() * 1000L)
                                         hudTick++
-                                    },
+                                    }),
                             )
                         }
                     }
@@ -787,10 +908,10 @@ fun Media3PlayerSlot(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(if (upscaleActive) pal.accent else Color.White.copy(alpha = 0.16f))
-                            .clickable {
+                            .clickable(onClick = hudClick {
                                 showUpscaleSheet = true
                                 hudTick++
-                            }
+                            })
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                     // Speed pill
@@ -802,33 +923,33 @@ fun Media3PlayerSlot(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(Color.White.copy(alpha = 0.16f))
-                            .clickable {
+                            .clickable(onClick = hudClick {
                                 val nextIdx = (SpeedOptions.indexOfFirst { it.first == speed } + 1) % SpeedOptions.size
                                 val nextSpd = SpeedOptions[nextIdx].first
                                 speed = nextSpd
                                 player.setPlaybackSpeed(nextSpd)
                                 hudTick++
-                            }
+                            })
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                     IconAction(
                         icon = Icons.Default.Audiotrack,
                         contentDescription = "Дорожки",
-                        onClick = { showTrackSheet = true },
+                        onClick = hudClick { showTrackSheet = true },
                         tint = Color.White,
                     )
                     if (playback.episodes.size > 1) {
                         IconAction(
                             icon = Icons.Default.Layers,
                             contentDescription = "Серии",
-                            onClick = { showEpisodesSheet = true },
+                            onClick = hudClick { showEpisodesSheet = true },
                             tint = Color.White,
                         )
                     }
                     IconAction(
                         icon = Icons.Default.PictureInPictureAlt,
                         contentDescription = "Картинка в картинке",
-                        onClick = {
+                        onClick = hudClick {
                             hudVisible = false
                             showTrackSheet = false
                             showEpisodesSheet = false
@@ -847,6 +968,11 @@ fun Media3PlayerSlot(
                         .background(
                             Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))),
                         )
+                        .pointerInput(controlsVisible) {
+                            if (controlsVisible) {
+                                detectTapGestures { hudTick++ }
+                            }
+                        }
                         .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
                         .padding(horizontal = Space.MD.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -871,6 +997,7 @@ fun Media3PlayerSlot(
                     ) {
                         Slider(
                             value = sliderVal,
+                            enabled = controlsVisible,
                             onValueChange = { f ->
                                 draggingSeek = true
                                 dragFraction = f
@@ -926,7 +1053,7 @@ fun Media3PlayerSlot(
                             IconAction(
                                 icon = Icons.Default.ScreenRotation,
                                 contentDescription = if (forcePortrait) "Повернуть горизонтально" else "Повернуть вертикально",
-                                onClick = {
+                                onClick = hudClick {
                                     forcePortrait = !forcePortrait
                                     hudTick++
                                 },
@@ -942,15 +1069,20 @@ fun Media3PlayerSlot(
                                     IconAction(
                                         icon = Icons.Default.SkipPrevious,
                                         contentDescription = "Предыдущая серия",
-                                        onClick = { onSwitchEpisode(prevEpisode) },
+                                        onClick = hudClick { onSwitchEpisode(prevEpisode) },
                                         tint = Color.White,
                                     )
                                 }
                                 IconAction(
                                     icon = Icons.Default.FastRewind,
                                     contentDescription = "-10 сек",
-                                    onClick = {
-                                        player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
+                                    onClick = hudClick {
+                                        val targetMs = computeSeekTargetMs(
+                                            currentPosMs = player.currentPosition,
+                                            deltaMs = -10_000L,
+                                            durationMs = player.duration,
+                                        )
+                                        player.seekTo(targetMs)
                                         hudTick++
                                     },
                                     tint = Color.White,
@@ -958,7 +1090,7 @@ fun Media3PlayerSlot(
                                 IconAction(
                                     icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                     contentDescription = if (isPlaying) "Пауза" else "Играть",
-                                    onClick = {
+                                    onClick = hudClick {
                                         if (player.isPlaying) player.pause() else player.play()
                                         hudTick++
                                     },
@@ -969,8 +1101,13 @@ fun Media3PlayerSlot(
                                 IconAction(
                                     icon = Icons.Default.FastForward,
                                     contentDescription = "+10 сек",
-                                    onClick = {
-                                        player.seekTo(player.currentPosition + 10_000L)
+                                    onClick = hudClick {
+                                        val targetMs = computeSeekTargetMs(
+                                            currentPosMs = player.currentPosition,
+                                            deltaMs = 10_000L,
+                                            durationMs = player.duration,
+                                        )
+                                        player.seekTo(targetMs)
                                         hudTick++
                                     },
                                     tint = Color.White,
@@ -979,7 +1116,7 @@ fun Media3PlayerSlot(
                                     IconAction(
                                         icon = Icons.Default.SkipNext,
                                         contentDescription = "Следующая серия",
-                                        onClick = { onSwitchEpisode(nextEpisode) },
+                                        onClick = hudClick { onSwitchEpisode(nextEpisode) },
                                         tint = Color.White,
                                     )
                                 }

@@ -31,6 +31,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -183,7 +185,24 @@ class MainActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(pal.canvas),
                 ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (showFullPlayer) {
+                                    Modifier.pointerInput(Unit) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
                         Box(modifier = Modifier.weight(1f)) {
                             NavHost(
                                 navController = navController,
@@ -210,6 +229,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 composable(AppTab.Catalog.route) {
+                                    LaunchedEffect(Unit) { viewModel.ensureCatalogLoaded() }
                                     CatalogScreen(
                                         state = state,
                                         requestSearchFocus = requestCatalogSearchFocus,
@@ -263,6 +283,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 composable(AppTab.Calendar.route) {
+                                    LaunchedEffect(Unit) { viewModel.ensureAiringLoaded() }
                                     CalendarScreen(
                                         state = state,
                                         resolveImage = viewModel::resolveLocalImage,
@@ -402,6 +423,7 @@ class MainActivity : ComponentActivity() {
                             onEnterPictureInPicture = { enterPlayerPip() },
                             onMinimize = viewModel::minimizePlayback,
                             onClose = viewModel::closePlayback,
+                            onPrefetchNextEpisode = viewModel::prefetchNextEpisode,
                         )
                     }
 

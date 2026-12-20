@@ -91,7 +91,7 @@ impl AnimeThemesClient {
                 let max_bytes = net.max_json_bytes();
                 let bytes = net
                     .scheduler()
-                    .run(RequestLane::ApiCritical, cancel, || async move {
+                    .run(RequestLane::ApiBackground, cancel, || async move {
                         let resp = http
                             .post(endpoint.as_ref())
                             .header(reqwest::header::ACCEPT, "application/json")

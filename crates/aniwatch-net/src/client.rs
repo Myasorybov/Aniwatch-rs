@@ -119,7 +119,7 @@ impl Default for NetConfig {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             pool_max_idle_per_host: 12,
-            pool_idle_timeout: Duration::from_secs(20),
+            pool_idle_timeout: Duration::from_secs(90),
             max_image_bytes: 16 * 1024 * 1024,
             max_json_bytes: 8 * 1024 * 1024,
             max_concurrent_images: PriorityScheduler::IMAGE_VISIBLE_LIMIT,
@@ -165,6 +165,7 @@ impl NetClient {
             .zstd(true)
             .pool_max_idle_per_host(config.pool_max_idle_per_host.max(1))
             .pool_idle_timeout(config.pool_idle_timeout)
+            .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(15)))
             .http2_keep_alive_interval(Some(Duration::from_secs(20)))
             .http2_keep_alive_timeout(Duration::from_secs(10))

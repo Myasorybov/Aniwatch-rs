@@ -13,7 +13,9 @@ import dev.aniwatch.ui.components.syntheticMediaId
 import dev.aniwatch.ui.player.AndroidUpscaleModes
 import dev.aniwatch.ui.player.ED_AUTO_NEXT_DELAY_MS
 import dev.aniwatch.ui.player.computeOpeningSegmentRange
+import dev.aniwatch.ui.player.computeSeekTargetMs
 import dev.aniwatch.ui.player.computeUpscaleOutputSize
+import dev.aniwatch.ui.player.consumeVolumeDragSteps
 import dev.aniwatch.ui.player.nextAndroidUpscaleMode
 import dev.aniwatch.ui.player.normalizeAndroidUpscaleMode
 import dev.aniwatch.ui.player.resolvePlayerRequestedOrientation
@@ -482,5 +484,27 @@ class UiStateReducerTest {
             null to false,
             stepEdAutoNext(2_900L, 500L, enabled = true, inEnding = true, isPlaying = true, hasNext = true, cancelled = true),
         )
+    }
+
+    @Test
+    fun seekTargetClampsWithinSafeDurationBounds() {
+        assertEquals(0L, computeSeekTargetMs(currentPosMs = 4_000L, deltaMs = -10_000L, durationMs = 120_000L))
+        assertEquals(20_000L, computeSeekTargetMs(currentPosMs = 30_000L, deltaMs = -10_000L, durationMs = 120_000L))
+        assertEquals(40_000L, computeSeekTargetMs(currentPosMs = 30_000L, deltaMs = 10_000L, durationMs = 120_000L))
+        assertEquals(119_000L, computeSeekTargetMs(currentPosMs = 115_000L, deltaMs = 10_000L, durationMs = 120_000L))
+        assertEquals(0L, computeSeekTargetMs(currentPosMs = 500L, deltaMs = 10_000L, durationMs = 800L))
+        assertEquals(15_000L, computeSeekTargetMs(currentPosMs = 5_000L, deltaMs = 10_000L, durationMs = 0L))
+        assertEquals(0L, computeSeekTargetMs(currentPosMs = 3_000L, deltaMs = -10_000L, durationMs = -1L))
+    }
+
+    @Test
+    fun volumeDragAccumulatesStepsAndPreservesRemainder() {
+        assertEquals(0 to 0f, consumeVolumeDragSteps(accumulatedPx = 100f, stepPx = 0f))
+        assertEquals(0 to -20f, consumeVolumeDragSteps(accumulatedPx = -20f, stepPx = 36f))
+        assertEquals(1 to -4f, consumeVolumeDragSteps(accumulatedPx = -40f, stepPx = 36f))
+        assertEquals(2 to -3f, consumeVolumeDragSteps(accumulatedPx = -75f, stepPx = 36f))
+        assertEquals(0 to 18f, consumeVolumeDragSteps(accumulatedPx = 18f, stepPx = 36f))
+        assertEquals(-1 to 4f, consumeVolumeDragSteps(accumulatedPx = 40f, stepPx = 36f))
+        assertEquals(-2 to 8f, consumeVolumeDragSteps(accumulatedPx = 80f, stepPx = 36f))
     }
 }

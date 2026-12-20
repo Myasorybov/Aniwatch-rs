@@ -27,20 +27,29 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(crate) fn touch_blob(&self, blob_key: &str, now_ms: u64) -> Result<(), StoreError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "UPDATE blob_index SET last_accessed_at_ms = ?2 WHERE blob_key = ?1",
-        )?;
-        stmt.execute(params![
-            blob_key,
-            i64::try_from(now_ms).unwrap_or(i64::MAX)
-        ])?;
+    pub(crate) fn touch_blobs_batch(&self, touches: &[(String, u64)]) -> Result<(), StoreError> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE blob_index SET last_accessed_at_ms = ?2 WHERE blob_key = ?1",
+            )?;
+            for (blob_key, now_ms) in touches {
+                stmt.execute(params![
+                    blob_key.as_str(),
+                    i64::try_from(*now_ms).unwrap_or(i64::MAX)
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     pub(crate) fn blob_totals(&self) -> Result<(usize, u64), StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM blob_index",
         )?;
@@ -52,7 +61,7 @@ impl SqliteStore {
     }
 
     pub(crate) fn oldest_blobs(&self, limit: usize) -> Result<Vec<(String, u64)>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT blob_key, size_bytes FROM blob_index
              ORDER BY last_accessed_at_ms ASC

@@ -10,6 +10,7 @@ use aniwatch_types::video::{
     ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind, WatchPosition,
 };
 use aniwatch_types::{EpisodeNumber, EpisodeSkipTimes, MalId, MediaId, SafeImageUrl, SkipSegment};
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
@@ -17,9 +18,23 @@ use crate::error::CoreError;
 use crate::events::CoreEvent;
 
 use super::{
-    now_unix_ms, CoreHandle, StreamCacheKey, VideoSourcesState, MAX_CACHED_STREAMS, STREAM_TTL_MS,
-    VIDEO_SOURCES_TTL_MS,
+    now_unix_ms, CoreHandle, StandbyHlsEntry, StreamCacheKey, VideoSourcesState,
+    MAX_CACHED_STREAMS, STREAM_TTL_MS, VIDEO_SOURCES_TTL_MS,
 };
+
+const VIDEO_SOURCES_SWR_TTL_SECS: u64 = 1800;
+const MAX_STANDBY_HLS: usize = 2;
+const STANDBY_HLS_TTL_MS: u64 = 180_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedVideoSources {
+    aniliberty: Option<AnilibertyRelease>,
+    kodik: Vec<KodikTranslationData>,
+}
+
+fn video_sources_swr_key(media_id: MediaId) -> String {
+    format!("video_sources:v1:{}", media_id.get())
+}
 
 impl CoreHandle {
     /// Loads available translations and episodes from Aniliberty and Kodik concurrently
@@ -78,18 +93,98 @@ impl CoreHandle {
 
         let db = Arc::clone(&self.0.db);
         let title_owned = title.to_owned();
-        let (resolved_mal, ru_title, positions, saved_pref) = tokio::task::spawn_blocking(move || {
-            let resolved_mal = match mal_id {
-                Some(m) => Some(m),
-                None => db.lookup_mal_id(media_id)?,
-            };
-            let ru_title = db.lookup_russian_title_by_anilist(media_id)?;
-            let positions = db.list_watch_positions(media_id)?;
-            let saved_pref = db.get_media_translation(media_id)?;
-            Ok::<_, aniwatch_store::StoreError>((resolved_mal, ru_title, positions, saved_pref))
-        })
-        .await??;
+        let swr_key = video_sources_swr_key(media_id);
+        let (resolved_mal, ru_title, positions, saved_pref, swr_hit) =
+            tokio::task::spawn_blocking(move || {
+                let resolved_mal = match mal_id {
+                    Some(m) => Some(m),
+                    None => db.lookup_mal_id(media_id)?,
+                };
+                let ru_title = db.lookup_russian_title_by_anilist(media_id)?;
+                let positions = db.list_watch_positions(media_id)?;
+                let saved_pref = db.get_media_translation(media_id)?;
+                let swr_hit = db
+                    .swr_get::<PersistedVideoSources>(&swr_key, now_ms)?
+                    .into_hit();
+                Ok::<_, aniwatch_store::StoreError>((
+                    resolved_mal,
+                    ru_title,
+                    positions,
+                    saved_pref,
+                    swr_hit,
+                ))
+            })
+            .await??;
 
+        if let Some((persisted, stale)) = swr_hit {
+            if persisted.aniliberty.is_some() || !persisted.kodik.is_empty() {
+                let state = VideoSourcesState {
+                    aniliberty: persisted.aniliberty,
+                    kodik: persisted.kodik,
+                    fetched_at_ms: now_ms,
+                    complete: true,
+                };
+                insert_video_source_bounded(&self.0.video_sources, media_id, state.clone());
+                if emit_events {
+                    let pref_ref = saved_pref
+                        .as_ref()
+                        .map(|p| (p.source, p.translation_id.as_str()));
+                    let (translations, mut episodes) = build_sources_snapshot(&state, pref_ref);
+                    merge_watch_positions(&mut episodes, &positions);
+                    self.0.emit(CoreEvent::VideoSourcesLoaded {
+                        media_id,
+                        translations,
+                        episodes: Arc::new(episodes),
+                    });
+                }
+                if stale {
+                    let bg = self.clone();
+                    let bg_title = title_owned.clone();
+                    tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        let _ = bg
+                            .fetch_video_sources_network(
+                                media_id,
+                                resolved_mal,
+                                ru_title,
+                                bg_title,
+                                positions,
+                                saved_pref,
+                                emit_events,
+                                &cancel,
+                            )
+                            .await;
+                    });
+                }
+                return Ok(());
+            }
+        }
+
+        self.fetch_video_sources_network(
+            media_id,
+            resolved_mal,
+            ru_title,
+            title_owned,
+            positions,
+            saved_pref,
+            emit_events,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_video_sources_network(
+        &self,
+        media_id: MediaId,
+        resolved_mal: Option<MalId>,
+        ru_title: Option<SmolStr>,
+        title_owned: String,
+        positions: Vec<WatchPosition>,
+        saved_pref: Option<StoredMediaTranslation>,
+        emit_events: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
         let flight_res = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(CoreError::Cancelled),
@@ -168,14 +263,25 @@ impl CoreHandle {
                     }
                 }
 
+                let fetched_ms = now_unix_ms();
                 let final_state = VideoSourcesState {
                     aniliberty,
                     kodik,
-                    fetched_at_ms: now_unix_ms(),
+                    fetched_at_ms: fetched_ms,
                     complete: true,
                 };
                 if final_state.aniliberty.is_some() || !final_state.kodik.is_empty() {
                     insert_video_source_bounded(&self.0.video_sources, media_id, final_state.clone());
+                    let db = Arc::clone(&self.0.db);
+                    let swr_key = video_sources_swr_key(media_id);
+                    let to_store = PersistedVideoSources {
+                        aniliberty: final_state.aniliberty.clone(),
+                        kodik: final_state.kodik.clone(),
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db.swr_set(&swr_key, &to_store, fetched_ms, VIDEO_SOURCES_SWR_TTL_SECS, None)
+                    })
+                    .await;
                 } else {
                     self.0.video_sources.lock().remove(&media_id);
                 }
@@ -456,9 +562,67 @@ impl CoreHandle {
         );
     }
 
+    /// Resolves a playable stream URL silently and pre-warms a standby local `HlsProxySession`
+    /// so playback starts immediately when the user clicks Play or advances to the next episode.
+    pub async fn prefetch_stream(
+        &self,
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: &str,
+        episode: EpisodeNumber,
+        quality: VideoQuality,
+        resume_sec: u32,
+    ) -> Result<(), CoreError> {
+        let cancel = CancellationToken::new();
+        let stream = self
+            .resolve_stream_inner(
+                media_id,
+                source,
+                translation_id,
+                episode,
+                quality,
+                false,
+                &cancel,
+            )
+            .await?;
+        if is_hls_playlist_url(stream.url.as_str()) {
+            let now_ms = now_unix_ms();
+            let already_warm = {
+                let mut standby = self.0.standby_hls.lock();
+                standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
+                standby.iter().any(|e| {
+                    e.url.as_ref() == stream.url.as_str()
+                        && e.referer.as_deref() == stream.referer.as_deref()
+                        && e.resume_sec == resume_sec
+                })
+            };
+            if !already_warm {
+                if let Some(session) = self.create_hls_proxy_session(
+                    &stream.url,
+                    stream.referer.as_deref(),
+                    resume_sec,
+                ) {
+                    let mut standby = self.0.standby_hls.lock();
+                    standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
+                    while standby.len() >= MAX_STANDBY_HLS {
+                        standby.remove(0);
+                    }
+                    standby.push(StandbyHlsEntry {
+                        url: stream.url.as_str().into(),
+                        referer: stream.referer.clone(),
+                        resume_sec,
+                        created_at_ms: now_ms,
+                        session,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a local loopback HTTP/2 HLS accelerator session for `.m3u8` streams and
     /// immediately begins warming the playlist and initial/resume segment in the background.
-    /// Returns `None` for non-HLS URLs or if the local proxy cannot bind.
+    /// Reuses a matching pre-warmed standby session when available.
     #[must_use]
     pub fn start_hls_proxy_session(
         &self,
@@ -469,6 +633,27 @@ impl CoreHandle {
         if !is_hls_playlist_url(url.as_str()) {
             return None;
         }
+        let now_ms = now_unix_ms();
+        {
+            let mut standby = self.0.standby_hls.lock();
+            standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
+            if let Some(idx) = standby.iter().position(|e| {
+                e.url.as_ref() == url.as_str()
+                    && e.referer.as_deref() == referer
+                    && e.resume_sec == resume_sec
+            }) {
+                return Some(standby.remove(idx).session);
+            }
+        }
+        self.create_hls_proxy_session(url, referer, resume_sec)
+    }
+
+    fn create_hls_proxy_session(
+        &self,
+        url: &SafeImageUrl,
+        referer: Option<&str>,
+        resume_sec: u32,
+    ) -> Option<HlsProxySession> {
         let rt = self.0.runtime_handle()?;
         let proxy = {
             let mut guard = self.0.hls_proxy.lock();
@@ -868,19 +1053,27 @@ impl CoreHandle {
             return Ok(themes);
         }
 
-        let cancel = CancellationToken::new();
         let themes = self
             .0
-            .clients()
-            .animethemes
-            .fetch_themes(mal_id, &cancel)
+            .themes_flight
+            .execute(media_id, async {
+                let cancel = CancellationToken::new();
+                let fetched = self
+                    .0
+                    .clients()
+                    .animethemes
+                    .fetch_themes(mal_id, &cancel)
+                    .await?;
+                let db = Arc::clone(&self.0.db);
+                let to_store = fetched.clone();
+                let store_key = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    db.swr_set(&store_key, &to_store, now_unix_ms(), ANIMETHEMES_TTL_SECS, None)
+                })
+                .await;
+                Ok(fetched)
+            })
             .await?;
-        let db = Arc::clone(&self.0.db);
-        let to_store = themes.clone();
-        tokio::task::spawn_blocking(move || {
-            db.swr_set(&key, &to_store, now_unix_ms(), ANIMETHEMES_TTL_SECS, None)
-        })
-        .await??;
         self.0.emit(CoreEvent::ThemesLoaded {
             media_id,
             themes: Box::new(themes.clone()),

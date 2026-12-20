@@ -217,7 +217,7 @@ impl SqliteStore {
         media_id: MediaId,
         episode: EpisodeNumber,
     ) -> Result<Option<DownloadedEpisode>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(download_select_sql!(
             "WHERE media_id = ?1 AND episode = ?2"
         ))?;
@@ -228,7 +228,7 @@ impl SqliteStore {
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadedEpisode>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(download_select_sql!(
             "ORDER BY updated_at_ms DESC, media_id ASC, episode ASC"
         ))?;
@@ -246,7 +246,7 @@ impl SqliteStore {
         &self,
         media_id: MediaId,
     ) -> Result<Vec<DownloadedEpisode>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(download_select_sql!(
             "WHERE media_id = ?1 ORDER BY episode ASC"
         ))?;

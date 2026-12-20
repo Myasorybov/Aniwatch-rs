@@ -491,3 +491,64 @@ async fn search_with_studio_resolves_caches_and_sorts_without_search_match() {
     assert!(captured[2].contains("StudioMedia") && captured[2].contains("SCORE_DESC"));
     assert!(captured[3].contains("FindStudio"));
 }
+
+#[test]
+fn decode_media_details_batch_decodes_multiple_entries() {
+    let json = br#"{
+      "data": {
+        "Page": {
+          "media": [
+            {
+              "id": 154587,
+              "idMal": 52991,
+              "title": { "romaji": "Sousou no Frieren", "english": "Frieren", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg",
+              "description": "Journey",
+              "genres": ["Adventure", "Fantasy"],
+              "episodes": 28,
+              "duration": 24,
+              "season": "FALL",
+              "seasonYear": 2023,
+              "averageScore": 91,
+              "format": "TV",
+              "isAdult": false,
+              "studios": { "nodes": [{ "name": "Madhouse" }] },
+              "tags": [{ "name": "Magic" }],
+              "relations": { "edges": [] },
+              "characters": { "edges": [] }
+            },
+            {
+              "id": 21,
+              "idMal": 21,
+              "title": { "romaji": "ONE PIECE", "english": "One Piece", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "bannerImage": null,
+              "description": "Pirates",
+              "genres": ["Action", "Adventure"],
+              "episodes": null,
+              "duration": 24,
+              "season": "FALL",
+              "seasonYear": 1999,
+              "averageScore": 87,
+              "format": "TV",
+              "isAdult": false,
+              "studios": { "nodes": [{ "name": "Toei Animation" }] },
+              "tags": [],
+              "relations": { "edges": [] },
+              "characters": { "edges": [] }
+            }
+          ]
+        }
+      }
+    }"#;
+
+    let details = super::decode::decode_media_details_batch(json).unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].card.id.get(), 154587);
+    assert_eq!(details[0].card.title.as_str(), "Frieren");
+    assert_eq!(details[0].studios[0].as_str(), "Madhouse");
+    assert!(details[0].banner_url.is_some());
+    assert_eq!(details[1].card.id.get(), 21);
+    assert_eq!(details[1].card.title.as_str(), "One Piece");
+}

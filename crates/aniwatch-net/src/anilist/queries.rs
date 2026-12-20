@@ -155,6 +155,51 @@ query MediaDetail($id: Int!) {
 "#
 );
 
+pub(super) const MEDIA_DETAILS_BATCH_QUERY: &str = with_card_fragment!(
+    r#"
+query MediaDetailsBatch($idIn: [Int!], $perPage: Int!) {
+  Page(page: 1, perPage: $perPage) {
+    media(id_in: $idIn, type: ANIME) {
+      ...CardFields
+      bannerImage
+      description(asHtml: false)
+      studios(isMain: true) {
+        nodes { name }
+      }
+      tags { name rank }
+      duration
+      season
+      isAdult
+      relations {
+        edges {
+          relationType(version: 2)
+          node {
+            id
+            idMal
+            type
+            title { romaji english native }
+            coverImage { medium large extraLarge }
+          }
+        }
+      }
+      characters(sort: ROLE, perPage: 12) {
+        edges {
+          role
+          node {
+            name { full native }
+            image { medium }
+          }
+          voiceActors(language: JAPANESE, sort: RELEVANCE) {
+            name { full }
+          }
+        }
+      }
+    }
+  }
+}
+"#
+);
+
 pub(super) const FIND_STUDIO_QUERY: &str = r#"
 query FindStudio($search: String) {
   Page(page: 1, perPage: 10) {

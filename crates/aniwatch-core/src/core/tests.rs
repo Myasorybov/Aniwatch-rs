@@ -543,6 +543,7 @@ async fn prefetch_stream_warms_cache_silently_for_resolve_stream() {
             translation_id: SmolStr::new_static(ANILIBERTY_TRANSLATION_ID),
             episode: ep1,
             quality: VideoQuality::Q720,
+            resume_sec: 0,
         })
         .await
         .unwrap();
@@ -1935,4 +1936,366 @@ async fn studio_search_with_cyrillic_query_routes_through_shikimori() {
     let ani = ani_reqs.lock().unwrap();
     assert_eq!(ani.len(), 1);
     assert!(ani[0].contains("\"idMalIn\":[52991]"), "expected MAL resolution: {}", ani[0]);
+}
+
+#[tokio::test]
+async fn video_sources_persist_in_sqlite_swr_across_restarts() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("aniwatch.db");
+    let alib_hits = Arc::new(AtomicUsize::new(0));
+    let alib_body = r#"[
+      {
+        "id": 9612,
+        "alias": "sousou-no-frieren",
+        "name": { "main": "Фрирен", "english": "Frieren" },
+        "episodes": [
+          {
+            "ordinal": 1,
+            "name": "Серия 1",
+            "duration": 1440,
+            "hls_1080": "https://cache.libria.fun/videos/1/1080.m3u8"
+          }
+        ]
+      }
+    ]"#;
+    let alib_url = spawn_http_json_mock(alib_body, Arc::clone(&alib_hits)).await;
+    let kodik_url = spawn_http_json_mock(r#"{"results":[]}"#, Arc::new(AtomicUsize::new(0))).await;
+
+    let id = MediaId::try_from(154587u32).unwrap();
+    {
+        let mut cfg = CoreConfig::new(db_path.clone(), dir.path().join("blobs"));
+        cfg.aniliberty_base = Some(alib_url.clone().into_boxed_str());
+        cfg.kodik_search_base = Some(kodik_url.clone().into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+        handle.load_video_sources(id, None, "Frieren").await.unwrap();
+        assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+    }
+
+    // Reopen fresh CoreHandle on same SQLite DB: RAM cache is empty, must hit SQLite SWR with 0 new requests.
+    {
+        let mut cfg = CoreConfig::new(db_path, dir.path().join("blobs"));
+        cfg.aniliberty_base = Some(alib_url.into_boxed_str());
+        cfg.kodik_search_base = Some(kodik_url.into_boxed_str());
+        cfg.https_only = false;
+        let handle = CoreHandle::new(&cfg).unwrap();
+        let mut rx = handle.subscribe();
+        handle.load_video_sources(id, None, "Frieren").await.unwrap();
+        let ev = recv_event_timeout(&mut rx, Duration::from_millis(300)).await;
+        assert!(matches!(ev, Some(CoreEvent::VideoSourcesLoaded { media_id, translations, .. }) if media_id == id && !translations.is_empty()));
+        assert_eq!(alib_hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn load_detail_skips_network_refetch_while_fresh() {
+    let dir = tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let body = r#"{"data":{"Media":{"id":154587,"idMal":52991,"title":{"romaji":"Sousou no Frieren","english":"Frieren","native":null},"coverImage":{"medium":"https://s4.anilist.co/s.jpg","large":null,"extraLarge":null},"genres":["Fantasy"],"episodes":28,"seasonYear":2023,"averageScore":91,"format":"TV","bannerImage":null,"description":"Описание на русском","studios":{"nodes":[{"name":"Madhouse"}]},"tags":[],"duration":24,"season":"FALL","isAdult":false}}}"#;
+    let url = spawn_http_json_mock(body, Arc::clone(&hits)).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.anilist_endpoint = Some(url.into_boxed_str());
+    cfg.detail_ttl_secs = 3600;
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let id = MediaId::try_from(154587u32).unwrap();
+
+    let _ = handle.load_detail(id).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let _ = handle.load_detail(id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn prefetch_stream_warms_standby_hls_proxy_reused_by_start() {
+    let dir = tempdir().unwrap();
+    let alib_body = r#"[{"id":9612,"alias":"test","name":{"main":"Test"},"episodes":[{"ordinal":1,"name":"Ep1","duration":60,"hls_720":"https://cache.libria.fun/videos/1/720.m3u8"}]}]"#;
+    let alib_url = spawn_http_json_mock(alib_body, Arc::new(AtomicUsize::new(0))).await;
+    let kodik_url = spawn_http_json_mock(r#"{"results":[]}"#, Arc::new(AtomicUsize::new(0))).await;
+
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(alib_url.into_boxed_str());
+    cfg.kodik_search_base = Some(kodik_url.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let id = MediaId::try_from(42u32).unwrap();
+    let ep1 = EpisodeNumber::try_from(1u16).unwrap();
+
+    handle.load_video_sources(id, None, "Test").await.unwrap();
+    handle
+        .prefetch_stream(
+            id,
+            VideoSourceKind::Aniliberty,
+            ANILIBERTY_TRANSLATION_ID,
+            ep1,
+            VideoQuality::Q720,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let standby_url = {
+        let guard = handle.0.standby_hls.lock();
+        assert_eq!(guard.len(), 1);
+        guard[0].session.local_url().to_owned()
+    };
+
+    let safe_url =
+        SafeImageUrl::try_from("https://cache.libria.fun/videos/1/720.m3u8".to_owned()).unwrap();
+    let reused = handle
+        .start_hls_proxy_session(&safe_url, None, 0)
+        .expect("should reuse standby session");
+    assert_eq!(reused.local_url(), standby_url);
+    assert!(handle.0.standby_hls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn prefetch_spotlight_batches_anilist_details_into_single_request() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mock_body = r#"{
+      "data": {
+        "Page": {
+          "media": [
+            {
+              "id": 101,
+              "idMal": 1010,
+              "title": { "romaji": "Show A", "english": "Show A", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "bannerImage": null,
+              "description": "Desc A",
+              "genres": ["Action"],
+              "episodes": 12,
+              "duration": 24,
+              "season": "SPRING",
+              "seasonYear": 2024,
+              "averageScore": 85,
+              "format": "TV",
+              "isAdult": false,
+              "studios": { "nodes": [] },
+              "tags": [],
+              "relations": { "edges": [] },
+              "characters": { "edges": [] }
+            },
+            {
+              "id": 102,
+              "idMal": 1020,
+              "title": { "romaji": "Show B", "english": "Show B", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "bannerImage": null,
+              "description": "Desc B",
+              "genres": ["Fantasy"],
+              "episodes": 24,
+              "duration": 24,
+              "season": "FALL",
+              "seasonYear": 2024,
+              "averageScore": 88,
+              "format": "TV",
+              "isAdult": false,
+              "studios": { "nodes": [] },
+              "tags": [],
+              "relations": { "edges": [] },
+              "characters": { "edges": [] }
+            },
+            {
+              "id": 103,
+              "idMal": 1030,
+              "title": { "romaji": "Show C", "english": "Show C", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "bannerImage": null,
+              "description": "Desc C",
+              "genres": ["Drama"],
+              "episodes": 13,
+              "duration": 24,
+              "season": "WINTER",
+              "seasonYear": 2025,
+              "averageScore": 90,
+              "format": "TV",
+              "isAdult": false,
+              "studios": { "nodes": [] },
+              "tags": [],
+              "relations": { "edges": [] },
+              "characters": { "edges": [] }
+            }
+          ]
+        }
+      }
+    }"#;
+    let url = spawn_http_json_mock(mock_body, Arc::clone(&hits)).await;
+    let dir = std::env::temp_dir().join(format!(
+        "aniwatch-spotlight-batch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = CoreConfig::in_memory(dir.clone());
+    cfg.anilist_endpoint = Some(url.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let mut rx = handle.subscribe();
+
+    let ids = [
+        MediaId::try_from(101u32).unwrap(),
+        MediaId::try_from(102u32).unwrap(),
+        MediaId::try_from(103u32).unwrap(),
+    ];
+    handle.prefetch_spotlight(&ids).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    for id in ids {
+        assert!(handle.0.db.get_media_detail(id).unwrap().is_some());
+    }
+    let mut spotlight_events = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, CoreEvent::SpotlightLoaded(_)) {
+            spotlight_events += 1;
+        }
+    }
+    assert_eq!(spotlight_events, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn personal_recommendations_uses_swr_cache() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mock_body = r#"{
+      "data": {
+        "Page": {
+          "pageInfo": { "hasNextPage": false },
+          "media": [
+            {
+              "id": 9001,
+              "idMal": 90010,
+              "title": { "romaji": "Rec One", "english": "Rec One", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "genres": ["Fantasy"],
+              "episodes": 12,
+              "seasonYear": 2024,
+              "averageScore": 89,
+              "format": "TV"
+            }
+          ]
+        }
+      }
+    }"#;
+    let url = spawn_http_json_mock(mock_body, Arc::clone(&hits)).await;
+    let dir = std::env::temp_dir().join(format!(
+        "aniwatch-recs-swr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = CoreConfig::in_memory(dir.clone());
+    cfg.anilist_endpoint = Some(url.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let seed_id = MediaId::try_from(1u32).unwrap();
+    let seed_card = aniwatch_types::MediaCard {
+        id: seed_id,
+        mal_id: None,
+        title: SmolStr::new_static("Seed"),
+        thumb_url: None,
+        cover_url: None,
+        genres: Arc::from([SmolStr::new_static("Fantasy")]),
+        episodes: Some(12),
+        year: Some(2024),
+        score: None,
+        format: MediaFormat::Tv,
+        watch_status: None,
+    };
+    handle.0.db.upsert_media_card(&seed_card, 1000).unwrap();
+    handle
+        .0
+        .db
+        .upsert_collection(&CollectionEntry {
+            media_id: seed_id,
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 1,
+            score: None,
+            updated_at_ms: 1000,
+        })
+        .unwrap();
+
+    let first = handle.load_personal_recommendations().await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first.ids[0].get(), 9001);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let second = handle.load_personal_recommendations().await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second.ids[0].get(), 9001);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn search_uses_swr_cache_and_refreshes_watch_status() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mock_body = r#"{
+      "data": {
+        "Page": {
+          "pageInfo": { "hasNextPage": false },
+          "media": [
+            {
+              "id": 777,
+              "idMal": 7770,
+              "title": { "romaji": "Cache Test", "english": "Cache Test", "native": null },
+              "coverImage": { "medium": null, "large": null, "extraLarge": null },
+              "genres": ["Action"],
+              "episodes": 12,
+              "seasonYear": 2024,
+              "averageScore": 84,
+              "format": "TV"
+            }
+          ]
+        }
+      }
+    }"#;
+    let url = spawn_http_json_mock(mock_body, Arc::clone(&hits)).await;
+    let dir = std::env::temp_dir().join(format!(
+        "aniwatch-search-swr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = CoreConfig::in_memory(dir.clone());
+    cfg.anilist_endpoint = Some(url.into_boxed_str());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+
+    let filter = SearchFilter {
+        query: SmolStr::new_static("cache test"),
+        format: None,
+        season: None,
+        year: None,
+        genres: smallvec::SmallVec::new(),
+        studio: None,
+        page: 1,
+        sort: CatalogSort::Popularity,
+    };
+
+    let first = handle.search(filter.clone()).await.unwrap();
+    assert_eq!(first.cards.len(), 1);
+    assert_eq!(first.cards.watch_statuses[0], None);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    handle
+        .0
+        .db
+        .upsert_collection(&CollectionEntry {
+            media_id: MediaId::try_from(777u32).unwrap(),
+            mal_id: None,
+            status: WatchStatus::Watching,
+            progress: 2,
+            score: None,
+            updated_at_ms: 2000,
+        })
+        .unwrap();
+
+    let second = handle.search(filter).await.unwrap();
+    assert_eq!(second.cards.len(), 1);
+    assert_eq!(second.cards.watch_statuses[0], Some(WatchStatus::Watching));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

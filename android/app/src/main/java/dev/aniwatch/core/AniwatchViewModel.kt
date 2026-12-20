@@ -35,6 +35,7 @@ import uniffi.aniwatch_ffi.FfiDownloadedEpisode
 import uniffi.aniwatch_ffi.FfiEpisodeFlags
 import uniffi.aniwatch_ffi.FfiEpisodeRow
 import uniffi.aniwatch_ffi.FfiEvent
+import uniffi.aniwatch_ffi.FfiHlsProxySession
 import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
 import uniffi.aniwatch_ffi.FfiImageVariant
@@ -72,6 +73,7 @@ data class ActivePlayback(
     val episode: UShort,
     val title: String,
     val stream: FfiResolvedStream,
+    val proxyUrl: String? = null,
     val isOffline: Boolean = false,
     val localFilePath: String? = null,
     val translation: FfiTranslationOption? = null,
@@ -596,13 +598,22 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     private var activeDetailMalId: UInt? = null
     private var activeDetailTitle: String = ""
     private var pendingHistoryAutoplay: Triple<UInt, UShort, String>? = null
+    private var activeHlsProxy: FfiHlsProxySession? = null
+    private var lastPrefetchedNextEp: Pair<UInt, UShort>? = null
     private var lastNetworkSignature: NetworkSignature? = null
     private val connectivityManager =
         application.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val spotlightLoadedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<UInt>()
+    @Volatile
+    private var stage1WarmupStarted = false
+    @Volatile
+    private var airingRequested = false
     private val warmingImageKeys =
         java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<UInt, FfiImageVariant>>()
+    private val pendingImagePaths =
+        java.util.concurrent.ConcurrentHashMap<Pair<UInt, FfiImageVariant>, String>()
+    private var imageFlushJob: Job? = null
 
     init {
         lastNetworkSignature = currentNetworkSignature()
@@ -612,35 +623,31 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 val settings = repo.getSettings()
                 val collection = repo.listCollection()
                 val auth = repo.authStatus()
-                val stats = repo.blobStats()
-                val dsStats = repo.datasetStats()
                 val proxy = repo.getProxyConfig()
                 val downloads = repo.listDownloads()
                 val health = repo.netHealth()
-                val tags = runCatching { repo.getCollectionTags() }.getOrDefault(emptyList())
-                    .associate { it.mediaId to it.tags }
-                val insights = runCatching { repo.getLibraryInsights() }.getOrNull()
                 val pendingSync = runCatching { repo.getPendingSyncCount() }.getOrDefault(0u)
                 _uiState.update {
                     it.copy(
                         settings = settings,
                         collection = collection,
                         authStatus = auth,
-                        blobStats = stats,
-                        datasetStats = dsStats,
                         proxyConfig = proxy,
                         downloads = downloads,
                         netHealth = health,
-                        collectionTags = tags,
-                        libraryInsights = insights,
                         pendingSyncCount = pendingSync,
                     )
                 }
-                runCatching { repo.loadPersonalRecommendations() }
                 if (pendingSync > 0u) {
                     runCatching { repo.flushPendingSync() }
                 }
             }
+        }
+
+        // Fallback so secondary tabs and metadata still warm up if Home is slow/offline.
+        viewModelScope.launch {
+            delay(2000L)
+            triggerStage1Warmup()
         }
 
         viewModelScope.launch {
@@ -649,21 +656,22 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             repo.events {
                 viewModelScope.launch {
                     loadHome()
-                    loadAiringSchedule()
                     loadWatchHistory()
-                    if (_uiState.value.searchQuery.isEmpty() && !_uiState.value.searchLoading) {
-                        dispatchSearch(page = 1u)
-                    }
                 }
             }.collect { ev ->
+                if (ev is FfiEvent.ImageReady) {
+                    enqueueImagePathUpdate(ev.mediaId, ev.variant, ev.path)
+                    return@collect
+                }
                 _uiState.update { reduceUiState(it, ev) }
                 when (ev) {
                     is FfiEvent.HomeUpdated -> {
                         val state = _uiState.value
-                        state.spotlightIds.forEach { ensureSpotlightLoaded(it) }
+                        prefetchSpotlightBatch(state.spotlightIds)
                         if (state.homeFeedCards.isEmpty() && !state.homeFeedLoading) {
                             loadHomeFeedPage(1u)
                         }
+                        triggerStage1Warmup()
                     }
                     is FfiEvent.SpotlightLoaded -> {
                         warmDetailHeaderImages(ev.detail, FfiLoadPriority.PRELOAD)
@@ -692,6 +700,8 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                                 }
                                 playEpisode(ev.mediaId, pending.third, tr, ep, q, ev.episodes)
                             }
+                        } else if (ev.mediaId == _uiState.value.activeDetailId) {
+                            prefetchPrimaryEpisode(ev.mediaId, ev.translations, ev.episodes)
                         }
                     }
                     else -> {}
@@ -808,6 +818,8 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        runCatching { activeHlsProxy?.shutdown() }
+        activeHlsProxy = null
         networkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }
@@ -884,6 +896,46 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun enqueueImagePathUpdate(mediaId: UInt, variant: FfiImageVariant, path: String) {
+        val key = mediaId to variant
+        if (_uiState.value.imageVariantPaths[key] == path) {
+            return
+        }
+        pendingImagePaths[key] = path
+        if (imageFlushJob?.isActive != true) {
+            imageFlushJob = viewModelScope.launch {
+                delay(60L)
+                flushPendingImagePaths()
+            }
+        }
+    }
+
+    private fun flushPendingImagePaths() {
+        if (pendingImagePaths.isEmpty()) return
+        val batch = ArrayList<Pair<Pair<UInt, FfiImageVariant>, String>>(pendingImagePaths.size)
+        val iter = pendingImagePaths.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            batch.add(entry.key to entry.value)
+            iter.remove()
+        }
+        if (batch.isEmpty()) return
+        _uiState.update { state ->
+            var changed = false
+            val paths = LinkedHashMap(state.imageVariantPaths)
+            for ((key, path) in batch) {
+                if (paths[key] == path) continue
+                paths.remove(key)
+                paths[key] = path
+                changed = true
+            }
+            while (paths.size > 256) {
+                paths.remove(paths.keys.first())
+            }
+            if (changed) state.copy(imageVariantPaths = paths) else state
+        }
+    }
+
     private fun warmImageVariant(
         mediaId: UInt,
         variant: FfiImageVariant,
@@ -900,20 +952,64 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     repo.resolveImagePath(mediaId, variant, url, priority)
                 }.getOrNull()
                 if (path != null) {
-                    _uiState.update { state ->
-                        if (state.imageVariantPaths[key] == path) {
-                            state
-                        } else {
-                            val paths = LinkedHashMap(state.imageVariantPaths)
-                            paths[key] = path
-                            if (paths.size > 256) paths.remove(paths.keys.first())
-                            state.copy(imageVariantPaths = paths)
-                        }
-                    }
+                    enqueueImagePathUpdate(mediaId, variant, path)
                 }
             } finally {
                 warmingImageKeys.remove(key)
             }
+        }
+    }
+
+    private fun triggerStage1Warmup() {
+        if (stage1WarmupStarted) return
+        stage1WarmupStarted = true
+        ensureCatalogLoaded()
+        ensureAiringLoaded()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val stats = repo.blobStats()
+                val dsStats = repo.datasetStats()
+                val tags = runCatching { repo.getCollectionTags() }.getOrDefault(emptyList())
+                    .associate { it.mediaId to it.tags }
+                val insights = runCatching { repo.getLibraryInsights() }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        blobStats = stats,
+                        datasetStats = dsStats,
+                        collectionTags = tags,
+                        libraryInsights = insights,
+                    )
+                }
+                runCatching { repo.loadPersonalRecommendations() }
+            }
+        }
+    }
+
+    fun ensureCatalogLoaded() {
+        val state = _uiState.value
+        val hasCards = state.searchResults?.cards?.isNotEmpty() == true
+        if (!hasCards && state.searchQuery.isEmpty() && !state.searchLoading) {
+            dispatchSearch(page = 1u)
+        }
+    }
+
+    fun ensureAiringLoaded() {
+        val state = _uiState.value
+        if (!airingRequested && state.airing.isEmpty() && !state.airingLoading) {
+            loadAiringSchedule()
+        }
+    }
+
+    private fun prefetchSpotlightBatch(mediaIds: List<UInt>) {
+        if (mediaIds.isEmpty()) return
+        val existing = _uiState.value.spotlightDetails
+        val missing = mediaIds.filter { id ->
+            !existing.containsKey(id) && spotlightLoadedIds.add(id)
+        }
+        if (missing.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.prefetchSpotlight(missing) }
+                .onFailure { spotlightLoadedIds.removeAll(missing.toSet()) }
         }
     }
 
@@ -939,6 +1035,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadAiringSchedule() {
+        airingRequested = true
         _uiState.update { it.copy(airingLoading = true) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { repo.loadAiringSchedule() }
@@ -1117,6 +1214,17 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             val pref = runCatching { repo.getMediaTranslationPref(mediaId) }.getOrNull()
             _uiState.update { it.copy(selectedTranslationPref = pref) }
 
+            // Start video sources immediately in parallel with detail when we already have MAL ID or title.
+            val canStartSourcesEarly = malId != null || title.isNotBlank()
+            val earlySourcesJob = if (canStartSourcesEarly) {
+                launch {
+                    runCatching { repo.loadVideoSources(mediaId, malId, title) }
+                        .onFailure { _uiState.update { it.copy(sourcesLoading = false) } }
+                }
+            } else {
+                null
+            }
+
             val detail = runCatching { repo.loadDetail(mediaId) }
                 .onFailure { err ->
                     _uiState.update { it.copy(detailLoading = false, errorMessage = err.message) }
@@ -1126,10 +1234,15 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             val effectiveMal = detail?.card?.malId ?: malId
             val effectiveTitle = detail?.card?.title ?: title
 
-            launch {
+            val sourcesJob = earlySourcesJob ?: launch {
                 runCatching { repo.loadVideoSources(mediaId, effectiveMal, effectiveTitle) }
                     .onFailure { _uiState.update { it.copy(sourcesLoading = false) } }
             }
+            launch {
+                runCatching { repo.loadEpisodeFlags(mediaId, effectiveMal) }
+            }
+            // Wait for video sources before loading comments so comments never compete with video loading.
+            sourcesJob.join()
             launch {
                 val desc = _uiState.value.commentsDesc
                 runCatching { repo.loadComments(mediaId, effectiveMal, 1u, desc) }
@@ -1138,14 +1251,6 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                             it.copy(commentsLoading = false, commentsError = err.message)
                         }
                     }
-            }
-            if (effectiveMal != null) {
-                launch {
-                    runCatching { repo.loadThemes(mediaId, effectiveMal) }
-                }
-            }
-            launch {
-                runCatching { repo.loadEpisodeFlags(mediaId, effectiveMal) }
             }
         }
     }
@@ -1422,6 +1527,50 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun prefetchPrimaryEpisode(
+        mediaId: UInt,
+        translations: List<FfiTranslationOption>,
+        episodes: List<FfiEpisodeRow>,
+    ) {
+        if (translations.isEmpty() || episodes.isEmpty()) return
+        val state = _uiState.value
+        val pref = state.selectedTranslationPref
+        val tr = pref?.let { p ->
+            translations.firstOrNull { it.kind == p.source && it.id == p.translationId }
+        } ?: translations.firstOrNull() ?: return
+        val targetEp = episodes.firstOrNull { it.positionSec > 0u && !it.watched }
+            ?: episodes.firstOrNull { !it.watched }
+            ?: episodes.firstOrNull()
+            ?: return
+        val quality = when (state.settings.preferredQuality) {
+            480.toUShort() -> FfiVideoQuality.Q480
+            720.toUShort() -> FfiVideoQuality.Q720
+            else -> FfiVideoQuality.Q1080
+        }
+        val resumeSec = if (targetEp.watched) 0u else targetEp.positionSec
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.prefetchStream(mediaId, tr.kind, tr.id, targetEp.number, quality, resumeSec)
+            }
+        }
+    }
+
+    fun prefetchNextEpisode() {
+        val pb = _uiState.value.activePlayback ?: return
+        val tr = pb.translation ?: return
+        if (pb.episodes.isEmpty()) return
+        val curIdx = pb.episodes.indexOfFirst { it.number == pb.episode }
+        val nextEp = if (curIdx >= 0 && curIdx + 1 < pb.episodes.size) pb.episodes[curIdx + 1] else return
+        val key = pb.mediaId to nextEp.number
+        if (lastPrefetchedNextEp == key) return
+        lastPrefetchedNextEp = key
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.prefetchStream(pb.mediaId, tr.kind, tr.id, nextEp.number, pb.quality, 0u)
+            }
+        }
+    }
+
     fun playEpisode(
         mediaId: UInt,
         title: String,
@@ -1430,9 +1579,12 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         quality: FfiVideoQuality,
         episodes: List<FfiEpisodeRow> = _uiState.value.episodes,
     ) {
+        lastPrefetchedNextEp = null
         viewModelScope.launch(Dispatchers.IO) {
             val completed = runCatching { repo.getCompletedDownload(mediaId, episode.number) }.getOrNull()
             if (completed != null) {
+                runCatching { activeHlsProxy?.shutdown() }
+                activeHlsProxy = null
                 val stream = FfiResolvedStream(
                     url = completed.filePath,
                     quality = completed.quality,
@@ -1447,6 +1599,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                             episode = episode.number,
                             title = "$title — Серия ${episode.number}",
                             stream = stream,
+                            proxyUrl = null,
                             isOffline = true,
                             localFilePath = completed.filePath,
                             translation = translation,
@@ -1473,6 +1626,12 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                     episode = episode.number,
                     quality = quality,
                 )
+                val initialPosSec = if (episode.watched) 0u else episode.positionSec
+                val proxy = runCatching {
+                    repo.startHlsProxySession(stream.url, stream.referer, initialPosSec)
+                }.getOrNull()
+                runCatching { activeHlsProxy?.shutdown() }
+                activeHlsProxy = proxy
                 val activeDetail = _uiState.value.selectedDetail?.takeIf { it.card.id == mediaId }
                 _uiState.update {
                     it.copy(
@@ -1481,13 +1640,14 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                             episode = episode.number,
                             title = "$title — Серия ${episode.number}",
                             stream = stream,
+                            proxyUrl = proxy?.localUrl(),
                             isOffline = false,
                             translation = translation,
                             quality = quality,
                             episodes = episodes,
                             openingStartSec = episode.openingStartSec,
                             openingEndSec = episode.openingEndSec,
-                            initialPositionSec = if (episode.watched) 0u else episode.positionSec,
+                            initialPositionSec = initialPosSec,
                             related = activeDetail?.related.orEmpty(),
                         ),
                         playbackMinimized = false,
@@ -1500,6 +1660,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun playOfflineDownload(dl: FfiDownloadedEpisode) {
+        runCatching { activeHlsProxy?.shutdown() }
+        activeHlsProxy = null
+        lastPrefetchedNextEp = null
         val baseTitle = if (_uiState.value.settings.preferRussianTitles && !dl.russianTitle.isNullOrBlank()) {
             dl.russianTitle ?: dl.mediaTitle
         } else {
@@ -1543,6 +1706,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun playThemeUrl(mediaId: UInt, title: String, url: String) {
+        runCatching { activeHlsProxy?.shutdown() }
+        activeHlsProxy = null
+        lastPrefetchedNextEp = null
         _uiState.update {
             it.copy(
                 activePlayback = ActivePlayback(
@@ -1563,6 +1729,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
 
     fun minimizePlayback() {
         _uiState.update { it.copy(playbackMinimized = true) }
+        loadWatchHistory()
     }
 
     fun expandPlayback() {
@@ -1617,12 +1784,13 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { repo.saveWatchPosition(mediaId, episode, positionSec, durationSec) }
-            runCatching { repo.loadWatchHistory() }
-                .onSuccess { entries -> _uiState.update { it.copy(watchHistory = entries) } }
         }
     }
 
     fun closePlayback() {
+        runCatching { activeHlsProxy?.shutdown() }
+        activeHlsProxy = null
+        lastPrefetchedNextEp = null
         _uiState.update {
             it.copy(
                 activePlayback = null,
@@ -1630,6 +1798,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 playbackHud = PlaybackProgressHud(),
             )
         }
+        loadWatchHistory()
     }
 
     fun downloadEpisode(
@@ -1736,6 +1905,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { repo.clearCache() }
                 .onSuccess { stats ->
+                    pendingImagePaths.clear()
                     _uiState.update {
                         it.copy(
                             blobStats = stats,

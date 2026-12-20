@@ -5,7 +5,7 @@ use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::{SafeImageUrl, SkipSegment};
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +19,7 @@ pub const ANILIBERTY_TRANSLATION_ID: &str = "aniliberty";
 
 const MAX_ANILIBERTY_JSON_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnilibertyRelease {
     pub id: u64,
     pub alias: SmolStr,

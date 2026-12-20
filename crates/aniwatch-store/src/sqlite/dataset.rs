@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use aniwatch_types::{AiringTable, MalId, MediaCardTable, MediaId, RelatedMedia};
 use rusqlite::{params, OptionalExtension};
@@ -7,6 +8,11 @@ use smol_str::SmolStr;
 use crate::error::StoreError;
 
 use super::{prepare_id_query, SqliteStore, ID_BATCH_SIZE};
+
+pub(super) struct NormalizedRuTitle {
+    pub(super) media_id: MediaId,
+    pub(super) norm_title: Box<str>,
+}
 
 /// Summary counts and build timestamp for the locally indexed `animori-data` tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,7 +65,7 @@ fn contains_phrase_at_word_boundary(haystack: &str, needle: &str) -> bool {
 impl SqliteStore {
     /// Looks up a MAL ID for an AniList `MediaId` from the indexed `dataset_mal_map`.
     pub fn lookup_mal_id(&self, anilist_id: MediaId) -> Result<Option<MalId>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT mal_id FROM dataset_mal_map WHERE anilist_id = ?1")?;
         let raw: Option<i64> = stmt
@@ -70,7 +76,7 @@ impl SqliteStore {
 
     /// Looks up the AniList `MediaId` corresponding to a MAL ID using the `dataset_mal_map` reverse index.
     pub fn lookup_anilist_by_mal(&self, mal_id: MalId) -> Result<Option<MediaId>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT anilist_id FROM dataset_mal_map WHERE mal_id = ?1 LIMIT 1",
         )?;
@@ -82,7 +88,7 @@ impl SqliteStore {
 
     /// Looks up a Russian title by `MalId` from `dataset_titles`.
     pub fn lookup_russian_title(&self, mal_id: MalId) -> Result<Option<SmolStr>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT ru_title FROM dataset_titles WHERE mal_id = ?1")?;
         let raw: Option<String> = stmt
@@ -96,7 +102,7 @@ impl SqliteStore {
         &self,
         anilist_id: MediaId,
     ) -> Result<Option<SmolStr>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT dt.ru_title
              FROM dataset_mal_map dm
@@ -151,12 +157,13 @@ impl SqliteStore {
             }
         }
         tx.commit()?;
+        *self.ru_search_index.write() = None;
         Ok(())
     }
 
     /// Reads a metadata value from `dataset_meta`.
     pub fn get_dataset_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached("SELECT value FROM dataset_meta WHERE key = ?1")?;
         stmt.query_row(params![key], |r| r.get(0))
             .optional()
@@ -165,7 +172,7 @@ impl SqliteStore {
 
     /// Returns row counts and `built_at` metadata for the locally indexed `animori-data` tables.
     pub fn dataset_stats(&self) -> Result<DatasetStats, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let titles_raw: i64 =
             conn.query_row("SELECT COUNT(*) FROM dataset_titles", [], |r| r.get(0))?;
         let pairs_raw: i64 =
@@ -190,7 +197,7 @@ impl SqliteStore {
         if mal_ids.is_empty() {
             return Ok(out);
         }
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         for chunk in mal_ids.chunks(ID_BATCH_SIZE) {
             let mut stmt = prepare_id_query(
                 &conn,
@@ -227,7 +234,7 @@ impl SqliteStore {
             }
         }
 
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         if !missing_anilist.is_empty() {
             let mut resolved_mal: HashMap<u32, MalId> = HashMap::with_capacity(missing_anilist.len());
             for chunk in missing_anilist.chunks(ID_BATCH_SIZE) {
@@ -311,7 +318,7 @@ impl SqliteStore {
             }
         }
 
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         if !missing_anilist.is_empty() {
             let mut resolved_mal: HashMap<u32, MalId> =
                 HashMap::with_capacity(missing_anilist.len());
@@ -398,7 +405,7 @@ impl SqliteStore {
             return Ok(());
         }
 
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut ru_by_ani: HashMap<u32, SmolStr> = HashMap::with_capacity(needed_ids.len());
         for chunk in needed_ids.chunks(ID_BATCH_SIZE) {
             let mut stmt = prepare_id_query(
@@ -430,8 +437,52 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn load_or_build_ru_search_index(&self) -> Result<Arc<[NormalizedRuTitle]>, StoreError> {
+        if let Some(cached) = self.ru_search_index.read().as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+
+        let built: Arc<[NormalizedRuTitle]> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare_cached(
+                "SELECT dm.anilist_id, dt.ru_title
+                 FROM dataset_titles dt
+                 JOIN dataset_mal_map dm ON dm.mal_id = dt.mal_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut norm_title = String::with_capacity(128);
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next()? {
+                let ani_raw: i64 = row.get(0)?;
+                let ru_title = row.get_ref(1)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let Ok(media_id) = MediaId::try_from(ani_raw) else {
+                    continue;
+                };
+                normalize_search_text_into(ru_title, &mut norm_title);
+                if norm_title.is_empty() {
+                    continue;
+                }
+                entries.push(NormalizedRuTitle {
+                    media_id,
+                    norm_title: norm_title.clone().into_boxed_str(),
+                });
+            }
+            entries.into()
+        };
+
+        let mut guard = self.ru_search_index.write();
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
     /// Searches locally indexed Russian titles (Unicode case-insensitive, `ё`→`е`,
-    /// punctuation-stripped) and returns ranked AniList `MediaId` matches.
+    /// punctuation-stripped) using a cached in-memory normalized index and returns ranked AniList `MediaId` matches.
     pub fn search_russian_titles(
         &self,
         query: &str,
@@ -441,12 +492,9 @@ impl SqliteStore {
         normalize_search_text_into(query, &mut norm_query);
         let tokens: Vec<&str> = norm_query.split(' ').filter(|s| !s.is_empty()).collect();
 
-        let conn = self.conn.lock();
+        let index = self.load_or_build_ru_search_index()?;
+        let dataset_non_empty = !index.is_empty();
         if tokens.is_empty() || max_results == 0 {
-            let mut stmt = conn.prepare_cached(
-                "SELECT 1 FROM dataset_titles dt JOIN dataset_mal_map dm ON dm.mal_id = dt.mal_id LIMIT 1",
-            )?;
-            let dataset_non_empty = stmt.query([])?.next()?.is_some();
             return Ok(RussianTitleMatches {
                 media_ids: Vec::new(),
                 exact_ids: Vec::new(),
@@ -455,38 +503,14 @@ impl SqliteStore {
             });
         }
 
-        let mut stmt = conn.prepare_cached(
-            "SELECT dm.anilist_id, dt.ru_title
-             FROM dataset_titles dt
-             JOIN dataset_mal_map dm ON dm.mal_id = dt.mal_id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut norm_title = String::with_capacity(128);
         let mut matched: Vec<(u8, u16, MediaId)> = Vec::new();
-        let mut dataset_non_empty = false;
-
-        while let Some(row) = rows.next()? {
-            dataset_non_empty = true;
-            let ani_raw: i64 = row.get(0)?;
-            let ru_title = row.get_ref(1)?.as_str().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            let Ok(media_id) = MediaId::try_from(ani_raw) else {
-                continue;
-            };
-            normalize_search_text_into(ru_title, &mut norm_title);
-            if norm_title.is_empty() {
-                continue;
-            }
+        for entry in index.iter() {
+            let norm_title = entry.norm_title.as_ref();
             let rank = if norm_title == norm_query {
                 Some(0u8)
             } else if norm_title.starts_with(&norm_query) {
                 Some(1u8)
-            } else if contains_phrase_at_word_boundary(&norm_title, &norm_query) {
+            } else if contains_phrase_at_word_boundary(norm_title, &norm_query) {
                 Some(2u8)
             } else if tokens
                 .iter()
@@ -500,7 +524,7 @@ impl SqliteStore {
             };
             if let Some(rank) = rank {
                 let len_key = u16::try_from(norm_title.len()).unwrap_or(u16::MAX);
-                matched.push((rank, len_key, media_id));
+                matched.push((rank, len_key, entry.media_id));
             }
         }
 
@@ -524,5 +548,44 @@ impl SqliteStore {
             total_matches,
             dataset_non_empty,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ru_search_index_caches_and_invalidates_on_bulk_replace() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .bulk_replace_dataset(
+                &[(100, "Провожающая в последний путь Фрирен")],
+                &[(100, 154587)],
+                "2026-01-01",
+                None,
+            )
+            .unwrap();
+
+        let hit1 = store.search_russian_titles("фрирен", 10).unwrap();
+        assert_eq!(hit1.media_ids, vec![MediaId::try_from(154587u32).unwrap()]);
+        assert!(store.ru_search_index.read().is_some());
+
+        store
+            .bulk_replace_dataset(
+                &[(200, "Евангелион нового поколения")],
+                &[(200, 30)],
+                "2026-01-02",
+                None,
+            )
+            .unwrap();
+        assert!(store.ru_search_index.read().is_none());
+
+        let old = store.search_russian_titles("фрирен", 10).unwrap();
+        assert!(old.media_ids.is_empty());
+        assert!(old.dataset_non_empty);
+
+        let hit2 = store.search_russian_titles("евангелион", 10).unwrap();
+        assert_eq!(hit2.media_ids, vec![MediaId::try_from(30u32).unwrap()]);
     }
 }

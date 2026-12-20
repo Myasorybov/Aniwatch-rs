@@ -166,8 +166,12 @@ pub enum PlayerState {
     Error(SmolStr),
 }
 
-#[derive(Debug, Clone)]
 pub enum PlayerIpcCmd {
+    #[cfg(feature = "embedded-mpv")]
+    LoadMedia {
+        req: Box<MpvLaunchRequest>,
+        hls_session: Option<aniwatch_core::HlsProxySession>,
+    },
     TogglePause,
     SeekTo(u32),
     SeekRelative(i32),
@@ -238,6 +242,7 @@ pub struct MpvController {
     waker: Arc<PlMutex<Option<Waker>>>,
     ipc_tx: Option<mpsc::UnboundedSender<PlayerIpcCmd>>,
     active_cancel: Option<CancellationToken>,
+    embedded_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for MpvController {
@@ -259,6 +264,7 @@ impl MpvController {
             waker: Arc::new(PlMutex::new(None)),
             ipc_tx: None,
             active_cancel: None,
+            embedded_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -296,6 +302,8 @@ impl MpvController {
     }
 
     pub fn stop(&mut self) {
+        self.embedded_alive
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(cancel) = self.active_cancel.take() {
             cancel.cancel();
         }
@@ -394,9 +402,47 @@ impl MpvController {
     }
 
     /// Launches the in-app embedded `libmpv` player (or external IPC if `embedded-mpv` is off).
+    /// Reuses an existing live `libmpv` + EGL session when switching episodes, qualities, or translations.
     pub fn launch(&mut self, runtime: &Runtime, req: MpvLaunchRequest, core: CoreHandle) {
         #[cfg(feature = "embedded-mpv")]
         {
+            let hls_session = match &req.source {
+                MediaSource::Remote(url) => {
+                    let _rt_guard = runtime.enter();
+                    core.start_hls_proxy_session(url, req.referer.as_deref(), req.resume_sec)
+                }
+                MediaSource::LocalFile(_) => None,
+            };
+
+            let (req, hls_session) = if self
+                .embedded_alive
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                if let Some(tx) = &self.ipc_tx {
+                    match tx.send(PlayerIpcCmd::LoadMedia {
+                        req: Box::new(req),
+                        hls_session,
+                    }) {
+                        Ok(()) => {
+                            self.tracks.lock().clear();
+                            self.state_tx.send_replace(PlayerState::Launching);
+                            if let Some(w) = self.waker.lock().as_ref() {
+                                w.wake();
+                            }
+                            return;
+                        }
+                        Err(err) => match err.0 {
+                            PlayerIpcCmd::LoadMedia { req, hls_session } => (*req, hls_session),
+                            _ => unreachable!(),
+                        },
+                    }
+                } else {
+                    (req, hls_session)
+                }
+            } else {
+                (req, hls_session)
+            };
+
             if let Some(cancel) = self.active_cancel.take() {
                 cancel.cancel();
             }
@@ -406,31 +452,26 @@ impl MpvController {
             self.active_cancel = Some(cancel.clone());
             let (ipc_tx, ipc_rx) = mpsc::unbounded_channel();
             self.ipc_tx = Some(ipc_tx);
+            self.embedded_alive
+                .store(true, std::sync::atomic::Ordering::Release);
             self.state_tx.send_replace(PlayerState::Launching);
             if let Some(w) = self.waker.lock().as_ref() {
                 w.wake();
             }
-
-            let hls_session = match &req.source {
-                MediaSource::Remote(url) => {
-                    let _rt_guard = runtime.enter();
-                    core.start_hls_proxy_session(url, req.referer.as_deref(), req.resume_sec)
-                }
-                MediaSource::LocalFile(_) => None,
-            };
 
             let state_tx = self.state_tx.clone();
             let frame_slot = Arc::clone(&self.latest_frame);
             let frame_pool = Arc::clone(&self.frame_pool);
             let tracks_slot = Arc::clone(&self.tracks);
             let waker = Arc::clone(&self.waker);
+            let alive = Arc::clone(&self.embedded_alive);
             let rt_handle = runtime.handle().clone();
             let _ = std::thread::Builder::new()
                 .name("aniwatch-mpv-ctrl".to_owned())
                 .spawn(move || {
                     let _rt_guard = rt_handle.enter();
                     embedded::run_embedded_session(
-                        &req,
+                        req,
                         &core,
                         hls_session,
                         &state_tx,
@@ -440,6 +481,7 @@ impl MpvController {
                         &waker,
                         ipc_rx,
                         &cancel,
+                        alive,
                     );
                 });
         }

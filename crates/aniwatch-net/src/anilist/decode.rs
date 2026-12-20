@@ -377,6 +377,31 @@ pub fn decode_media_detail(json_bytes: &[u8]) -> Result<MediaDetail, NetError> {
         .media
         .ok_or_else(|| NetError::GraphQl(SmolStr::new_static("media not found")))?;
 
+    convert_media_detail(raw)
+}
+
+/// Decodes a batched `MediaDetailsBatch` GraphQL JSON response into [`MediaDetail`] entries.
+pub fn decode_media_details_batch(json_bytes: &[u8]) -> Result<Vec<MediaDetail>, NetError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct BatchDetailData<'a> {
+        #[serde(borrow)]
+        page: RawMediaPage<'a>,
+    }
+
+    let env: GqlEnvelope<'_, BatchDetailData<'_>> = sonic_rs::from_slice(json_bytes)?;
+    let data = check_gql_data(env)?;
+    let mut details = Vec::with_capacity(data.page.media.len());
+    for raw in data.page.media {
+        if let Ok(detail) = convert_media_detail(raw) {
+            details.push(detail);
+        }
+    }
+    Ok(details)
+}
+
+fn convert_media_detail(raw: RawMedia<'_>) -> Result<MediaDetail, NetError> {
+
     let card = convert_card(&raw)
         .ok_or_else(|| NetError::GraphQl(SmolStr::new_static("invalid media id")))?;
     let native_title = raw

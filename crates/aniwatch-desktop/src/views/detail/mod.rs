@@ -226,6 +226,22 @@ impl DetailView {
         if let Ok(Some(cached)) = bridge.core().get_cached_detail(id) {
             warm_detail_header_textures(&cached, LoadPriority::Visible, cache, bridge);
             self.apply_detail(cached, bridge);
+        } else if let Ok(Some(card)) = bridge.core().get_cached_card(id) {
+            // Start video source & episode flag resolution in parallel with LoadDetail.
+            self.sources_dispatched_for = Some(id);
+            self.sources_loading = true;
+            bridge.dispatch(CoreCommand::LoadVideoSources {
+                media_id: id,
+                mal_id: card.mal_id,
+                title: card.title,
+            });
+            if card.mal_id.is_some() {
+                self.flags_dispatched_for = Some(id);
+                bridge.dispatch(CoreCommand::LoadEpisodeFlags {
+                    media_id: id,
+                    mal_id: card.mal_id,
+                });
+            }
         }
         self.detail_loading = self.detail.is_none();
 
@@ -252,24 +268,8 @@ impl DetailView {
             });
         }
 
-        if self.comments_dispatched_for != Some(media_id) {
-            self.comments_dispatched_for = Some(media_id);
-            self.comments_loading = true;
-            self.comments_error = None;
-            bridge.dispatch(CoreCommand::LoadComments {
-                media_id,
-                mal_id: detail.card.mal_id,
-                page: 1,
-                desc: self.comments_desc,
-            });
-        }
-
-        if let Some(mal_id) = detail.card.mal_id {
-            if self.themes_dispatched_for != Some(media_id) {
-                self.themes_dispatched_for = Some(media_id);
-                bridge.dispatch(CoreCommand::LoadThemes { media_id, mal_id });
-            }
-        }
+        // Core `publish_detail` already triggers `load_themes` (coalesced by `themes_flight`).
+        // Comments load lazily after video sources arrive (or when scrolled into view).
         if self.flags_dispatched_for != Some(media_id) {
             self.flags_dispatched_for = Some(media_id);
             bridge.dispatch(CoreCommand::LoadEpisodeFlags {
@@ -279,6 +279,25 @@ impl DetailView {
         }
 
         self.detail = Some(detail);
+    }
+
+    pub(super) fn ensure_comments_loaded(&mut self, bridge: &CoreBridge) {
+        let Some(ref detail) = self.detail else {
+            return;
+        };
+        let media_id = detail.card.id;
+        if self.comments_dispatched_for == Some(media_id) {
+            return;
+        }
+        self.comments_dispatched_for = Some(media_id);
+        self.comments_loading = true;
+        self.comments_error = None;
+        bridge.dispatch(CoreCommand::LoadComments {
+            media_id,
+            mal_id: detail.card.mal_id,
+            page: 1,
+            desc: self.comments_desc,
+        });
     }
 
     pub fn apply_episode_flags(&mut self, media_id: MediaId, flags: &[EpisodeFlags]) {
@@ -515,11 +534,12 @@ impl DetailView {
         }
 
         self.prefetch_primary_episode(bridge);
+        self.ensure_comments_loaded(bridge);
     }
 
-    /// Speculatively pre-resolves the stream URL (e.g. Kodik HTML + `/ftor`) for the most
-    /// likely episode to be played next (in-progress -> first unwatched -> first episode)
-    /// so clicking Play skips stream resolution latency.
+    /// Speculatively pre-resolves the stream URL (e.g. Kodik HTML + `/ftor`) and warms a
+    /// standby `HlsProxySession` for the most likely episode to be played next so clicking
+    /// Play skips stream resolution and initial playlist/segment latency.
     pub(super) fn prefetch_primary_episode(&self, bridge: &CoreBridge) {
         let Some(media_id) = self.loading_id else {
             return;
@@ -534,6 +554,17 @@ impl DetailView {
         let target_ep = self.primary_watch_target().map(|t| t.episode);
 
         if let Some(ep_num) = target_ep {
+            let resume_sec = self
+                .episodes
+                .find_by_number(ep_num)
+                .and_then(|idx| {
+                    if self.episodes.watched.get(idx).copied().unwrap_or(false) {
+                        Some(0)
+                    } else {
+                        self.episodes.position_sec.get(idx).copied()
+                    }
+                })
+                .unwrap_or(0);
             if let Ok(episode) = EpisodeNumber::try_from(ep_num) {
                 bridge.dispatch(CoreCommand::PrefetchStream {
                     media_id,
@@ -541,6 +572,7 @@ impl DetailView {
                     translation_id: tr_id.clone(),
                     episode,
                     quality: self.selected_quality,
+                    resume_sec,
                 });
             }
         }

@@ -270,6 +270,8 @@ async fn run_ipc_loop<S>(
                         let msg = format!("{{\"command\":[\"set_property\",\"af\",\"{val}\"]}}\n");
                         let _ = writer.write_all(msg.as_bytes()).await;
                     }
+                    #[cfg(feature = "embedded-mpv")]
+                    PlayerIpcCmd::LoadMedia { .. } => {}
                 }
             }
             status = child.wait() => {

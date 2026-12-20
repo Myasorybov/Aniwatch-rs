@@ -168,7 +168,7 @@ fn decode_app_settings(blob: &[u8]) -> postcard::Result<AppSettings> {
 impl SqliteStore {
     /// Non-generic raw read from `settings_kv`.
     pub fn get_setting_raw(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT value_blob FROM settings_kv WHERE key = ?1")?;
         stmt.query_row(params![key], |r| r.get(0))
@@ -334,7 +334,7 @@ impl SqliteStore {
 
     /// Reads persisted rate-limit backoff `(pause_until_ms, fail_streak)` for a source.
     pub fn get_rate_limit(&self, source: &str) -> Result<Option<(u64, u32)>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT pause_until_ms, fail_streak FROM rate_limit_state WHERE source = ?1",
         )?;

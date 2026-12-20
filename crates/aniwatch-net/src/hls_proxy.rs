@@ -20,9 +20,9 @@ use crate::error::NetError;
 
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SESSION_CACHE_BYTES: usize = 24 * 1024 * 1024;
-const MAX_SESSIONS: usize = 4;
-const LOOKAHEAD_SEGMENTS: usize = 2;
+const MAX_SESSION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SESSIONS: usize = 6;
+const LOOKAHEAD_SEGMENTS: usize = 3;
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_MAX_RETRIES: usize = 2;
@@ -326,6 +326,41 @@ impl SegmentSlot {
     }
 }
 
+fn warm_initial_segments(
+    session: &Arc<SessionState>,
+    media_pid: usize,
+    media_pl: &CachedPlaylist,
+) {
+    if session.cancel.is_cancelled() || media_pl.has_byterange || media_pl.segment_urls.is_empty() {
+        return;
+    }
+
+    // Warm up init/key resources (tiny, needed before seg 0 can decode).
+    for &rid in &media_pl.init_resource_ids {
+        let _ = ensure_resource_fetch(session, rid);
+    }
+
+    // Always start seg[0] so FFmpeg's avformat_find_stream_info() gets bytes in <1ms.
+    // When resume_sec > 0, start seg[resume_idx] and seg[resume_idx + 1] immediately in parallel.
+    // Otherwise start seg[1] in prefetch mode to hide first segment boundary TTFB.
+    let resume_idx = if session.resume_sec > 0 {
+        let idx = resume_segment_index(&media_pl.segment_durations, session.resume_sec);
+        (idx > 0).then_some(idx)
+    } else {
+        None
+    };
+    let _ = ensure_segment_fetch(session, media_pid, 0, false);
+    if let Some(target_idx) = resume_idx {
+        let _ = ensure_segment_fetch(session, media_pid, target_idx, false);
+        let next_idx = target_idx.saturating_add(1);
+        if next_idx < media_pl.segment_urls.len() {
+            let _ = ensure_segment_fetch(session, media_pid, next_idx, true);
+        }
+    } else if media_pl.segment_urls.len() > 1 {
+        let _ = ensure_segment_fetch(session, media_pid, 1, true);
+    }
+}
+
 async fn warmup_session(session: Arc<SessionState>) {
     let Ok(root) = fetch_or_get_playlist(&session, 0).await else {
         return;
@@ -346,28 +381,7 @@ async fn warmup_session(session: Arc<SessionState>) {
         (0, root)
     };
 
-    if session.cancel.is_cancelled() || media_pl.has_byterange || media_pl.segment_urls.is_empty() {
-        return;
-    }
-
-    // Warm up init/key resources (tiny, needed before seg 0 can decode).
-    for &rid in &media_pl.init_resource_ids {
-        ensure_resource_fetch(&session, rid);
-    }
-
-    // Always start seg[0] so FFmpeg's avformat_find_stream_info() gets bytes in <1ms.
-    // When resume_sec > 0, start seg[resume_idx] immediately in parallel over the same HTTP/2
-    // connection so the resume seek target is already warm the instant mpv finishes probing seg[0].
-    let resume_idx = if session.resume_sec > 0 {
-        let idx = resume_segment_index(&media_pl.segment_durations, session.resume_sec);
-        (idx > 0).then_some(idx)
-    } else {
-        None
-    };
-    ensure_segment_fetch(&session, media_pid, 0, false);
-    if let Some(target_idx) = resume_idx {
-        ensure_segment_fetch(&session, media_pid, target_idx, false);
-    }
+    warm_initial_segments(&session, media_pid, &media_pl);
 }
 
 async fn fetch_or_get_playlist(
@@ -839,12 +853,11 @@ async fn run_segment_producer(
                     slot.notify.notify_waiters();
 
                     if let Some((pid, seg_idx)) = media_key {
-                        // Staggered lookahead: once active segment reaches 75%, start fetching
-                        // next segment so its TLS/TTFB overlaps with the tail of this segment
-                        // without starving initial playback bandwidth.
+                        // Staggered lookahead: once active segment reaches 50%, start fetching
+                        // next segment so its TLS/TTFB overlaps with the second half of this segment.
                         if !slot.is_prefetch.load(Ordering::Acquire) {
                             if let Some(exp) = expected_len {
-                                let threshold = (exp as usize).saturating_mul(3) / 4;
+                                let threshold = (exp as usize) / 2;
                                 if threshold > 0
                                     && total_bytes >= threshold
                                     && !slot.lookahead_triggered.swap(true, Ordering::AcqRel)
@@ -1125,20 +1138,8 @@ async fn serve_playlist(
     match fetch_or_get_playlist(session, pid).await {
         Ok(pl) => {
             // If this is a media playlist, ensure initial segment warmup is active.
-            if !pl.is_master && !pl.has_byterange && !pl.segment_urls.is_empty() {
-                for &rid in &pl.init_resource_ids {
-                    let _ = ensure_resource_fetch(session, rid);
-                }
-                let resume_idx = if session.resume_sec > 0 {
-                    let idx = resume_segment_index(&pl.segment_durations, session.resume_sec);
-                    (idx > 0).then_some(idx)
-                } else {
-                    None
-                };
-                let _ = ensure_segment_fetch(session, pid, 0, false);
-                if let Some(target_idx) = resume_idx {
-                    let _ = ensure_segment_fetch(session, pid, target_idx, false);
-                }
+            if !pl.is_master {
+                warm_initial_segments(session, pid, &pl);
             }
             let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
             let header = format!(

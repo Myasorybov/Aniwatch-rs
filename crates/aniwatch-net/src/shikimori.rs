@@ -414,6 +414,7 @@ impl ShikimoriClient {
         &self,
         origin: &str,
         path: &str,
+        lane: RequestLane,
         cancel: &CancellationToken,
     ) -> Result<(SmolStr, Bytes), NetError> {
         let url = format!("{origin}{path}");
@@ -425,7 +426,7 @@ impl ShikimoriClient {
             let attempt = self
                 .net
                 .scheduler()
-                .run(RequestLane::ApiCritical, cancel, || async {
+                .run(lane, cancel, || async {
                     let offset = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
                     send_offset_ms.store(offset, Ordering::Relaxed);
                     let resp = self
@@ -505,8 +506,18 @@ impl ShikimoriClient {
         path: &str,
         cancel: &CancellationToken,
     ) -> Result<(SmolStr, Bytes), NetError> {
+        self.get_json_with_lane(path, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    async fn get_json_with_lane(
+        &self,
+        path: &str,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<(SmolStr, Bytes), NetError> {
         let origin = self.resolve_origin(None, cancel).await?;
-        match self.fetch_from_origin(&origin, path, cancel).await {
+        match self.fetch_from_origin(&origin, path, lane, cancel).await {
             Ok((final_origin, bytes)) => {
                 self.mark_origin_healthy(
                     &final_origin,
@@ -542,7 +553,10 @@ impl ShikimoriClient {
                     Err(_) => return Err(err),
                 };
 
-                match self.fetch_from_origin(&next_origin, path, cancel).await {
+                match self
+                    .fetch_from_origin(&next_origin, path, lane, cancel)
+                    .await
+                {
                     Ok((final_origin, bytes)) => {
                         self.mark_origin_healthy(&final_origin, final_origin != next_origin);
                         Ok((final_origin, bytes))
@@ -659,6 +673,36 @@ impl ShikimoriClient {
         censored: bool,
         cancel: &CancellationToken,
     ) -> Result<SearchResults, NetError> {
+        self.search_with_lane(filter, per_page, censored, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    /// Searches Shikimori anime catalog on the background API lane (for recommendations).
+    pub async fn search_background(
+        &self,
+        filter: &SearchFilter,
+        per_page: u8,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
+        self.search_with_lane(
+            filter,
+            per_page,
+            censored,
+            RequestLane::ApiBackground,
+            cancel,
+        )
+        .await
+    }
+
+    async fn search_with_lane(
+        &self,
+        filter: &SearchFilter,
+        per_page: u8,
+        censored: bool,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
         let limit = per_page.clamp(1, 50);
         let page = filter.page.max(1);
         let censored_flag = if censored { "true" } else { "false" };
@@ -730,7 +774,7 @@ impl ShikimoriClient {
             path.push_str(order);
         }
 
-        let (origin, bytes) = self.get_json(&path, cancel).await?;
+        let (origin, bytes) = self.get_json_with_lane(&path, lane, cancel).await?;
         let cards = decode_shiki_cards_filtered(&bytes, &origin, false, usize::from(limit))?;
         let has_more = cards.len() >= usize::from(limit);
 
@@ -748,10 +792,30 @@ impl ShikimoriClient {
         mal_id: MalId,
         cancel: &CancellationToken,
     ) -> Result<MediaDetail, NetError> {
+        self.fetch_media_detail_with_lane(mal_id, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    /// Fetches media details on the background API lane so enrichment never stalls video loading.
+    pub async fn fetch_media_detail_background(
+        &self,
+        mal_id: MalId,
+        cancel: &CancellationToken,
+    ) -> Result<MediaDetail, NetError> {
+        self.fetch_media_detail_with_lane(mal_id, RequestLane::ApiBackground, cancel)
+            .await
+    }
+
+    async fn fetch_media_detail_with_lane(
+        &self,
+        mal_id: MalId,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<MediaDetail, NetError> {
         let path = format!("/api/animes/{}", mal_id.get());
         let (detail_res, related_res) = tokio::join!(
-            self.get_json(&path, cancel),
-            self.fetch_related_anime(mal_id, cancel),
+            self.get_json_with_lane(&path, lane, cancel),
+            self.fetch_related_anime_with_lane(mal_id, lane, cancel),
         );
         let (origin, bytes) = detail_res?;
         let (mut detail, studio_ids) = decode_shiki_detail_with_studio_ids(&bytes, &origin)?;
@@ -773,8 +837,18 @@ impl ShikimoriClient {
         mal_id: MalId,
         cancel: &CancellationToken,
     ) -> Result<Box<[RelatedMedia]>, NetError> {
+        self.fetch_related_anime_with_lane(mal_id, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    async fn fetch_related_anime_with_lane(
+        &self,
+        mal_id: MalId,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<Box<[RelatedMedia]>, NetError> {
         let path = format!("/api/animes/{}/related", mal_id.get());
-        let (origin, bytes) = self.get_json(&path, cancel).await?;
+        let (origin, bytes) = self.get_json_with_lane(&path, lane, cancel).await?;
         decode_shiki_related(&bytes, &origin, mal_id)
     }
 
@@ -786,7 +860,9 @@ impl ShikimoriClient {
         cancel: &CancellationToken,
     ) -> Result<Vec<ShikimoriFranchiseNode>, NetError> {
         let path = format!("/api/animes/{}/franchise", mal_id.get());
-        let (_, bytes) = self.get_json(&path, cancel).await?;
+        let (_, bytes) = self
+            .get_json_with_lane(&path, RequestLane::ApiBackground, cancel)
+            .await?;
         decode_shiki_franchise(&bytes, mal_id, max_items)
     }
 
@@ -835,7 +911,10 @@ impl ShikimoriClient {
         cancel: &CancellationToken,
     ) -> Result<Option<u32>, NetError> {
         let path = format!("/api/animes/{}", mal_id.get());
-        let bytes = match self.get_json(&path, cancel).await {
+        let bytes = match self
+            .get_json_with_lane(&path, RequestLane::ApiBackground, cancel)
+            .await
+        {
             Ok((_, b)) => b,
             Err(NetError::HttpStatus { status: 404, .. }) => return Ok(None),
             Err(err) => return Err(err),
@@ -859,7 +938,9 @@ impl ShikimoriClient {
         let path = format!(
             "/api/comments?commentable_id={topic_id}&commentable_type=Topic&limit={limit}&page={page}&desc={desc_flag}"
         );
-        let (origin, bytes) = self.get_json(&path, cancel).await?;
+        let (origin, bytes) = self
+            .get_json_with_lane(&path, RequestLane::ApiBackground, cancel)
+            .await?;
         decode_shiki_comments(&bytes, &origin, usize::from(limit))
     }
 }

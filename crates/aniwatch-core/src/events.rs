@@ -81,6 +81,7 @@ pub enum CoreCommand {
         translation_id: SmolStr,
         episode: EpisodeNumber,
         quality: VideoQuality,
+        resume_sec: u32,
     },
     PrefetchMedia(Box<PrefetchTarget>),
     IdlePrefetch(Box<[PrefetchTarget]>),

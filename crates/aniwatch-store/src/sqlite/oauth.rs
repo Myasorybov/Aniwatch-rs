@@ -97,7 +97,7 @@ impl SqliteStore {
             Option<i64>,
             Option<i64>,
         )> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT user_id, username, avatar_url, access_token_enc, refresh_token_enc,
                         expires_at_ms, synced_at_ms
@@ -168,7 +168,7 @@ impl SqliteStore {
 
     /// Returns connected account profiles without decrypting or exposing tokens.
     pub fn auth_status(&self) -> Result<AuthStatus, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT provider, user_id, username, avatar_url, synced_at_ms FROM oauth_accounts",
         )?;

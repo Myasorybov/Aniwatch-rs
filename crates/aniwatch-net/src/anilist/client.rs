@@ -22,11 +22,12 @@ use crate::singleflight::Singleflight;
 
 use super::decode::{
     decode_airing_schedule, decode_best_studio_id, decode_home_shelves, decode_media_detail,
-    decode_search_results, decode_studio_media_page,
+    decode_media_details_batch, decode_search_results, decode_studio_media_page,
 };
 use super::queries::{
     format_to_gql, season_to_gql, AIRING_SCHEDULE_QUERY, FIND_STUDIO_QUERY, HOME_SHELVES_QUERY,
-    MEDIA_DETAIL_QUERY, SEARCH_BY_IDS_QUERY, SEARCH_QUERY, STUDIO_MEDIA_QUERY,
+    MEDIA_DETAILS_BATCH_QUERY, MEDIA_DETAIL_QUERY, SEARCH_BY_IDS_QUERY, SEARCH_QUERY,
+    STUDIO_MEDIA_QUERY,
 };
 use super::ANILIST_GRAPHQL_ENDPOINT;
 use crate::util::studio_compact_key;
@@ -126,12 +127,42 @@ impl AniListClient {
         }
     }
 
-    /// Searches anime using compact card projections.
+    /// Searches anime using compact card projections on the critical API lane.
     pub async fn search(
         &self,
         filter: &SearchFilter,
         per_page: u8,
         censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
+        self.search_with_lane(filter, per_page, censored, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    /// Searches anime using compact card projections on the background API lane.
+    pub async fn search_background(
+        &self,
+        filter: &SearchFilter,
+        per_page: u8,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResults, NetError> {
+        self.search_with_lane(
+            filter,
+            per_page,
+            censored,
+            RequestLane::ApiBackground,
+            cancel,
+        )
+        .await
+    }
+
+    async fn search_with_lane(
+        &self,
+        filter: &SearchFilter,
+        per_page: u8,
+        censored: bool,
+        lane: RequestLane,
         cancel: &CancellationToken,
     ) -> Result<SearchResults, NetError> {
         let trimmed_studio = filter
@@ -189,7 +220,9 @@ impl AniListClient {
             per_page: per_page.clamp(1, 50),
         };
 
-        let bytes = self.post_graphql(SEARCH_QUERY, &vars, cancel).await?;
+        let bytes = self
+            .post_graphql_with_lane(SEARCH_QUERY, &vars, lane, cancel)
+            .await?;
         let mut results = decode_search_results(&bytes, filter.query.clone())?;
         results.page = page;
         Ok(results)
@@ -356,6 +389,42 @@ impl AniListClient {
         censored: bool,
         cancel: &CancellationToken,
     ) -> Result<MediaCardTable, NetError> {
+        self.fetch_cards_by_mal_ids_with_lane(
+            mal_ids,
+            season,
+            censored,
+            RequestLane::ApiCritical,
+            cancel,
+        )
+        .await
+    }
+
+    /// Resolves a batch of MAL IDs on the background API lane (for franchise enrichment).
+    pub async fn fetch_cards_by_mal_ids_background(
+        &self,
+        mal_ids: &[MalId],
+        season: Option<MediaSeason>,
+        censored: bool,
+        cancel: &CancellationToken,
+    ) -> Result<MediaCardTable, NetError> {
+        self.fetch_cards_by_mal_ids_with_lane(
+            mal_ids,
+            season,
+            censored,
+            RequestLane::ApiBackground,
+            cancel,
+        )
+        .await
+    }
+
+    async fn fetch_cards_by_mal_ids_with_lane(
+        &self,
+        mal_ids: &[MalId],
+        season: Option<MediaSeason>,
+        censored: bool,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<MediaCardTable, NetError> {
         if mal_ids.is_empty() {
             return Ok(MediaCardTable::new());
         }
@@ -385,7 +454,7 @@ impl AniListClient {
         };
 
         let bytes = self
-            .post_graphql(SEARCH_BY_IDS_QUERY, &vars, cancel)
+            .post_graphql_with_lane(SEARCH_BY_IDS_QUERY, &vars, lane, cancel)
             .await?;
         let results = decode_search_results(&bytes, SmolStr::default())?;
         Ok(results.cards)
@@ -413,6 +482,49 @@ impl AniListClient {
                 decode_media_detail(&bytes)
             }) => res,
         }
+    }
+
+    /// Fetches full details for multiple anime in a single GraphQL request on the background lane.
+    pub async fn fetch_media_details_batch(
+        &self,
+        ids: &[MediaId],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<MediaDetail>, NetError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vars<'a> {
+            id_in: &'a [u32],
+            per_page: u8,
+        }
+
+        let mut raw_ids: Vec<u32> = Vec::with_capacity(ids.len().min(50));
+        for id in ids {
+            let v = id.get();
+            if !raw_ids.contains(&v) {
+                raw_ids.push(v);
+                if raw_ids.len() == 50 {
+                    break;
+                }
+            }
+        }
+        let per_page = u8::try_from(raw_ids.len()).unwrap_or(50).clamp(1, 50);
+        let vars = Vars {
+            id_in: &raw_ids,
+            per_page,
+        };
+        let bytes = self
+            .post_graphql_with_lane(
+                MEDIA_DETAILS_BATCH_QUERY,
+                &vars,
+                RequestLane::ApiBackground,
+                cancel,
+            )
+            .await?;
+        decode_media_details_batch(&bytes)
     }
 
     /// Fetches airing schedule entries within `[from_sec, to_sec]`.
@@ -452,6 +564,17 @@ impl AniListClient {
         variables: &V,
         cancel: &CancellationToken,
     ) -> Result<bytes::Bytes, NetError> {
+        self.post_graphql_with_lane(query, variables, RequestLane::ApiCritical, cancel)
+            .await
+    }
+
+    async fn post_graphql_with_lane<V: Serialize>(
+        &self,
+        query: &'static str,
+        variables: &V,
+        lane: RequestLane,
+        cancel: &CancellationToken,
+    ) -> Result<bytes::Bytes, NetError> {
         let now = now_unix_secs();
         let until = self.rate_limited_until_secs.load(Ordering::Relaxed);
         if until > now {
@@ -467,7 +590,7 @@ impl AniListClient {
 
         self.net
             .scheduler()
-            .run(RequestLane::ApiCritical, cancel, || async {
+            .run(lane, cancel, || async {
                 let resp = match self
                     .net
                     .http()

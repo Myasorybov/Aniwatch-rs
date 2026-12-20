@@ -82,9 +82,10 @@ impl CoreBridge {
     }
 
     fn start_with_data_dir(data_dir: &std::path::Path, watch_network: bool) -> Result<Self, CoreError> {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(workers)
                 .enable_all()
                 .thread_name("aniwatch-core")
                 .build()?,
@@ -130,19 +131,41 @@ impl CoreBridge {
             let net_flag = Arc::clone(&network_changed);
             let net_waker = Arc::clone(&waker);
             runtime.spawn(async move {
-                let mut last_fp = tokio::task::spawn_blocking(probe_network_fingerprint)
+                let mut last_route_hash: Option<u64> = None;
+                let mut last_fp = tokio::task::spawn_blocking(move || {
+                    probe_network_fingerprint(&mut last_route_hash, None)
+                })
+                .await
+                .ok();
+                let mut route_hash = tokio::task::spawn_blocking(read_linux_route_hash)
                     .await
-                    .ok();
+                    .ok()
+                    .flatten();
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let Ok(fp) = tokio::task::spawn_blocking(probe_network_fingerprint).await else {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let prev_route = route_hash;
+                    let prev_fp = last_fp;
+                    let Ok((fp, next_route)) = tokio::task::spawn_blocking(move || {
+                        let mut rh = prev_route;
+                        let fp = probe_network_fingerprint(&mut rh, prev_fp);
+                        (fp, rh)
+                    })
+                    .await
+                    else {
                         continue;
                     };
+                    route_hash = next_route;
                     if last_fp.is_some_and(|prev| prev != fp) {
                         tokio::time::sleep(Duration::from_millis(400)).await;
-                        let settled = tokio::task::spawn_blocking(probe_network_fingerprint)
-                            .await
-                            .unwrap_or(fp);
+                        let prev_route2 = route_hash;
+                        let (settled, settled_route) = tokio::task::spawn_blocking(move || {
+                            let mut rh = prev_route2;
+                            let fp = probe_network_fingerprint(&mut rh, None);
+                            (fp, rh)
+                        })
+                        .await
+                        .unwrap_or((fp, route_hash));
+                        route_hash = settled_route;
                         last_fp = Some(settled);
                         net_flag.store(true, Ordering::Release);
                         if let Some(wk) = net_waker.lock().as_ref() {
@@ -434,8 +457,74 @@ impl CoreBridge {
                 key,
                 gen,
             };
+            let send_ready = |guard: InFlightGuard,
+                              slot: tokio::sync::mpsc::OwnedPermit<ReadyImage>,
+                              decoded: Option<DecodedRgbaImage>| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(image) = decoded {
+                    {
+                        let mut map = guard.in_flight.lock();
+                        let Some(entry) = map.get_mut(&key).filter(|e| e.gen == gen) else {
+                            return;
+                        };
+                        // A decoded image is ready for every priority.
+                        entry.priority = LoadPriority::Visible;
+                    }
+                    slot.send(ReadyImage { guard, image });
+                    if let Some(wk) = waker.lock().as_ref() {
+                        wk.wake();
+                    }
+                } else {
+                    record_image_failure(&failed_until, key);
+                }
+            };
+
+            // Reserve queue slot & decode permit before checking disk cache so cached
+            // read + decode run in ONE spawn_blocking while preserving backpressure.
+            let slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                slot = tx.clone().reserve_owned() => match slot { Ok(slot) => slot, Err(_) => return },
+            };
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                permit = decode_sem.clone().acquire_owned() => match permit { Ok(permit) => permit, Err(_) => return },
+            };
+
+            enum CachedDecode {
+                Hit(Option<DecodedRgbaImage>),
+                Miss,
+            }
+            let core_sync = core.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match core_sync.read_cached_image_bytes_sync(media_id, key.key.variant) {
+                    Ok(Some(bytes)) => CachedDecode::Hit(
+                        decode_and_resize_to_rgba(
+                            &bytes,
+                            u32::from(key.target_width),
+                            u32::from(key.target_height),
+                        )
+                        .ok(),
+                    ),
+                    _ => CachedDecode::Miss,
+                }
+            })
+            .await
+            .unwrap_or(CachedDecode::Miss);
+
+            if let CachedDecode::Hit(decoded) = cached {
+                send_ready(guard, slot, decoded);
+                return;
+            }
+            // Release queue slot while waiting on the network.
+            drop(slot);
+
             let res = core
-                .request_image(media_id, key.key.variant, url, priority, cancel.clone())
+                .fetch_and_store_image(media_id, key.key.variant, url, priority, cancel.clone())
                 .await;
             let bytes = match res {
                 Ok(bytes) => bytes,
@@ -450,7 +539,7 @@ impl CoreBridge {
             let slot = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                slot = tx.reserve() => match slot { Ok(slot) => slot, Err(_) => return },
+                slot = tx.reserve_owned() => match slot { Ok(slot) => slot, Err(_) => return },
             };
             let permit = tokio::select! {
                 biased;
@@ -468,23 +557,7 @@ impl CoreBridge {
             .await
             .ok()
             .and_then(Result::ok);
-            if cancel.is_cancelled() {
-                return;
-            }
-            if let Some(image) = decoded {
-                {
-                    let mut map = guard.in_flight.lock();
-                    let Some(entry) = map.get_mut(&key).filter(|e| e.gen == gen) else { return };
-                    // A decoded image is ready for every priority.
-                    entry.priority = LoadPriority::Visible;
-                }
-                slot.send(ReadyImage { guard, image });
-                if let Some(wk) = waker.lock().as_ref() {
-                    wk.wake();
-                }
-            } else {
-                record_image_failure(&failed_until, key);
-            }
+            send_ready(guard, slot, decoded);
         });
     }
 }
@@ -501,7 +574,43 @@ fn record_image_failure(
     map.insert(key, now + IMAGE_RETRY_COOLDOWN);
 }
 
-fn probe_network_fingerprint() -> u64 {
+fn read_linux_route_hash() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let route = std::fs::read("/proc/net/route").ok()?;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in route {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Some(hash)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn probe_network_fingerprint(last_route_hash: &mut Option<u64>, prev_fp: Option<u64>) -> u64 {
+    #[cfg(target_os = "linux")]
+    let route_bytes = std::fs::read("/proc/net/route").ok();
+    #[cfg(target_os = "linux")]
+    if let Some(ref route) = route_bytes {
+        let mut rh: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in route {
+            rh ^= u64::from(b);
+            rh = rh.wrapping_mul(0x0100_0000_01b3);
+        }
+        if *last_route_hash == Some(rh) {
+            if let Some(fp) = prev_fp {
+                return fp;
+            }
+        }
+        *last_route_hash = Some(rh);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (last_route_hash, prev_fp);
+
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -521,7 +630,7 @@ fn probe_network_fingerprint() -> u64 {
     }
 
     #[cfg(target_os = "linux")]
-    if let Ok(route) = std::fs::read("/proc/net/route") {
+    if let Some(route) = route_bytes {
         mix(&route);
     }
 

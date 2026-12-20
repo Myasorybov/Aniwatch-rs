@@ -40,6 +40,10 @@ const GL_FRAMEBUFFER: c_uint = 0x8D40;
 const GL_READ_FRAMEBUFFER: c_uint = 0x8CA8;
 const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
+const GL_PIXEL_PACK_BUFFER: c_uint = 0x88EB;
+const GL_STREAM_READ: c_uint = 0x88E1;
+const GL_MAP_READ_BIT: c_uint = 0x0001;
+const GL_COLOR_BUFFER_BIT: c_uint = 0x0000_4000;
 
 type GlGenFramebuffersFn = unsafe extern "C" fn(n: c_int, framebuffers: *mut c_uint);
 type GlDeleteFramebuffersFn = unsafe extern "C" fn(n: c_int, framebuffers: *const c_uint);
@@ -52,6 +56,18 @@ type GlFramebufferTexture2DFn = unsafe extern "C" fn(
     level: c_int,
 );
 type GlCheckFramebufferStatusFn = unsafe extern "C" fn(target: c_uint) -> c_uint;
+type GlGenBuffersFn = unsafe extern "C" fn(n: c_int, buffers: *mut c_uint);
+type GlDeleteBuffersFn = unsafe extern "C" fn(n: c_int, buffers: *const c_uint);
+type GlBindBufferFn = unsafe extern "C" fn(target: c_uint, buffer: c_uint);
+type GlBufferDataFn =
+    unsafe extern "C" fn(target: c_uint, size: isize, data: *const c_void, usage: c_uint);
+type GlMapBufferRangeFn = unsafe extern "C" fn(
+    target: c_uint,
+    offset: isize,
+    length: isize,
+    access: c_uint,
+) -> *mut c_void;
+type GlUnmapBufferFn = unsafe extern "C" fn(target: c_uint) -> u8;
 
 unsafe extern "C" {
     fn eglGetDisplay(display_id: *mut c_void) -> EGLDisplay;
@@ -108,6 +124,9 @@ unsafe extern "C" {
         pixels: *const c_void,
     );
     fn glPixelStorei(pname: c_uint, param: c_int);
+    fn glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
+    fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
+    fn glClear(mask: c_uint);
     fn glReadPixels(
         x: c_int,
         y: c_int,
@@ -147,6 +166,31 @@ struct GlFboProcs {
     check_framebuffer_status: GlCheckFramebufferStatusFn,
 }
 
+struct GlPboProcs {
+    gen_buffers: GlGenBuffersFn,
+    delete_buffers: GlDeleteBuffersFn,
+    bind_buffer: GlBindBufferFn,
+    buffer_data: GlBufferDataFn,
+    map_buffer_range: GlMapBufferRangeFn,
+    unmap_buffer: GlUnmapBufferFn,
+}
+
+impl GlPboProcs {
+    fn try_load() -> Option<Self> {
+        // SAFETY: Exact OpenGL 3.0+ PBO function signatures.
+        unsafe {
+            Some(Self {
+                gen_buffers: load_gl_fn("glGenBuffers").ok()?,
+                delete_buffers: load_gl_fn("glDeleteBuffers").ok()?,
+                bind_buffer: load_gl_fn("glBindBuffer").ok()?,
+                buffer_data: load_gl_fn("glBufferData").ok()?,
+                map_buffer_range: load_gl_fn("glMapBufferRange").ok()?,
+                unmap_buffer: load_gl_fn("glUnmapBuffer").ok()?,
+            })
+        }
+    }
+}
+
 impl GlFboProcs {
     fn load() -> Result<Self, String> {
         // SAFETY: Exact OpenGL 3.0+ FBO function signatures.
@@ -168,6 +212,11 @@ pub struct EglOffscreenContext {
     surface: EGLSurface,
     context: EGLContext,
     procs: GlFboProcs,
+    pbo_procs: Option<GlPboProcs>,
+    pbos: [c_uint; 2],
+    pbo_idx: usize,
+    pbo_primed: bool,
+    pbo_bytes: usize,
     fbo: c_uint,
     tex: c_uint,
     width: u32,
@@ -305,11 +354,17 @@ impl EglOffscreenContext {
                 }
             };
 
+            let pbo_procs = GlPboProcs::try_load();
             Ok(Self {
                 display,
                 surface,
                 context,
                 procs,
+                pbo_procs,
+                pbos: [0, 0],
+                pbo_idx: 0,
+                pbo_primed: false,
+                pbo_bytes: 0,
                 fbo: 0,
                 tex: 0,
                 width: 0,
@@ -376,7 +431,7 @@ impl EglOffscreenContext {
         c_int::try_from(self.fbo).map_err(|_| "FBO handle overflow".to_owned())
     }
 
-    pub fn readback_rgba(&self, w: u32, h: u32, buf: &mut [u8]) {
+    pub fn readback_rgba(&mut self, w: u32, h: u32, buf: &mut [u8]) {
         let Ok(w_i) = c_int::try_from(w) else {
             return;
         };
@@ -397,21 +452,94 @@ impl EglOffscreenContext {
         }
         // SAFETY: `buf` is at least `w * h * 4` bytes and `self.fbo` is complete.
         unsafe {
+            // Force alpha = 1.0 on GPU to eliminate the per-frame CPU loop over millions of pixels.
+            (self.procs.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+            glColorMask(0, 0, 0, 1);
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(1, 1, 1, 1);
+
             (self.procs.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.fbo);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            glReadPixels(
-                0,
-                0,
-                w_i,
-                h_i,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                buf.as_mut_ptr().cast::<c_void>(),
-            );
-            (self.procs.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
-        }
-        for px in buf[..needed].as_chunks_mut::<4>().0 {
-            px[3] = 255;
+
+            if let Some(ref pbo) = self.pbo_procs {
+                if self.pbos[0] == 0 {
+                    (pbo.gen_buffers)(2, self.pbos.as_mut_ptr());
+                }
+                if self.pbo_bytes != needed {
+                    for &id in &self.pbos {
+                        (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, id);
+                        (pbo.buffer_data)(
+                            GL_PIXEL_PACK_BUFFER,
+                            needed as isize,
+                            std::ptr::null(),
+                            GL_STREAM_READ,
+                        );
+                    }
+                    self.pbo_bytes = needed;
+                    self.pbo_primed = false;
+                }
+
+                let write_idx = self.pbo_idx;
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbos[write_idx]);
+                glReadPixels(
+                    0,
+                    0,
+                    w_i,
+                    h_i,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    std::ptr::null_mut(),
+                );
+
+                let read_idx = if self.pbo_primed {
+                    write_idx ^ 1
+                } else {
+                    write_idx
+                };
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, self.pbos[read_idx]);
+                let mapped = (pbo.map_buffer_range)(
+                    GL_PIXEL_PACK_BUFFER,
+                    0,
+                    needed as isize,
+                    GL_MAP_READ_BIT,
+                );
+                if !mapped.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        mapped.cast::<u8>(),
+                        buf.as_mut_ptr(),
+                        needed,
+                    );
+                    let _ = (pbo.unmap_buffer)(GL_PIXEL_PACK_BUFFER);
+                } else {
+                    // Driver refused map; unbind and fall back synchronously for this frame.
+                    (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+                    glReadPixels(
+                        0,
+                        0,
+                        w_i,
+                        h_i,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                    );
+                }
+                (pbo.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+                self.pbo_primed = true;
+                self.pbo_idx = write_idx ^ 1;
+            } else {
+                glReadPixels(
+                    0,
+                    0,
+                    w_i,
+                    h_i,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                );
+            }
+
+            (self.procs.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         }
     }
 }
@@ -420,6 +548,11 @@ impl Drop for EglOffscreenContext {
     fn drop(&mut self) {
         // SAFETY: Runs on the render thread after `MpvGlRenderer` has been dropped.
         unsafe {
+            if let Some(ref pbo) = self.pbo_procs {
+                if self.pbos[0] != 0 {
+                    (pbo.delete_buffers)(2, self.pbos.as_ptr());
+                }
+            }
             if self.fbo != 0 {
                 (self.procs.delete_framebuffers)(1, &self.fbo);
             }

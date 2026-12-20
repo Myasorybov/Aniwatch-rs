@@ -174,9 +174,35 @@ fn merge_missing_related(
     true
 }
 
+fn search_swr_key(route: CatalogRoute, filter: &SearchFilter) -> SmolStr {
+    let mut genres: smallvec::SmallVec<[String; 4]> = filter
+        .genres
+        .iter()
+        .map(|g| g.trim().to_lowercase())
+        .collect();
+    genres.sort();
+    let studio = filter
+        .studio
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let query = filter.query.trim().to_lowercase();
+    let fmt = filter.format.map_or(255u8, |f| f as u8);
+    let season = filter.season.map_or(255u8, |s| s as u8);
+    let year = filter.year.unwrap_or(0);
+    SmolStr::from(format!(
+        "search:v1:s{}:c{}:p{}:o{}:f{fmt}:n{season}:y{year}:g{}:st{studio}:q{query}",
+        route.active as u8,
+        u8::from(route.censored),
+        filter.page.max(1),
+        filter.sort as u8,
+        genres.join(","),
+    ))
+}
+
 impl CoreHandle {
     /// Only poll the selected provider. Cache the result under the provider that answered.
-    async fn fetch_catalog<T>(
+    pub(super) async fn fetch_catalog<T>(
         &self,
         route: CatalogRoute,
         clients: &NetClients,
@@ -417,7 +443,8 @@ impl CoreHandle {
         self.0
             .emit(CoreEvent::CollectionUpdated(Arc::new(collection)));
 
-        // Non-blocking throttled background dataset sync.
+        // Non-blocking throttled background dataset sync and TLS/HTTP2 preconnect.
+        self.maybe_spawn_preconnect();
         let bg_ds = self.clone();
         tokio::spawn(async move {
             if let Err(err) = bg_ds.sync_dataset(false).await {
@@ -516,20 +543,96 @@ impl CoreHandle {
         filter: SearchFilter,
         cancel: CancellationToken,
     ) -> Result<SearchResults, CoreError> {
+        const SEARCH_SWR_TTL_SECS: u64 = 10 * 60;
+
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
         self.0.cancel_idle_prefetch();
-        let (mut results, _) = self
-            .fetch_search_page(self.0.catalog_route(), &filter, &cancel)
-            .await?;
+
+        let route = self.0.catalog_route();
+        let swr_key = search_swr_key(route, &filter);
+        let now_ms = now_unix_ms();
+
+        let db_read = Arc::clone(&self.0.db);
+        let key_read = swr_key.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            let mut hit = db_read
+                .swr_get::<SearchResults>(key_read.as_str(), now_ms)?
+                .into_hit();
+            if let Some((results, _)) = &mut hit {
+                db_read.enrich_cards_with_russian_titles(&mut results.cards)?;
+                db_read.apply_watch_statuses(&mut results.cards)?;
+            }
+            Ok::<_, StoreError>(hit)
+        })
+        .await??;
+
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if let Some((cached_results, stale)) = cached {
+            self.0
+                .emit(CoreEvent::SearchLoaded(Arc::new(cached_results.clone())));
+            if stale {
+                let bg = self.clone();
+                let bg_filter = filter.clone();
+                let bg_key = swr_key.clone();
+                let bg_cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if let Ok((mut fresh, _)) =
+                        bg.fetch_search_page(route, &bg_filter, &bg_cancel).await
+                    {
+                        if bg_cancel.is_cancelled() {
+                            return;
+                        }
+                        let db = Arc::clone(&bg.0.db);
+                        let ts = now_unix_ms();
+                        if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(move || {
+                            db.enrich_cards_with_russian_titles(&mut fresh.cards)?;
+                            db.apply_watch_statuses(&mut fresh.cards)?;
+                            if !fresh.cards.is_empty() {
+                                let _ = db.swr_set(
+                                    bg_key.as_str(),
+                                    &fresh,
+                                    ts,
+                                    SEARCH_SWR_TTL_SECS,
+                                    None,
+                                );
+                            }
+                            Ok::<_, StoreError>(fresh)
+                        })
+                        .await
+                        {
+                            if !bg_cancel.is_cancelled() {
+                                bg.0.emit(CoreEvent::SearchLoaded(Arc::new(fresh)));
+                            }
+                        }
+                    }
+                });
+            }
+            return Ok(cached_results);
+        }
+
+        let (mut results, _) = self.fetch_search_page(route, &filter, &cancel).await?;
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
         let db = Arc::clone(&self.0.db);
+        let key_write = swr_key;
+        let ts = now_unix_ms();
         let results = tokio::task::spawn_blocking(move || {
             db.enrich_cards_with_russian_titles(&mut results.cards)?;
             db.apply_watch_statuses(&mut results.cards)?;
+            if !results.cards.is_empty() {
+                let _ = db.swr_set(
+                    key_write.as_str(),
+                    &results,
+                    ts,
+                    SEARCH_SWR_TTL_SECS,
+                    None,
+                );
+            }
             Ok::<_, StoreError>(results)
         })
         .await??;
@@ -551,23 +654,78 @@ impl CoreHandle {
         Ok(Some(detail))
     }
 
+    /// Reads a previously cached [`aniwatch_types::MediaCard`] from SQLite.
+    pub fn get_cached_card(&self, id: MediaId) -> Result<Option<aniwatch_types::MediaCard>, CoreError> {
+        Ok(self.0.db.get_media_card(id)?)
+    }
+
     /// Best-effort synchronous MAL ID lookup from local SQLite for hover prefetch targets.
     #[must_use]
     pub fn lookup_mal_id(&self, id: MediaId) -> Option<MalId> {
         self.0.db.lookup_mal_id(id).ok().flatten()
     }
 
+    fn maybe_spawn_preconnect(&self) {
+        if self.0.anilist_endpoint.is_some()
+            || self.0.shikimori_base.is_some()
+            || self.0.aniliberty_base.is_some()
+            || self.0.kodik_search_base.is_some()
+        {
+            return;
+        }
+        let clients = self.0.clients();
+        if clients
+            .preconnected
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let route = self.0.catalog_route();
+        let catalog_url = if route.active == CatalogSource::Shikimori {
+            format!("https://{}/", clients.shikimori.active_mirror())
+        } else {
+            aniwatch_net::ANILIST_GRAPHQL_ENDPOINT.to_owned()
+        };
+        let http = clients.net.http().clone();
+        tokio::spawn(async move {
+            let timeout = std::time::Duration::from_secs(3);
+            let warm = |url: String| {
+                let c = http.clone();
+                async move {
+                    let _ = c.head(url).timeout(timeout).send().await;
+                }
+            };
+            let _ = tokio::join!(
+                warm(catalog_url),
+                warm(format!("{}/", aniwatch_net::ANILIBERTY_API_BASE)),
+                warm(format!("{}/", aniwatch_net::KODIK_SEARCH_BASE)),
+            );
+        });
+    }
+
     pub async fn load_detail(&self, id: MediaId) -> Result<MediaDetail, CoreError> {
         self.0.cancel_idle_prefetch();
-        let this = self.clone();
-        let cached = tokio::task::spawn_blocking(move || this.get_cached_detail(id)).await??;
+        let now_ms = now_unix_ms();
+        let db = Arc::clone(&self.0.db);
+        let cached = tokio::task::spawn_blocking(move || {
+            let Some((mut detail, updated_at_ms)) = db.get_media_detail_with_age(id)? else {
+                return Ok::<_, StoreError>(None);
+            };
+            enrich_detail(&db, id, &mut detail)?;
+            Ok(Some((detail, updated_at_ms)))
+        })
+        .await??;
 
-        if let Some(detail) = cached {
-            self.publish_detail(id, &detail);
-            let bg = self.clone();
-            tokio::spawn(async move {
-                let _ = bg.fetch_and_store_detail(id).await;
-            });
+        if let Some((detail, updated_at_ms)) = cached {
+            let ttl_ms = self.0.detail_ttl_secs.saturating_mul(1000);
+            let is_fresh = now_ms.saturating_sub(updated_at_ms) < ttl_ms;
+            self.publish_detail_inner(id, &detail, !is_fresh);
+            if !is_fresh {
+                let bg = self.clone();
+                tokio::spawn(async move {
+                    let _ = bg.fetch_and_store_detail(id).await;
+                });
+            }
             return Ok(detail);
         }
 
@@ -639,17 +797,28 @@ impl CoreHandle {
     }
 
     fn publish_detail(&self, id: MediaId, detail: &MediaDetail) {
+        self.publish_detail_inner(id, detail, true);
+    }
+
+    fn publish_detail_inner(&self, id: MediaId, detail: &MediaDetail, force_shiki_enrich: bool) {
         if let Some(mal_id) = detail.card.mal_id {
             let bg = self.clone();
             tokio::spawn(async move {
                 let _ = bg.load_themes(id, mal_id).await;
             });
-            let bg = self.clone();
-            let detail_owned = detail.clone();
-            tokio::spawn(async move {
-                bg.enrich_detail_from_shikimori(id, mal_id, detail_owned)
-                    .await;
-            });
+            let prefer_russian = self.0.settings.read().prefer_russian_titles;
+            let needs_enrich = force_shiki_enrich
+                || (prefer_russian && !has_cyrillic(&detail.description))
+                || detail.shiki_score.is_none()
+                || detail.russian_title.is_none();
+            if needs_enrich {
+                let bg = self.clone();
+                let detail_owned = detail.clone();
+                tokio::spawn(async move {
+                    bg.enrich_detail_from_shikimori(id, mal_id, detail_owned)
+                        .await;
+                });
+            }
         }
         self.0
             .emit(CoreEvent::MediaLoaded(Arc::new(detail.clone())));
@@ -679,7 +848,11 @@ impl CoreHandle {
 
                 let meta_fut = async {
                     if need_shiki_meta {
-                        clients.shikimori.fetch_media_detail(mal_id, &cancel).await.ok()
+                        clients
+                            .shikimori
+                            .fetch_media_detail_background(mal_id, &cancel)
+                            .await
+                            .ok()
                     } else {
                         None
                     }
@@ -753,7 +926,12 @@ impl CoreHandle {
                         let cards_res = if route.active == CatalogSource::AniList {
                             clients
                                 .anilist
-                                .fetch_cards_by_mal_ids(&missing_mals, None, route.censored, &cancel)
+                                .fetch_cards_by_mal_ids_background(
+                                    &missing_mals,
+                                    None,
+                                    route.censored,
+                                    &cancel,
+                                )
                                 .await
                         } else {
                             clients
@@ -1015,22 +1193,42 @@ impl CoreHandle {
             let db = Arc::clone(&self.0.db);
             let cached = tokio::task::spawn_blocking(move || {
                 let key = feed_swr_key(route.active, route.censored, page);
-                let Some((mut feed, _)) = db.swr_get::<HomeFeedPage>(&key, now_ms)?.into_hit()
+                let Some((mut feed, stale)) =
+                    db.swr_get::<HomeFeedPage>(&key, now_ms)?.into_hit()
                 else {
                     return Ok::<_, StoreError>(None);
                 };
                 db.enrich_cards_with_russian_titles(&mut feed.cards)?;
                 db.apply_watch_statuses(&mut feed.cards)?;
-                Ok(Some(feed))
+                Ok(Some((feed, stale)))
             })
             .await??;
-            if let Some(feed) = cached {
+            if let Some((feed, stale)) = cached {
                 self.0
                     .emit(CoreEvent::HomeFeedPageLoaded(Arc::new(feed.clone())));
+                if stale {
+                    let bg = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = bg.refresh_home_feed_page_network(page, route).await {
+                            if !err.is_cancelled() {
+                                tracing::warn!(page, %err, "background home feed refresh failed");
+                            }
+                        }
+                    });
+                }
                 return Ok(feed);
             }
         }
 
+        self.refresh_home_feed_page_network(page, route).await
+    }
+
+    async fn refresh_home_feed_page_network(
+        &self,
+        page: u16,
+        route: CatalogRoute,
+    ) -> Result<HomeFeedPage, CoreError> {
+        let now_ms = now_unix_ms();
         let filter = SearchFilter {
             query: SmolStr::new_static(""),
             format: None,
@@ -1167,6 +1365,7 @@ impl CoreHandle {
         let can_fetch_net = health.online && !health.anilist_rate_limited;
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
         let mut jobs = tokio::task::JoinSet::new();
+        let mut missing = Vec::new();
 
         for (id, cached) in entries {
             if let Some(cached) = cached {
@@ -1179,6 +1378,106 @@ impl CoreHandle {
                         .await;
                 });
             } else if can_fetch_net {
+                missing.push(id);
+            }
+        }
+
+        if !missing.is_empty() {
+            let route = self.0.catalog_route();
+            let clients = self.0.clients();
+            let mut fallback_ids = Vec::new();
+
+            if route.active == CatalogSource::AniList && missing.len() > 1 {
+                let batch_cancel = CancellationToken::new();
+                match clients
+                    .anilist
+                    .fetch_media_details_batch(&missing, &batch_cancel)
+                    .await
+                {
+                    Ok(mut details) if !details.is_empty() => {
+                        let now_ms = now_unix_ms();
+                        let prefer_russian = self.0.settings.read().prefer_russian_titles;
+                        let db = Arc::clone(&self.0.db);
+                        let stored = tokio::task::spawn_blocking(move || {
+                            let mut out = Vec::with_capacity(details.len());
+                            for mut detail in details.drain(..) {
+                                let id = detail.card.id;
+                                if enrich_detail(&db, id, &mut detail).is_err() {
+                                    continue;
+                                }
+                                if let Ok(Some(prev)) = db.get_media_detail(id) {
+                                    if prefer_russian
+                                        && !has_cyrillic(&detail.description)
+                                        && has_cyrillic(&prev.description)
+                                    {
+                                        detail.description = prev.description;
+                                    }
+                                    if detail.shiki_score.is_none() && prev.shiki_score.is_some() {
+                                        detail.shiki_score = prev.shiki_score;
+                                    }
+                                    if detail.russian_title.is_none() && prev.russian_title.is_some()
+                                    {
+                                        detail.russian_title = prev.russian_title;
+                                    }
+                                    if merge_missing_related(&mut detail.related, &prev.related, id)
+                                    {
+                                        let _ = db
+                                            .enrich_related_with_russian_titles(&mut detail.related);
+                                    }
+                                }
+                                if db.upsert_media_detail(&detail, now_ms).is_ok() {
+                                    let _ = db.upsert_media_card(&detail.card, now_ms);
+                                    out.push(detail);
+                                }
+                            }
+                            out
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let mut seen = HashSet::with_capacity(stored.len());
+                        for detail in stored {
+                            seen.insert(detail.card.id);
+                            let shared = Arc::new(detail);
+                            self.0.emit(CoreEvent::SpotlightLoaded(Arc::clone(&shared)));
+                            let handle = self.clone();
+                            jobs.spawn(async move {
+                                let cancel = CancellationToken::new();
+                                handle
+                                    .warm_spotlight_blobs(&shared, LoadPriority::Preload, &cancel)
+                                    .await;
+                            });
+                        }
+                        for id in missing {
+                            if !seen.contains(&id) {
+                                fallback_ids.push(id);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        fallback_ids = missing;
+                    }
+                    Err(err) => {
+                        if route.auto && err.is_blocking_or_transport() {
+                            tracing::warn!(
+                                %err,
+                                "AniList batch spotlight prefetch failed, switching to Shikimori"
+                            );
+                            self.0.trip_anilist_breaker();
+                            fallback_ids = missing;
+                        } else if !matches!(
+                            err,
+                            NetError::RateLimited { .. } | NetError::Cancelled
+                        ) {
+                            fallback_ids = missing;
+                        }
+                    }
+                }
+            } else {
+                fallback_ids = missing;
+            }
+
+            for id in fallback_ids {
                 let handle = self.clone();
                 let sem = Arc::clone(&sem);
                 jobs.spawn(async move {

@@ -7,6 +7,6 @@ pub mod types;
 
 uniffi::setup_scaffolding!();
 
-pub use client::{install_panic_hook, AniwatchClient, FfiEventStream};
+pub use client::{install_panic_hook, AniwatchClient, FfiEventStream, FfiHlsProxySession};
 pub use error::AniwatchFfiError;
 pub use types::*;

@@ -49,7 +49,7 @@ impl AniSkipClient {
         );
         self.net
             .scheduler()
-            .run(RequestLane::ApiCritical, cancel, || async {
+            .run(RequestLane::ApiBackground, cancel, || async {
                 let resp = self.net.http().get(&url).send().await?;
                 let status = resp.status();
                 if status == StatusCode::NOT_FOUND {

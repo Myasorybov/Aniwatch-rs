@@ -46,7 +46,7 @@ impl CollectionRow {
 impl SqliteStore {
     /// Lists all offline-first collection entries ordered by `updated_at_ms` descending.
     pub fn list_collection(&self) -> Result<Vec<CollectionEntry>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT media_id, mal_id, status, progress, score, updated_at_ms
              FROM collection_entries ORDER BY updated_at_ms DESC",
@@ -60,7 +60,7 @@ impl SqliteStore {
         &self,
         media_id: MediaId,
     ) -> Result<Option<CollectionEntry>, StoreError> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT media_id, mal_id, status, progress, score, updated_at_ms
              FROM collection_entries WHERE media_id = ?1",
@@ -78,7 +78,7 @@ impl SqliteStore {
         }
         let mut statuses = HashMap::with_capacity(cards.len());
         {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             for chunk in cards.ids.chunks(ID_BATCH_SIZE) {
                 let mut stmt = prepare_id_query(
                     &conn,
@@ -182,7 +182,7 @@ impl SqliteStore {
 
         type InsightRow = (i64, Option<i64>, i64, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows: Vec<InsightRow> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT c.media_id, c.score, c.updated_at_ms, mc.payload_blob, md.payload_blob
                  FROM collection_entries c
@@ -282,7 +282,7 @@ impl SqliteStore {
     pub fn load_collection_table(&self) -> Result<CollectionTable, StoreError> {
         type JoinedRow = (CollectionRow, Option<Vec<u8>>, Option<String>);
         let rows = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT c.media_id,
                         COALESCE(c.mal_id, m.mal_id, dm.mal_id) AS resolved_mal_id,

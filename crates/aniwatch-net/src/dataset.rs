@@ -161,7 +161,7 @@ impl DatasetClient {
         let etag_hdr = if_none_match.map(str::to_owned);
         self.net
             .scheduler()
-            .run(RequestLane::ApiCritical, cancel, || async {
+            .run(RequestLane::ApiBackground, cancel, || async {
                 let mut req = self.net.http().get(url);
                 if let Some(tag) = etag_hdr.as_deref() {
                     if !tag.is_empty() {

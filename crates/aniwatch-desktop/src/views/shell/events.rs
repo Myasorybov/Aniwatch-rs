@@ -14,6 +14,7 @@ impl AniwatchApp {
         match ev {
             CoreEvent::HomeUpdated(snap) => {
                 self.home.apply_home_snapshot(&snap, &self.bridge);
+                self.trigger_stage1_warmup();
             }
             CoreEvent::HomeFeedPageLoaded(page) => {
                 self.home.apply_feed_page(&page);

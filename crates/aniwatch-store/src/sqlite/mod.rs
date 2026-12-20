@@ -1,8 +1,9 @@
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
-use parking_lot::Mutex;
-use rusqlite::Connection;
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -12,6 +13,7 @@ use crate::vault::TokenVault;
 mod blobs;
 mod collection;
 mod dataset;
+use dataset::NormalizedRuTitle;
 pub use dataset::{DatasetStats, RussianTitleMatches};
 mod downloads;
 mod history;
@@ -95,10 +97,12 @@ impl fmt::Debug for StoredProxyConfig {
     }
 }
 
-/// Thread-safe synchronous SQLite WAL store.
+/// Thread-safe synchronous SQLite WAL store with a dedicated read-only connection on disk.
 pub struct SqliteStore {
     pub(super) conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
     pub(super) vault: TokenVault,
+    ru_search_index: RwLock<Option<Arc<[NormalizedRuTitle]>>>,
 }
 
 impl SqliteStore {
@@ -111,13 +115,37 @@ impl SqliteStore {
         }
         let vault = TokenVault::open_for_db(path)?;
         let conn = Connection::open(path)?;
-        Self::init_connection(conn, vault)
+        let mut store = Self::init_connection(conn, vault)?;
+        let ro = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_read_connection(&ro)?;
+        store.read_conn = Some(Mutex::new(ro));
+        Ok(store)
     }
 
     /// Opens an isolated in-memory database (for unit tests).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::init_connection(conn, TokenVault::ephemeral())
+    }
+
+    pub(super) fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.read_conn.as_ref().unwrap_or(&self.conn).lock()
+    }
+
+    fn init_read_connection(conn: &Connection) -> Result<(), StoreError> {
+        conn.execute_batch(
+            "
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 67108864;
+            PRAGMA cache_size = -16000;
+            PRAGMA query_only = ON;
+            ",
+        )?;
+        Ok(())
     }
 
     fn init_connection(conn: Connection, vault: TokenVault) -> Result<Self, StoreError> {
@@ -128,13 +156,17 @@ impl SqliteStore {
             PRAGMA busy_timeout = 5000;
             PRAGMA temp_store = MEMORY;
             PRAGMA mmap_size = 67108864;
+            PRAGMA cache_size = -16000;
+            PRAGMA wal_autocheckpoint = 1000;
             PRAGMA foreign_keys = ON;
             ",
         )?;
 
         let store = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
             vault,
+            ru_search_index: RwLock::new(None),
         };
         store.migrate()?;
         Ok(store)

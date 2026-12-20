@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::MalId;
 use reqwest::StatusCode;
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
@@ -22,8 +23,15 @@ const KODIK_PUBLIC_CLIENT_KEY: &str = "16f20d024a6fa20700b389c44d9ab159";
 const KODIK_BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 const MAX_KODIK_BYTES: usize = 4 * 1024 * 1024;
+const KODIK_FTOR_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const KODIK_FTOR_CACHE_MAX_ENTRIES: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedFtorStreams {
+    streams: Vec<(VideoQuality, ResolvedStream)>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KodikTranslationData {
     pub option: TranslationOption,
     pub episodes: EpisodeTable,
@@ -35,6 +43,7 @@ pub struct KodikClient {
     net: Arc<NetClient>,
     search_base: Box<str>,
     player_base: Box<str>,
+    ftor_cache: parking_lot::Mutex<HashMap<Box<str>, CachedFtorStreams>>,
 }
 
 impl KodikClient {
@@ -53,6 +62,7 @@ impl KodikClient {
             net,
             search_base: search_base.into(),
             player_base: player_base.into(),
+            ftor_cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -65,7 +75,7 @@ impl KodikClient {
     ) -> Result<Vec<KodikTranslationData>, NetError> {
         if let Some(id) = mal_id {
             let url = format!(
-                "{}/search?token={}&shikimori_id={}&with_seasons=true&with_episodes=true&with_episodes_data=true&with_material_data=true",
+                "{}/search?token={}&shikimori_id={}&with_seasons=true&with_episodes=true&with_episodes_data=true",
                 self.search_base.trim_end_matches('/'),
                 KODIK_PUBLIC_CLIENT_KEY,
                 id.get()
@@ -83,7 +93,7 @@ impl KodikClient {
         }
 
         let url = format!(
-            "{}/search?token={}&title={}&types=anime-serial,anime&with_seasons=true&with_episodes=true&with_episodes_data=true&with_material_data=true",
+            "{}/search?token={}&title={}&types=anime-serial,anime&with_seasons=true&with_episodes=true&with_episodes_data=true",
             self.search_base.trim_end_matches('/'),
             KODIK_PUBLIC_CLIENT_KEY,
             url_encode_component(trimmed)
@@ -101,6 +111,11 @@ impl KodikClient {
     ) -> Result<ResolvedStream, NetError> {
         let normalized =
             normalize_kodik_url(episode_page_url, &self.player_base, self.net.https_only())?;
+
+        if let Some(cached) = self.lookup_cached_ftor(&normalized, preferred_quality) {
+            return Ok(cached);
+        }
+
         let referer = format!("{}/", self.player_base.trim_end_matches('/'));
 
         let html_bytes = self.get_bytes(&normalized, Some(&referer), cancel).await?;
@@ -148,7 +163,49 @@ impl KodikClient {
             })
             .await?;
 
-        pick_ftor_stream(&ftor_bytes, preferred_quality, &stream_referer)
+        let streams = parse_all_ftor_streams(&ftor_bytes, &stream_referer)?;
+        let chosen = select_quality(&streams, preferred_quality).ok_or_else(|| {
+            NetError::Decode(SmolStr::from(
+                "kodik /ftor returned no valid HTTPS HLS streams",
+            ))
+        })?;
+        self.store_cached_ftor(normalized, streams);
+        Ok(chosen)
+    }
+
+    fn lookup_cached_ftor(
+        &self,
+        normalized_url: &str,
+        preferred: VideoQuality,
+    ) -> Option<ResolvedStream> {
+        let mut cache = self.ftor_cache.lock();
+        let entry = cache.get(normalized_url)?;
+        if entry.fetched_at.elapsed() >= KODIK_FTOR_CACHE_TTL {
+            cache.remove(normalized_url);
+            return None;
+        }
+        select_quality(&entry.streams, preferred)
+    }
+
+    fn store_cached_ftor(
+        &self,
+        normalized_url: String,
+        streams: Vec<(VideoQuality, ResolvedStream)>,
+    ) {
+        let mut cache = self.ftor_cache.lock();
+        if cache.len() >= KODIK_FTOR_CACHE_MAX_ENTRIES {
+            cache.retain(|_, v| v.fetched_at.elapsed() < KODIK_FTOR_CACHE_TTL);
+            if cache.len() >= KODIK_FTOR_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            normalized_url.into_boxed_str(),
+            CachedFtorStreams {
+                streams,
+                fetched_at: Instant::now(),
+            },
+        );
     }
 
     async fn get_bytes(
@@ -737,32 +794,18 @@ struct FtorLink<'a> {
     src: Option<Cow<'a, str>>,
 }
 
-/// Picks the best matching validated stream from a Kodik `/ftor` JSON response.
-pub fn pick_ftor_stream(
+fn parse_all_ftor_streams(
     json_bytes: &[u8],
-    preferred_quality: VideoQuality,
     referer: &str,
-) -> Result<ResolvedStream, NetError> {
+) -> Result<Vec<(VideoQuality, ResolvedStream)>, NetError> {
     let parsed: FtorResponse<'_> = sonic_rs::from_slice(json_bytes)?;
-    let order: [(VideoQuality, &str); 3] = match preferred_quality {
-        VideoQuality::Q1080 => [
-            (VideoQuality::Q1080, "1080"),
-            (VideoQuality::Q720, "720"),
-            (VideoQuality::Q480, "480"),
-        ],
-        VideoQuality::Q720 => [
-            (VideoQuality::Q720, "720"),
-            (VideoQuality::Q1080, "1080"),
-            (VideoQuality::Q480, "480"),
-        ],
-        VideoQuality::Q480 => [
-            (VideoQuality::Q480, "480"),
-            (VideoQuality::Q720, "720"),
-            (VideoQuality::Q1080, "1080"),
-        ],
-    };
-
-    for (quality, key) in order {
+    let candidates = [
+        (VideoQuality::Q1080, "1080"),
+        (VideoQuality::Q720, "720"),
+        (VideoQuality::Q480, "480"),
+    ];
+    let mut out = Vec::with_capacity(3);
+    for (quality, key) in candidates {
         let Some(entries) = parsed.links.get(key) else {
             continue;
         };
@@ -774,19 +817,56 @@ pub fn pick_ftor_stream(
                 continue;
             };
             if let Ok(url) = validate_stream_url(&decoded) {
-                return Ok(ResolvedStream {
-                    url,
+                out.push((
                     quality,
-                    source: VideoSourceKind::Kodik,
-                    referer: Some(referer.into()),
-                });
+                    ResolvedStream {
+                        url,
+                        quality,
+                        source: VideoSourceKind::Kodik,
+                        referer: Some(referer.into()),
+                    },
+                ));
+                break;
             }
         }
     }
+    if out.is_empty() {
+        return Err(NetError::Decode(SmolStr::from(
+            "kodik /ftor returned no valid HTTPS HLS streams",
+        )));
+    }
+    Ok(out)
+}
 
-    Err(NetError::Decode(SmolStr::from(
-        "kodik /ftor returned no valid HTTPS HLS streams",
-    )))
+fn select_quality(
+    streams: &[(VideoQuality, ResolvedStream)],
+    preferred_quality: VideoQuality,
+) -> Option<ResolvedStream> {
+    let order: [VideoQuality; 3] = match preferred_quality {
+        VideoQuality::Q1080 => [VideoQuality::Q1080, VideoQuality::Q720, VideoQuality::Q480],
+        VideoQuality::Q720 => [VideoQuality::Q720, VideoQuality::Q1080, VideoQuality::Q480],
+        VideoQuality::Q480 => [VideoQuality::Q480, VideoQuality::Q720, VideoQuality::Q1080],
+    };
+    for wanted in order {
+        if let Some((_, stream)) = streams.iter().find(|(q, _)| *q == wanted) {
+            return Some(stream.clone());
+        }
+    }
+    None
+}
+
+/// Picks the best matching validated stream from a Kodik `/ftor` JSON response.
+pub fn pick_ftor_stream(
+    json_bytes: &[u8],
+    preferred_quality: VideoQuality,
+    referer: &str,
+) -> Result<ResolvedStream, NetError> {
+    let streams = parse_all_ftor_streams(json_bytes, referer)?;
+    select_quality(&streams, preferred_quality).ok_or_else(|| {
+        NetError::Decode(SmolStr::from(
+            "kodik /ftor returned no valid HTTPS HLS streams",
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -1002,5 +1082,76 @@ mod tests {
             list[0].episode_links,
             vec![(1, Box::from("//kodik.info/video/999/hash/720p"))]
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_stream_caches_all_qualities_from_ftor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let page_html = r#"<html><script>
+          var domain = "kodikplayer.com";
+          var d_sign = "abc";
+          var pd = "kodikplayer.com";
+          var pd_sign = "def";
+          var ref = "";
+          var ref_sign = "ghi";
+          var type = "seria";
+          var hash = "1234";
+          var id = "99";
+          var urlParams = '{"d":"kodikplayer.com","d_sign":"abc","pd":"kodikplayer.com","pd_sign":"def","ref":"","ref_sign":"ghi","bad_user":false,"cdn_is_working":true}';
+        </script></html>"#;
+        let ftor_json = r#"{"links":{"720":[{"src":"https://stream.example/720.m3u8","type":"application/x-mpegURL"}],"480":[{"src":"https://stream.example/480.m3u8","type":"application/x-mpegURL"}]}}"#;
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let (ct, body) = if req.starts_with("POST ") {
+                    ("application/json", ftor_json)
+                } else {
+                    ("text/html", page_html)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let base = format!("http://{addr}");
+        let client = KodikClient::with_bases(net, base.clone(), base.clone());
+        let cancel = CancellationToken::new();
+        let page_url = format!("{base}/seria/99/1234/720p");
+
+        let s720 = client
+            .resolve_stream(&page_url, VideoQuality::Q720, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(s720.quality, VideoQuality::Q720);
+        assert_eq!(s720.url.as_str(), "https://stream.example/720.m3u8");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let s480 = client
+            .resolve_stream(&page_url, VideoQuality::Q480, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(s480.quality, VideoQuality::Q480);
+        assert_eq!(s480.url.as_str(), "https://stream.example/480.m3u8");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

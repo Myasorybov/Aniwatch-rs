@@ -18,6 +18,20 @@ fn ffi_client_boots_persists_collection_and_streams_events() {
     )
     .unwrap();
 
+    assert!(client
+        .start_hls_proxy_session("https://example.com/video.mp4".to_owned(), None, 0)
+        .is_none());
+    let hls = client
+        .start_hls_proxy_session(
+            "https://cache.libria.fun/videos/1/720.m3u8".to_owned(),
+            None,
+            0,
+        )
+        .expect("should start loopback HLS proxy session");
+    assert!(hls.local_url().starts_with("http://127.0.0.1:"));
+    assert!(hls.local_url().ends_with(".m3u8"));
+    hls.shutdown();
+
     let stream = client.subscribe();
     client
         .set_watch_status(1535, FfiWatchStatus::Watching, 5)

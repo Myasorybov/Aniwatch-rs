@@ -69,7 +69,7 @@ impl CatalogView {
         prefer_russian: bool,
         censorship_enabled: bool,
     ) -> Self {
-        let mut view = Self {
+        let view = Self {
             prefer_russian,
             censorship_enabled,
             query: String::new(),
@@ -94,8 +94,14 @@ impl CatalogView {
             error: None,
             prefetched: HashSet::new(),
         };
-        view.dispatch_search(1, bridge);
+        let _ = bridge;
         view
+    }
+
+    pub fn ensure_loaded(&mut self, bridge: &CoreBridge) {
+        if self.grid.is_empty() && !self.loading && self.error.is_none() {
+            self.dispatch_search(1, bridge);
+        }
     }
 
     pub fn focus_search(&mut self) {

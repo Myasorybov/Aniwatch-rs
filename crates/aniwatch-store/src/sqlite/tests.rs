@@ -139,3 +139,29 @@ fn downloads_crud_and_interrupted_recovery() {
     assert_eq!(deleted_path.as_deref(), Some("/tmp/frieren_01.mp4"));
     assert_eq!(store.list_downloads().unwrap().len(), 1);
 }
+
+#[test]
+fn file_backed_wal_allows_read_during_write_lock() {
+    let dir = std::env::temp_dir().join(format!(
+        "aniwatch-wal-ro-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_path = dir.join("store.sqlite");
+    let store = SqliteStore::open(&db_path).unwrap();
+    assert!(store.read_conn.is_some());
+
+    store.set_setting_raw("k", b"hello", 1000).unwrap();
+
+    // Hold the writer mutex while executing a read through the dedicated read-only WAL connection.
+    let _write_guard = store.conn.lock();
+    let got = store.get_setting_raw("k").unwrap();
+    assert_eq!(got.as_deref(), Some(b"hello".as_slice()));
+    drop(_write_guard);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -34,9 +34,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import dev.aniwatch.core.posterVariant
 import dev.aniwatch.ui.theme.AniType
 import dev.aniwatch.ui.theme.LocalPalette
@@ -93,8 +96,15 @@ fun LocalBlobImage(
         if (path == null) {
             placeholder()
         } else {
+            val context = LocalContext.current
+            val request = remember(path, context) {
+                ImageRequest.Builder(context)
+                    .data(File(path))
+                    .diskCachePolicy(CachePolicy.DISABLED)
+                    .build()
+            }
             AsyncImage(
-                model = remember(path) { File(path) },
+                model = request,
                 contentDescription = contentDescription,
                 contentScale = contentScale,
                 modifier = Modifier.fillMaxSize(),

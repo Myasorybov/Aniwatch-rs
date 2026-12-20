@@ -124,6 +124,9 @@ pub struct AniwatchApp {
     pub(super) cache: L1ImageCache,
     nav: Navigation,
     pub(super) theme_skin: ThemeSkin,
+    last_applied_skin: Option<(ThemeSkin, u32, bool)>,
+    airing_requested: bool,
+    started_at: Instant,
     pub(super) censorship_enabled: bool,
     pub(super) net_health: NetHealth,
     pub(super) active_downloads: usize,
@@ -168,37 +171,25 @@ impl AniwatchApp {
         let prefer_ru = saved_settings.prefer_russian_titles;
         let censorship_enabled = saved_settings.censorship_enabled;
 
-        let completed_ids: HashSet<MediaId> = bridge
-            .core()
-            .list_collection()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter(|e| e.status == WatchStatus::Completed)
-                    .map(|e| e.media_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let collection = bridge.core().list_collection().unwrap_or_default();
+        let completed_ids: HashSet<MediaId> = collection
+            .iter()
+            .filter(|e| e.status == WatchStatus::Completed)
+            .map(|e| e.media_id)
+            .collect();
+        let my_ids: HashSet<MediaId> = collection
+            .iter()
+            .filter(|e| e.status != WatchStatus::Dropped)
+            .map(|e| e.media_id)
+            .collect();
 
         let home = HomeView::new(prefer_ru);
         let catalog = CatalogView::new(&bridge, completed_ids, prefer_ru, censorship_enabled);
         let mut library = LibraryView::new(prefer_ru);
         library.reload_tags(&bridge);
         bridge.dispatch(CoreCommand::LoadLibraryInsights);
-        bridge.dispatch(CoreCommand::LoadPersonalRecommendations);
         bridge.dispatch(CoreCommand::FlushPendingSync);
         let mut calendar = CalendarView::new(prefer_ru);
-        let my_ids: HashSet<MediaId> = bridge
-            .core()
-            .list_collection()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter(|e| e.status != WatchStatus::Dropped)
-                    .map(|e| e.media_id)
-                    .collect()
-            })
-            .unwrap_or_default();
         calendar.set_my_media_ids(my_ids);
         let last_window_size = bridge
             .core()
@@ -218,6 +209,9 @@ impl AniwatchApp {
             cache: L1ImageCache::with_defaults(),
             nav: Navigation::new(),
             theme_skin,
+            last_applied_skin: None,
+            airing_requested: false,
+            started_at: Instant::now(),
             censorship_enabled,
             net_health,
             active_downloads: 0,
@@ -525,6 +519,30 @@ impl AniwatchApp {
             self.recover_network(ctx, true);
         }
     }
+    pub(super) fn trigger_stage1_warmup(&mut self) {
+        self.catalog.ensure_loaded(&self.bridge);
+        if !self.airing_requested {
+            self.airing_requested = true;
+            self.bridge.dispatch(CoreCommand::LoadAiringSchedule);
+        }
+    }
+
+    fn sync_skin(&mut self, ctx: &mut Context) {
+        let key = (
+            self.theme_skin,
+            self.settings.glass_tint.to_bits(),
+            self.settings.reduce_transparency,
+        );
+        if self.last_applied_skin != Some(key) {
+            self.last_applied_skin = Some(key);
+            apply_skin(
+                self.theme_skin,
+                self.settings.glass_tint,
+                self.settings.reduce_transparency,
+                ctx,
+            );
+        }
+    }
 }
 
 impl App for AniwatchApp {
@@ -533,14 +551,8 @@ impl App for AniwatchApp {
         if let Some(waker) = ctx.waker() {
             start_deeplink_listener(self.deeplink_inbox.clone(), waker);
         }
-        apply_skin(
-            self.theme_skin,
-            self.settings.glass_tint,
-            self.settings.reduce_transparency,
-            ctx,
-        );
+        self.sync_skin(ctx);
         self.bridge.dispatch(CoreCommand::LoadHome);
-        self.bridge.dispatch(CoreCommand::LoadAiringSchedule);
         self.bridge.dispatch(CoreCommand::LoadDownloads);
         self.bridge.dispatch(CoreCommand::LoadWatchHistory);
         if let Some(link) = self.pending_link.take() {
@@ -571,13 +583,19 @@ impl App for AniwatchApp {
             ctx.request_repaint();
         }
 
+        let active_tab = self.nav.active();
+        if active_tab == NavSection::Catalog {
+            self.catalog.ensure_loaded(&self.bridge);
+        }
+        if !self.airing_requested
+            && (active_tab == NavSection::Calendar
+                || self.started_at.elapsed() >= Duration::from_secs(2))
+        {
+            self.trigger_stage1_warmup();
+        }
+
         self.player_state = self.bridge.latest_player_state();
-        apply_skin(
-            self.theme_skin,
-            self.settings.glass_tint,
-            self.settings.reduce_transparency,
-            ctx,
-        );
+        self.sync_skin(ctx);
 
         let pal = ApplePalette::for_skin(self.theme_skin);
         self.handle_shortcuts(ctx);
@@ -719,12 +737,7 @@ impl App for AniwatchApp {
         }
         if let Some(skin) = next_skin {
             self.theme_skin = skin;
-            apply_skin(
-                skin,
-                self.settings.glass_tint,
-                self.settings.reduce_transparency,
-                ctx,
-            );
+            self.sync_skin(ctx);
         }
 
         self.draw_header(ctx, pal);

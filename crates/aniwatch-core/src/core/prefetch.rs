@@ -71,24 +71,24 @@ impl CoreHandle {
             return;
         }
 
-        let db = Arc::clone(&self.0.db);
         let id = target.media_id;
-        let mut detail = tokio::task::spawn_blocking(move || db.get_media_detail(id))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-
-        if detail.is_none() && !cancel.is_cancelled() {
-            detail = self.fetch_and_store_detail_inner(id, false, cancel).await.ok();
-        }
-
-        if !cancel.is_cancelled() {
-            let cover_url = target
-                .cover_url
-                .as_ref()
-                .or_else(|| detail.as_ref().and_then(|d| d.card.cover_url.as_ref()));
-            if let Some(cover_url) = cover_url {
+        let detail_fut = async {
+            let db = Arc::clone(&self.0.db);
+            let cached = tokio::task::spawn_blocking(move || db.get_media_detail(id))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            if cached.is_some() || cancel.is_cancelled() {
+                cached
+            } else {
+                self.fetch_and_store_detail_inner(id, false, cancel)
+                    .await
+                    .ok()
+            }
+        };
+        let cover_fut = async {
+            if let Some(ref cover_url) = target.cover_url {
                 let images = self.0.images();
                 let _ = images
                     .request_image(
@@ -100,18 +100,65 @@ impl CoreHandle {
                     )
                     .await;
             }
-        }
+        };
+        let video_fut = self.load_video_sources_inner(
+            id,
+            target.mal_id,
+            &target.title,
+            false,
+            cancel,
+        );
+
+        let (detail, (), _) = tokio::join!(detail_fut, cover_fut, video_fut);
 
         if let Some(ref detail) = detail {
-            self.warm_banner_blob(detail, LoadPriority::Background, cancel)
-                .await;
+            if !cancel.is_cancelled() {
+                let fallback_cover = async {
+                    if target.cover_url.is_none() {
+                        if let Some(ref cover_url) = detail.card.cover_url {
+                            let images = self.0.images();
+                            let _ = images
+                                .request_image(
+                                    id,
+                                    ImageVariant::Cover,
+                                    cover_url,
+                                    LoadPriority::Background,
+                                    cancel,
+                                )
+                                .await;
+                        }
+                    }
+                };
+                tokio::join!(
+                    self.warm_banner_blob(detail, LoadPriority::Background, cancel),
+                    fallback_cover,
+                );
+            }
         }
+    }
 
-        if !cancel.is_cancelled() {
-            let _ = self
-                .load_video_sources_inner(id, target.mal_id, &target.title, false, cancel)
-                .await;
-        }
+    /// Synchronously reads cached image bytes from L2 disk `BlobStore`.
+    pub fn read_cached_image_bytes_sync(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+    ) -> Result<Option<Bytes>, CoreError> {
+        self.0.images().read_cached_bytes_sync(media_id, variant)
+    }
+
+    /// Downloads an image from L3 network and persists it to L2 `BlobStore`.
+    pub async fn fetch_and_store_image(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+        url: SafeImageUrl,
+        priority: LoadPriority,
+        cancel: CancellationToken,
+    ) -> Result<Bytes, CoreError> {
+        self.0
+            .images()
+            .fetch_and_store_image(media_id, variant, &url, priority, &cancel)
+            .await
     }
 
     /// Requests an image via L2 `BlobStore` -> L3 `Singleflight` + `PriorityScheduler`.

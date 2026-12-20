@@ -29,6 +29,7 @@ pub(super) fn draw_comments_section(
     if view.detail.is_none() {
         return;
     }
+    view.ensure_comments_loaded(bridge);
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)

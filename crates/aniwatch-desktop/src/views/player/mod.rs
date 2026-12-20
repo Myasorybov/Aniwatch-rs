@@ -168,6 +168,7 @@ pub struct PlayerView {
     pub(super) auto_next_cancelled: bool,
     pub(super) ed_auto_next: EdAutoNextState,
     pub(super) was_finished: bool,
+    pub(super) next_ep_prefetched_for: Option<(MediaId, u16)>,
     pub(super) ep_query: String,
     pub(super) ep_block: usize,
     pub(super) ep_reverse: bool,
@@ -228,6 +229,7 @@ impl PlayerView {
             auto_next_cancelled: false,
             ed_auto_next: EdAutoNextState::default(),
             was_finished: false,
+            next_ep_prefetched_for: None,
             ep_query: String::new(),
             ep_block: 0,
             ep_reverse: false,
@@ -418,15 +420,13 @@ impl PlayerView {
     }
 
     pub fn open_session(&mut self, meta: &PlayerSessionMeta, bridge: &CoreBridge) {
-        if !matches!(self.player_state, PlayerState::Idle) {
-            bridge.stop_player();
-        }
         self.session = Some(meta.clone());
         self.opening_skip = Self::episode_opening_skip(&meta.episodes, meta.episode);
         self.ending_skip = None;
         self.auto_fallback_used = false;
         self.last_rpc_state = None;
         self.pending_translation_switch = None;
+        self.next_ep_prefetched_for = None;
         self.ep_query.clear();
         self.ep_block = 0;
         self.seek_pct = 0.0;
@@ -681,21 +681,6 @@ impl PlayerView {
         if self.opening_skip.is_some() || self.ending_skip.is_some() {
             bridge.set_player_skip_times(self.opening_skip, self.ending_skip);
         }
-
-        // Pre-resolve the next episode's stream URL in the background for instant episode switching.
-        if let Some(next_ep) = self.next_episode() {
-            if let Ok(ep) = EpisodeNumber::try_from(next_ep) {
-                if let Some(ref s) = self.session {
-                    bridge.dispatch(CoreCommand::PrefetchStream {
-                        media_id: s.media_id,
-                        source: s.source,
-                        translation_id: s.translation_id.clone(),
-                        episode: ep,
-                        quality: s.quality,
-                    });
-                }
-            }
-        }
     }
 
     #[must_use]
@@ -713,9 +698,7 @@ impl PlayerView {
         s.episodes.numbers.get(idx + 1).copied()
     }
 
-    pub(super) fn switch_episode(&mut self, ep_num: u16, ctx: &mut Context, bridge: &CoreBridge) {
-        bridge.stop_player();
-        self.release_video_texture(ctx);
+    pub(super) fn switch_episode(&mut self, ep_num: u16, _ctx: &mut Context, bridge: &CoreBridge) {
         self.last_request = None;
         self.seek_pct = 0.0;
         self.seek_dragging = false;
@@ -923,6 +906,31 @@ impl PlayerView {
                             duration_sec: dur_s,
                             is_adult: false,
                         }));
+                }
+
+                // Late prefetch of the next episode (near the end or before ED) so
+                // resolved URLs and standby HLS proxy segments stay fresh for auto-next.
+                if is_playing && dur_s > 0 {
+                    if let Some(next_ep) = self.next_episode() {
+                        let near_end = dur_s.saturating_sub(pos_s) <= 90
+                            || u64::from(pos_s) * 100 >= u64::from(dur_s) * 80
+                            || self
+                                .ending_skip
+                                .is_some_and(|ed| pos_s.saturating_add(30) >= ed.start_sec);
+                        if near_end && self.next_ep_prefetched_for != Some((s.media_id, next_ep)) {
+                            self.next_ep_prefetched_for = Some((s.media_id, next_ep));
+                            if let Ok(ep) = EpisodeNumber::try_from(next_ep) {
+                                bridge.dispatch(CoreCommand::PrefetchStream {
+                                    media_id: s.media_id,
+                                    source: s.source,
+                                    translation_id: s.translation_id.clone(),
+                                    episode: ep,
+                                    quality: s.quality,
+                                    resume_sec: 0,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1477,6 +1485,7 @@ mod tests {
             auto_next_cancelled: false,
             ed_auto_next: super::EdAutoNextState::default(),
             was_finished: false,
+            next_ep_prefetched_for: None,
             ep_query: String::new(),
             ep_block: 0,
             ep_reverse: false,

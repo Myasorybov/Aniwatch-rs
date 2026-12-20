@@ -61,6 +61,56 @@ impl ImagePipeline {
         }
     }
 
+    /// Synchronously reads cached image bytes from L2 disk `BlobStore` (falling back
+    /// from `Thumb` to `Cover` so Calendar/Lists reuse cached covers).
+    pub fn read_cached_bytes_sync(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+    ) -> Result<Option<Bytes>, CoreError> {
+        let now_ms = now_unix_ms();
+        if let Some(bytes) = self.blobs.get_bytes(media_id, variant, now_ms)? {
+            return Ok(Some(bytes));
+        }
+        if variant == ImageVariant::Thumb {
+            return Ok(self.blobs.get_bytes(media_id, ImageVariant::Cover, now_ms)?);
+        }
+        Ok(None)
+    }
+
+    /// Downloads an image from L3 network (`Singleflight` + `PriorityScheduler`) and persists
+    /// the downloaded bytes to `BlobStore`.
+    pub async fn fetch_and_store_image(
+        &self,
+        media_id: MediaId,
+        variant: ImageVariant,
+        url: &SafeImageUrl,
+        priority: LoadPriority,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let bytes = self
+            .net
+            .fetch_image_bytes(url, priority, cancel)
+            .await?;
+
+        let blobs = Arc::clone(&self.blobs);
+        let to_store = bytes.clone();
+        let put_res = tokio::task::spawn_blocking(move || {
+            blobs.put(media_id, variant, &to_store, now_unix_ms())
+        })
+        .await?;
+
+        if let Err(err) = put_res {
+            tracing::warn!(media_id = media_id.get(), ?variant, %err, "failed to persist image blob");
+        }
+
+        Ok(bytes)
+    }
+
     /// Resolves an image from L2 disk `BlobStore`, or falls back to L3 network fetch
     /// (`Singleflight` + `PriorityScheduler`) and persists the downloaded bytes to `BlobStore`.
     pub async fn request_image(
@@ -93,27 +143,8 @@ impl ImagePipeline {
             return Ok(bytes);
         }
 
-        if cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-
-        let bytes = self
-            .net
-            .fetch_image_bytes(url, priority, cancel)
-            .await?;
-
-        let blobs = Arc::clone(&self.blobs);
-        let to_store = bytes.clone();
-        let put_res = tokio::task::spawn_blocking(move || {
-            blobs.put(media_id, variant, &to_store, now_unix_ms())
-        })
-        .await?;
-
-        if let Err(err) = put_res {
-            tracing::warn!(media_id = media_id.get(), ?variant, %err, "failed to persist image blob");
-        }
-
-        Ok(bytes)
+        self.fetch_and_store_image(media_id, variant, url, priority, cancel)
+            .await
     }
 
     /// Ensures an image is cached on disk and returns its `PathBuf` without reading

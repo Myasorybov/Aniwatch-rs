@@ -24,8 +24,23 @@ pub fn warm_detail_header_textures(
     cache: &mut crate::image_cache::L1ImageCache,
     bridge: &crate::runtime::CoreBridge,
 ) -> (Option<Texture>, Option<Texture>) {
+    warm_detail_header_textures_for_width(detail, priority, 1600.0, cache, bridge)
+}
+
+pub fn warm_detail_header_textures_for_width(
+    detail: &aniwatch_types::MediaDetail,
+    priority: aniwatch_types::LoadPriority,
+    viewport_w: f32,
+    cache: &mut crate::image_cache::L1ImageCache,
+    bridge: &crate::runtime::CoreBridge,
+) -> (Option<Texture>, Option<Texture>) {
     let banner = detail.banner_url.as_ref().and_then(|url| {
-        bridge.cached_image(cache, DecodedImageKey::banner(url), Some(url), priority)
+        bridge.cached_image(
+            cache,
+            DecodedImageKey::banner_for_width(url, viewport_w),
+            Some(url),
+            priority,
+        )
     });
     let cover = detail
         .card
@@ -94,8 +109,13 @@ pub(super) fn draw_hero(
     let banner_rect = Rect::from_min_size(ui.cursor, vec2(ui.available_width(), 336.0));
     ui.space(36.0);
 
-    let (banner_tex, poster_tex) =
-        warm_detail_header_textures(detail, LoadPriority::Visible, cache, bridge);
+    let (banner_tex, poster_tex) = warm_detail_header_textures_for_width(
+        detail,
+        LoadPriority::Visible,
+        banner_rect.width(),
+        cache,
+        bridge,
+    );
 
     {
         let mut p = ui.painter();

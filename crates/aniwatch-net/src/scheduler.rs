@@ -15,6 +15,7 @@ pub enum RequestLane {
     ApiCritical = 0,
     ImageVisible = 1,
     ImagePrefetch = 2,
+    ApiBackground = 3,
 }
 
 impl From<LoadPriority> for RequestLane {
@@ -33,6 +34,7 @@ pub struct PriorityScheduler {
     api_critical: Arc<Semaphore>,
     image_visible: Arc<Semaphore>,
     image_prefetch: Arc<Semaphore>,
+    api_background: Arc<Semaphore>,
     in_flight: AtomicU16,
 }
 
@@ -54,6 +56,7 @@ impl Drop for InFlightGuard<'_> {
 
 impl PriorityScheduler {
     pub const API_CRITICAL_LIMIT: usize = 4;
+    pub const API_BACKGROUND_LIMIT: usize = 4;
     pub const IMAGE_VISIBLE_LIMIT: usize = 8;
     pub const IMAGE_PREFETCH_LIMIT: usize = 4;
 
@@ -72,6 +75,7 @@ impl PriorityScheduler {
             api_critical: Arc::new(Semaphore::new(api_critical.max(1))),
             image_visible: Arc::new(Semaphore::new(image_visible.max(1))),
             image_prefetch: Arc::new(Semaphore::new(image_prefetch.max(1))),
+            api_background: Arc::new(Semaphore::new(Self::API_BACKGROUND_LIMIT)),
             in_flight: AtomicU16::new(0),
         }
     }
@@ -86,6 +90,7 @@ impl PriorityScheduler {
             RequestLane::ApiCritical => &self.api_critical,
             RequestLane::ImageVisible => &self.image_visible,
             RequestLane::ImagePrefetch => &self.image_prefetch,
+            RequestLane::ApiBackground => &self.api_background,
         }
     }
 
@@ -201,5 +206,21 @@ mod tests {
             .await;
         assert_eq!(res, Err(NetError::Cancelled));
         assert_eq!(scheduler.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn background_lane_saturation_does_not_block_api_critical() {
+        let scheduler = PriorityScheduler::new();
+        let _bg_permits = scheduler
+            .api_background
+            .acquire_many(PriorityScheduler::API_BACKGROUND_LIMIT as u32)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let val = scheduler
+            .run(RequestLane::ApiCritical, &cancel, || async { Ok(42u32) })
+            .await
+            .unwrap();
+        assert_eq!(val, 42);
     }
 }

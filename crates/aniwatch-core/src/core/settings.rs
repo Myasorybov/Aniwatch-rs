@@ -43,6 +43,9 @@ impl CoreHandle {
             }
         }
         self.0.db.clear_caches()?;
+        self.0.video_sources.lock().clear();
+        self.0.resolved_streams.lock().clear();
+        self.0.standby_hls.lock().clear();
         let stats = BlobStats {
             count: 0,
             total_bytes: 0,
@@ -96,6 +99,10 @@ impl CoreHandle {
         *self.0.clients.write() = new_clients;
         self.0.video_sources.lock().clear();
         self.0.resolved_streams.lock().clear();
+        self.0.standby_hls.lock().clear();
+        let _ = self.0.db.delete_swr_prefix("video_sources:v1:");
+        let _ = self.0.db.delete_swr_prefix("recommendations:v1:");
+        let _ = self.0.db.delete_swr_prefix("search:v1:");
         self.0.anilist_blocked_until_ms.store(0, Ordering::Relaxed);
         self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
         Ok(())

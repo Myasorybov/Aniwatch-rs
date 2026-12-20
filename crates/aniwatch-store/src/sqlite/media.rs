@@ -52,7 +52,7 @@ impl SqliteStore {
     /// Fetches a cached `MediaCard` by `MediaId`.
     pub fn get_media_card(&self, media_id: MediaId) -> Result<Option<MediaCard>, StoreError> {
         let blob: Option<Vec<u8>> = {
-            let conn = self.conn.lock();
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
                 "SELECT payload_blob FROM media_cards WHERE media_id = ?1",
             )?;
@@ -107,21 +107,26 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Fetches a cached `MediaDetail` by `MediaId`.
-    pub fn get_media_detail(&self, media_id: MediaId) -> Result<Option<MediaDetail>, StoreError> {
-        let blob: Option<Vec<u8>> = {
-            let conn = self.conn.lock();
+    /// Fetches a cached `MediaDetail` and its `updated_at_ms` timestamp by `MediaId`.
+    pub fn get_media_detail_with_age(
+        &self,
+        media_id: MediaId,
+    ) -> Result<Option<(MediaDetail, u64)>, StoreError> {
+        let row: Option<(Vec<u8>, i64)> = {
+            let conn = self.read_conn();
             let mut stmt = conn.prepare_cached(
-                "SELECT payload_blob FROM media_details WHERE media_id = ?1",
+                "SELECT payload_blob, updated_at_ms FROM media_details WHERE media_id = ?1",
             )?;
-            stmt.query_row(params![i64::from(media_id.get())], |r| r.get(0))
-                .optional()?
+            stmt.query_row(params![i64::from(media_id.get())], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
         };
-        let Some(b) = blob else {
+        let Some((b, updated_at_i64)) = row else {
             return Ok(None);
         };
         match postcard::from_bytes(&b) {
-            Ok(detail) => Ok(Some(detail)),
+            Ok(detail) => Ok(Some((detail, u64::try_from(updated_at_i64).unwrap_or(0)))),
             Err(err) => {
                 tracing::warn!(
                     media_id = media_id.get(),
@@ -135,6 +140,11 @@ impl SqliteStore {
                 Ok(None)
             }
         }
+    }
+
+    /// Fetches a cached `MediaDetail` by `MediaId`.
+    pub fn get_media_detail(&self, media_id: MediaId) -> Result<Option<MediaDetail>, StoreError> {
+        Ok(self.get_media_detail_with_age(media_id)?.map(|(d, _)| d))
     }
 
     /// Batch-upserts all cards in a `MediaCardTable` inside a single SQLite transaction

@@ -294,15 +294,36 @@ impl CoreHandle {
             1440
         };
 
+        let hls_proxy_session = if is_hls_playlist_url(stream.url.as_str()) {
+            self.start_hls_proxy_session(&stream.url, stream.referer.as_deref(), 0)
+        } else {
+            None
+        };
+        let is_proxied = hls_proxy_session.is_some();
+        let ffmpeg_input_url = hls_proxy_session
+            .as_ref()
+            .map_or(stream.url.as_str(), aniwatch_net::HlsProxySession::local_url);
+        let ffmpeg_referer = if is_proxied {
+            None
+        } else {
+            stream.referer.as_deref()
+        };
+        let ffmpeg_proxy_env = if is_proxied {
+            None
+        } else {
+            proxy_env.as_deref()
+        };
+
         let ffmpeg_res = self
             .run_ffmpeg_remux(
                 req.media_id,
                 req.episode,
-                stream.url.as_str(),
-                stream.referer.as_deref(),
+                ffmpeg_input_url,
+                ffmpeg_referer,
                 &part_mp4,
                 duration_hint,
-                proxy_env.as_deref(),
+                ffmpeg_proxy_env,
+                is_proxied,
                 &cancel,
                 true,
             )
@@ -317,6 +338,7 @@ impl CoreHandle {
                 }
             }
             Err(FfmpegOutcome::Cancelled) => {
+                drop(hls_proxy_session);
                 let _ = tokio::fs::remove_file(&part_mp4).await;
                 self.finish_download_cancelled(req.media_id, req.episode);
                 drop(permit);
@@ -330,11 +352,12 @@ impl CoreHandle {
                     .run_ffmpeg_remux(
                         req.media_id,
                         req.episode,
-                        stream.url.as_str(),
-                        stream.referer.as_deref(),
+                        ffmpeg_input_url,
+                        ffmpeg_referer,
                         &part_mkv,
                         duration_hint,
-                        proxy_env.as_deref(),
+                        ffmpeg_proxy_env,
+                        is_proxied,
                         &cancel,
                         false,
                     )
@@ -348,6 +371,7 @@ impl CoreHandle {
                         }
                     }
                     Err(FfmpegOutcome::Cancelled) => {
+                        drop(hls_proxy_session);
                         let _ = tokio::fs::remove_file(&part_mkv).await;
                         self.finish_download_cancelled(req.media_id, req.episode);
                         drop(permit);
@@ -361,6 +385,7 @@ impl CoreHandle {
             }
             Err(FfmpegOutcome::NotAvailable) => None,
         };
+        drop(hls_proxy_session);
 
         let resolved_final = match final_path {
             Some(v) => Ok(v),
@@ -458,6 +483,7 @@ impl CoreHandle {
         dest_part: &Path,
         duration_hint_sec: u32,
         proxy_url: Option<&str>,
+        is_proxied: bool,
         cancel: &CancellationToken,
         mp4_faststart: bool,
     ) -> Result<u64, FfmpegOutcome> {
@@ -470,16 +496,22 @@ impl CoreHandle {
             .arg("-nostats")
             .arg("-y");
 
-        let mut headers = String::new();
-        if let Some(ref_url) = referer {
-            if !ref_url.is_empty() {
-                headers.push_str("Referer: ");
-                headers.push_str(ref_url);
-                headers.push_str("\r\n");
+        if is_proxied {
+            cmd.env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost");
+        } else {
+            let mut headers = String::new();
+            if let Some(ref_url) = referer {
+                if !ref_url.is_empty() {
+                    headers.push_str("Referer: ");
+                    headers.push_str(ref_url);
+                    headers.push_str("\r\n");
+                }
             }
+            headers.push_str("User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\r\n");
+            cmd.arg("-headers").arg(headers);
+            cmd.arg("-http_persistent").arg("1");
         }
-        headers.push_str("User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\r\n");
-        cmd.arg("-headers").arg(headers);
         cmd.arg("-i").arg(url).arg("-c").arg("copy");
         if mp4_faststart {
             cmd.arg("-movflags").arg("+faststart");

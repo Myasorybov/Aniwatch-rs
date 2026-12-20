@@ -312,11 +312,19 @@ impl ActiveRenderer {
     }
 }
 
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_embedded_session(
-    req: &MpvLaunchRequest,
+    mut req: MpvLaunchRequest,
     core: &CoreHandle,
-    hls_session: Option<HlsProxySession>,
+    mut hls_session: Option<HlsProxySession>,
     state_tx: &watch::Sender<PlayerState>,
     frame_slot: &Arc<PlMutex<Option<VideoFrame>>>,
     frame_pool: &Arc<PlMutex<Vec<Vec<u8>>>>,
@@ -324,7 +332,9 @@ pub(super) fn run_embedded_session(
     waker: &Arc<PlMutex<Option<Waker>>>,
     mut ipc_rx: mpsc::UnboundedReceiver<PlayerIpcCmd>,
     cancel: &CancellationToken,
+    embedded_alive: Arc<AtomicBool>,
 ) {
+    let _alive_guard = AliveGuard(embedded_alive);
     let is_proxied = hls_session.is_some();
     let prefs = core.get_player_state_prefs().unwrap_or_default();
     let adv_prefs = core.get_player_advanced_prefs().unwrap_or_default();
@@ -406,7 +416,8 @@ pub(super) fn run_embedded_session(
                 "demuxer-lavf-o",
                 "http_multiple=0,http_persistent=1,seg_max_retry=3",
             );
-            let _ = mpv.set_option("demuxer-lavf-analyzeduration", "2");
+            let _ = mpv.set_option("demuxer-lavf-probesize", "1048576");
+            let _ = mpv.set_option("demuxer-lavf-analyzeduration", "1");
             mpv.set_option("network-timeout", "15")?;
             if !is_proxied {
                 mpv.set_option("user-agent", STREAM_USER_AGENT)?;
@@ -614,7 +625,7 @@ pub(super) fn run_embedded_session(
         return;
     }
 
-    let episode_num = EpisodeNumber::try_from(req.episode).ok();
+    let mut episode_num = EpisodeNumber::try_from(req.episode).ok();
     let mut position_sec: u32 = req.resume_sec;
     let mut duration_sec: u32 = 0;
     let mut buffered_sec: u32 = 0;
@@ -637,7 +648,9 @@ pub(super) fn run_embedded_session(
         .and_then(|(s, e)| SkipSegment::new(u32::from(s), u32::from(e)));
     let mut active_ending_skip: Option<SkipSegment> = None;
     let mut file_loaded = false;
+    let mut finished_emitted = false;
     let mut last_save = Instant::now();
+    let mut save_position_needed = false;
     let mut amd_probe = amd_sr::Probe::new(current_upscale);
     let mut output_w = 0;
     let mut last_emit = Instant::now();
@@ -655,20 +668,90 @@ pub(super) fn run_embedded_session(
 
         while let Ok(cmd) = ipc_rx.try_recv() {
             match cmd {
+                PlayerIpcCmd::LoadMedia {
+                    req: next_req,
+                    hls_session: next_hls,
+                } => {
+                    if duration_sec > 0 && position_sec > 0 && !finished_emitted {
+                        if let Some(ep) = episode_num {
+                            core.dispatch(CoreCommand::SaveWatchPosition {
+                                media_id: req.media_id,
+                                episode: ep,
+                                position_sec,
+                                duration_sec,
+                            });
+                        }
+                    }
+                    hls_session = next_hls;
+                    req = *next_req;
+                    episode_num = EpisodeNumber::try_from(req.episode).ok();
+                    position_sec = req.resume_sec;
+                    duration_sec = 0;
+                    buffered_sec = 0;
+                    paused = false;
+                    buffering = true;
+                    file_loaded = false;
+                    finished_emitted = false;
+                    op_skipped = false;
+                    active_opening_skip = req
+                        .opening_skip
+                        .and_then(|(s, e)| SkipSegment::new(u32::from(s), u32::from(e)));
+                    active_ending_skip = None;
+                    tracks_slot.lock().clear();
+
+                    let next_upscale = effective_upscale_mode(req.upscale_mode);
+                    if next_upscale != current_upscale {
+                        current_upscale = next_upscale;
+                        amd_probe = amd_sr::Probe::new(current_upscale);
+                        let _ = apply_embedded_upscale_mode(&mpv, current_upscale, is_gpu);
+                        dims.update(video_w, video_h, is_gpu, current_upscale);
+                    }
+                    let _ = mpv.set_option("force-media-title", req.title.as_str());
+                    let start_val = if req.resume_sec > 0 {
+                        req.resume_sec.to_string()
+                    } else {
+                        "0".to_owned()
+                    };
+                    let _ = mpv.set_option("start", &start_val);
+                    if !req.source.is_local() && hls_session.is_none() {
+                        let ref_val = req.referer.as_deref().unwrap_or("");
+                        let _ = mpv.set_option("referrer", ref_val);
+                    } else {
+                        let _ = mpv.set_option("referrer", "");
+                    }
+                    let _ = mpv.set_flag_async("pause", false);
+
+                    let next_source_arg = hls_session
+                        .as_ref()
+                        .map(|s| s.local_url().to_owned())
+                        .unwrap_or_else(|| req.source.as_mpv_arg());
+                    if let Err(err) = mpv.command(&["loadfile", &next_source_arg, "replace"]) {
+                        tracing::warn!(error = %err, source = %next_source_arg, "embedded mpv loadfile replace failed");
+                        if !cancel.is_cancelled() {
+                            state_tx.send_replace(PlayerState::Error(SmolStr::from(err)));
+                            wake_ui(waker);
+                        }
+                    }
+                    last_save = Instant::now();
+                    force_emit = false;
+                }
                 PlayerIpcCmd::TogglePause => {
                     paused = !paused;
                     if let Err(err) = mpv.set_flag_async("pause", paused) {
                         tracing::warn!(error = %err, paused, "failed to toggle pause");
                     }
+                    save_position_needed = true;
                     wake_render(&signal, true);
                     force_emit = true;
                 }
                 PlayerIpcCmd::SeekTo(sec) => {
                     pending_seek_to = Some(sec);
                     pending_seek_rel = 0;
+                    save_position_needed = true;
                 }
                 PlayerIpcCmd::SeekRelative(delta) => {
                     pending_seek_rel = pending_seek_rel.saturating_add(delta);
+                    save_position_needed = true;
                 }
                 PlayerIpcCmd::SetVolume(vol) => {
                     pending_volume = Some(vol);
@@ -819,59 +902,8 @@ pub(super) fn run_embedded_session(
                 }
                 DecodedMpvEvent::EndFile { reason, error } => {
                     if reason == MPV_END_FILE_REASON_EOF {
-                        if duration_sec > 0 {
-                            if let Some(ep) = episode_num {
-                                core.dispatch(CoreCommand::SaveWatchPosition {
-                                    media_id: req.media_id,
-                                    episode: ep,
-                                    position_sec: duration_sec,
-                                    duration_sec,
-                                });
-                            }
-                        }
-                        if !cancel.is_cancelled() {
-                            state_tx.send_replace(PlayerState::Finished {
-                                media_id: req.media_id,
-                                episode: req.episode,
-                            });
-                            wake_ui(waker);
-                        }
-                        should_exit = true;
-                        break;
-                    } else if reason == MPV_END_FILE_REASON_ERROR {
-                        let msg = error_string(error);
-                        tracing::warn!(error = %msg, "embedded mpv playback error");
-                        if !cancel.is_cancelled() {
-                            state_tx.send_replace(PlayerState::Error(SmolStr::from(msg)));
-                            wake_ui(waker);
-                        }
-                        should_exit = true;
-                        break;
-                    }
-                }
-                DecodedMpvEvent::PropertyChange {
-                    reply_userdata,
-                    value,
-                } => match (reply_userdata, value) {
-                    (PROP_TIME_POS, DecodedMpvProperty::Double(val)) => {
-                        position_sec = val.max(0.0) as u32;
-                        if val > 0.0 {
-                            file_loaded = true;
-                        }
-                    }
-                    (PROP_DURATION, DecodedMpvProperty::Double(val)) => {
-                        duration_sec = val.max(0.0) as u32;
-                        if val > 0.0 {
-                            file_loaded = true;
-                        }
-                        dirty_state = true;
-                    }
-                    (PROP_PAUSE, DecodedMpvProperty::Flag(val)) => {
-                        paused = val;
-                        dirty_state = true;
-                    }
-                    (PROP_EOF, DecodedMpvProperty::Flag(val)) => {
-                        if val {
+                        if file_loaded && !finished_emitted {
+                            finished_emitted = true;
                             if duration_sec > 0 {
                                 if let Some(ep) = episode_num {
                                     core.dispatch(CoreCommand::SaveWatchPosition {
@@ -889,8 +921,64 @@ pub(super) fn run_embedded_session(
                                 });
                                 wake_ui(waker);
                             }
-                            should_exit = true;
-                            break;
+                        }
+                    } else if reason == MPV_END_FILE_REASON_ERROR {
+                        let msg = error_string(error);
+                        tracing::warn!(error = %msg, "embedded mpv playback error");
+                        if !cancel.is_cancelled() {
+                            state_tx.send_replace(PlayerState::Error(SmolStr::from(msg)));
+                            wake_ui(waker);
+                        }
+                    }
+                }
+                DecodedMpvEvent::PropertyChange {
+                    reply_userdata,
+                    value,
+                } => match (reply_userdata, value) {
+                    (PROP_TIME_POS, DecodedMpvProperty::Double(val)) => {
+                        position_sec = val.max(0.0) as u32;
+                        if val > 0.0 {
+                            file_loaded = true;
+                        }
+                    }
+                    (PROP_DURATION, DecodedMpvProperty::Double(val)) => {
+                        let next_dur = val.max(0.0) as u32;
+                        if duration_sec == 0 && next_dur > 0 {
+                            save_position_needed = true;
+                        }
+                        duration_sec = next_dur;
+                        if val > 0.0 {
+                            file_loaded = true;
+                        }
+                        dirty_state = true;
+                    }
+                    (PROP_PAUSE, DecodedMpvProperty::Flag(val)) => {
+                        if paused != val {
+                            save_position_needed = true;
+                        }
+                        paused = val;
+                        dirty_state = true;
+                    }
+                    (PROP_EOF, DecodedMpvProperty::Flag(val)) => {
+                        if val && file_loaded && !finished_emitted {
+                            finished_emitted = true;
+                            if duration_sec > 0 {
+                                if let Some(ep) = episode_num {
+                                    core.dispatch(CoreCommand::SaveWatchPosition {
+                                        media_id: req.media_id,
+                                        episode: ep,
+                                        position_sec: duration_sec,
+                                        duration_sec,
+                                    });
+                                }
+                            }
+                            if !cancel.is_cancelled() {
+                                state_tx.send_replace(PlayerState::Finished {
+                                    media_id: req.media_id,
+                                    episode: req.episode,
+                                });
+                                wake_ui(waker);
+                            }
                         }
                     }
                     (PROP_BUFFERING, DecodedMpvProperty::Flag(val)) => {
@@ -951,7 +1039,10 @@ pub(super) fn run_embedded_session(
             }
         }
 
-        if duration_sec > 0 && (dirty_state || last_save.elapsed() >= Duration::from_secs(2)) {
+        if duration_sec > 0
+            && (save_position_needed || last_save.elapsed() >= Duration::from_secs(3))
+        {
+            save_position_needed = false;
             last_save = Instant::now();
             if let Some(ep) = episode_num {
                 core.dispatch(CoreCommand::SaveWatchPosition {
@@ -1120,6 +1211,12 @@ mod tests {
             .expect("create libmpv OpenGL renderer");
         let fbo = egl.ensure_fbo(2560, 1440).expect("create 1440p GL FBO");
         assert!(fbo > 0);
+        let mut small = vec![0u8; 64 * 64 * 4];
+        let small_fbo = egl.ensure_fbo(64, 64).expect("create 64x64 GL FBO");
+        assert!(small_fbo > 0);
+        egl.readback_rgba(64, 64, &mut small);
+        egl.readback_rgba(64, 64, &mut small);
+        assert!(small.chunks_exact(4).all(|px| px[3] == 255));
 
         apply_embedded_upscale_mode(&mpv, PlayerUpscaleMode::Anime4kQuality, true)
             .expect("load Anime4kQuality shaders on GPU renderer");

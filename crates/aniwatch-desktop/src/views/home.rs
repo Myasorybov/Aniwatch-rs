@@ -218,41 +218,40 @@ impl HomeView {
             return;
         }
         let cur = self.spotlight_idx % count;
-        if let Some(&first_id) = self.spotlight_ids.get(cur) {
-            let ready = self
-                .spotlight_details
-                .get(&first_id)
-                .is_some_and(|d| d.banner_url.is_some());
-            if !ready {
-                self.spotlight_requested.insert(first_id);
-                bridge.dispatch(CoreCommand::LoadSpotlight(first_id));
-            }
-        }
+        let mut order = Vec::with_capacity(count);
+        order.push(cur);
         if count > 1 {
-            let mut order = Vec::with_capacity(count);
-            order.push((cur + 1) % count);
-            order.push((cur + count - 1) % count);
+            let next = (cur + 1) % count;
+            if !order.contains(&next) {
+                order.push(next);
+            }
+            let prev = (cur + count - 1) % count;
+            if !order.contains(&prev) {
+                order.push(prev);
+            }
             for i in 0..count {
-                if i != cur && !order.contains(&i) {
+                if !order.contains(&i) {
                     order.push(i);
                 }
             }
-            let mut prefetch_ids = Vec::with_capacity(count - 1);
-            for idx in order {
-                let id = self.spotlight_ids[idx];
-                let ready = self
-                    .spotlight_details
-                    .get(&id)
-                    .is_some_and(|d| d.banner_url.is_some());
-                if !ready && self.spotlight_requested.insert(id) {
-                    prefetch_ids.push(id);
-                }
+        }
+        let mut prefetch_ids = Vec::with_capacity(count);
+        for idx in order {
+            let id = self.spotlight_ids[idx];
+            let ready = self
+                .spotlight_details
+                .get(&id)
+                .is_some_and(|d| d.banner_url.is_some());
+            if !ready && self.spotlight_requested.insert(id) {
+                prefetch_ids.push(id);
             }
-            if !prefetch_ids.is_empty() {
-                bridge.dispatch(CoreCommand::PrefetchSpotlight(
-                    prefetch_ids.into_boxed_slice(),
-                ));
-            }
+        }
+        match prefetch_ids.len() {
+            0 => {}
+            1 => bridge.dispatch(CoreCommand::LoadSpotlight(prefetch_ids[0])),
+            _ => bridge.dispatch(CoreCommand::PrefetchSpotlight(
+                prefetch_ids.into_boxed_slice(),
+            )),
         }
     }
 
@@ -610,7 +609,7 @@ impl HomeView {
         let banner_tex = banner.and_then(|url| {
             bridge.cached_image(
                 cache,
-                DecodedImageKey::banner(url),
+                DecodedImageKey::banner_for_width(url, width),
                 Some(url),
                 LoadPriority::Visible,
             )

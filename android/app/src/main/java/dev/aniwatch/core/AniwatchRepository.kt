@@ -24,6 +24,7 @@ import uniffi.aniwatch_ffi.FfiDownloadedEpisode
 import uniffi.aniwatch_ffi.FfiEpisodeFlags
 import uniffi.aniwatch_ffi.FfiEpisodeSkipTimes
 import uniffi.aniwatch_ffi.FfiEvent
+import uniffi.aniwatch_ffi.FfiHlsProxySession
 import uniffi.aniwatch_ffi.FfiHomeFeedPage
 import uniffi.aniwatch_ffi.FfiHomeSnapshot
 import uniffi.aniwatch_ffi.FfiImageTarget
@@ -159,6 +160,7 @@ class AniwatchRepository(context: Context) {
     suspend fun refreshHome(): FfiHomeSnapshot = client.refreshHome()
     suspend fun loadHomeFeedPage(page: UShort): FfiHomeFeedPage = client.loadHomeFeedPage(page)
     suspend fun loadSpotlight(mediaId: UInt): FfiMediaDetail = client.loadSpotlight(mediaId)
+    suspend fun prefetchSpotlight(mediaIds: List<UInt>) = client.prefetchSpotlight(mediaIds)
     suspend fun loadAiringSchedule(): List<FfiAiringEntry> = client.loadAiringSchedule()
     suspend fun search(filter: FfiSearchFilter): FfiSearchResults = client.search(filter)
     suspend fun loadDetail(mediaId: UInt): FfiMediaDetail = client.loadDetail(mediaId)
@@ -188,6 +190,21 @@ class AniwatchRepository(context: Context) {
         episode: UShort,
         quality: FfiVideoQuality,
     ): FfiResolvedStream = client.resolveStream(mediaId, source, translationId, episode, quality)
+
+    suspend fun prefetchStream(
+        mediaId: UInt,
+        source: FfiVideoSourceKind,
+        translationId: String,
+        episode: UShort,
+        quality: FfiVideoQuality,
+        resumeSec: UInt,
+    ) = client.prefetchStream(mediaId, source, translationId, episode, quality, resumeSec)
+
+    fun startHlsProxySession(
+        url: String,
+        referer: String?,
+        resumeSec: UInt,
+    ): FfiHlsProxySession? = client.startHlsProxySession(url, referer, resumeSec)
 
     suspend fun loadThemes(mediaId: UInt, malId: UInt): FfiAnimeThemesList =
         client.loadThemes(mediaId, malId)
