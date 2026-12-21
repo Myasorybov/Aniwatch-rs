@@ -135,8 +135,47 @@ impl DetailView {
         self.detail.as_ref().map(|d| (d, &self.episodes))
     }
 
+    pub fn is_detail_ready_for(&self, id: MediaId) -> bool {
+        self.loading_id == Some(id) && self.detail.is_some()
+    }
+
     pub fn is_sources_ready_for(&self, id: MediaId) -> bool {
         self.loading_id == Some(id) && !self.sources_loading
+    }
+
+    pub fn select_preferred_translation_if_available(
+        &mut self,
+        media_id: MediaId,
+        source: VideoSourceKind,
+        translation_id: &str,
+        bridge: &CoreBridge,
+    ) -> bool {
+        if self.loading_id != Some(media_id) || self.sources_loading {
+            return false;
+        }
+        if self.selected_source == source
+            && self.selected_translation.as_deref() == Some(translation_id)
+        {
+            return false;
+        }
+        let Some(tr) = self
+            .translations
+            .iter()
+            .find(|t| t.kind == source && t.id.as_str() == translation_id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.selected_source = source;
+        self.selected_translation = Some(tr.id.clone());
+        self.user_picked_translation = true;
+        self.sources_loading = true;
+        bridge.dispatch(CoreCommand::SelectTranslation {
+            media_id,
+            source,
+            translation_id: tr.id,
+        });
+        true
     }
 
     pub fn build_autoplay_session(

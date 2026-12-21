@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.time.Instant
@@ -67,6 +68,15 @@ import uniffi.aniwatch_ffi.FfiVideoSourceKind
 import uniffi.aniwatch_ffi.FfiViewportRange
 import uniffi.aniwatch_ffi.FfiWatchHistoryEntry
 import uniffi.aniwatch_ffi.FfiWatchStatus
+import uniffi.aniwatch_ffi.FfiPortablePlayerPrefs
+import uniffi.aniwatch_ffi.FfiPartyControlMode
+import uniffi.aniwatch_ffi.FfiPartyMediaTarget
+import uniffi.aniwatch_ffi.FfiPartyPlaybackAction
+import uniffi.aniwatch_ffi.FfiPartySyncDirective
+import uniffi.aniwatch_ffi.FfiWatchPartyInvite
+import uniffi.aniwatch_ffi.FfiWatchPartySnapshot
+import uniffi.aniwatch_ffi.FfiWifiSyncConfig
+import uniffi.aniwatch_ffi.FfiWifiSyncSnapshot
 
 data class ActivePlayback(
     val mediaId: UInt,
@@ -163,6 +173,7 @@ data class AniwatchUiState(
     val libraryInsights: FfiLibraryInsights? = null,
     val collectionTags: Map<UInt, List<String>> = emptyMap(),
     val pendingSyncCount: UInt = 0u,
+    val wifiSync: FfiWifiSyncSnapshot? = null,
     val blobStats: FfiBlobStats = FfiBlobStats(0u, 0u, 256u * 1024u * 1024u),
     val datasetStats: FfiDatasetStats = FfiDatasetStats(0u, 0u, null),
     val proxyConfig: FfiProxyConfig = FfiProxyConfig(FfiProxyMode.NONE, ""),
@@ -191,6 +202,8 @@ data class AniwatchUiState(
     val sharedCollectionError: String? = null,
     val pendingOpenMediaId: UInt? = null,
     val pendingOpenSharedCollection: Boolean = false,
+    val watchParty: FfiWatchPartySnapshot? = null,
+    val pendingPartyDirective: FfiPartySyncDirective? = null,
     val errorMessage: String? = null,
     val infoMessage: String? = null,
 )
@@ -476,6 +489,25 @@ fun reduceUiState(state: AniwatchUiState, event: FfiEvent): AniwatchUiState = wh
 
     is FfiEvent.PendingSyncCountChanged -> state.copy(pendingSyncCount = event.count)
 
+    is FfiEvent.WifiSyncStatusChanged -> state.copy(wifiSync = event.snapshot)
+
+    is FfiEvent.WatchPartyUpdated -> state.copy(watchParty = event.snapshot)
+
+    is FfiEvent.WatchPartyPlaybackSync -> state.copy(pendingPartyDirective = event.directive)
+
+    is FfiEvent.WifiSyncCompleted -> {
+        val s = event.summary
+        val msg = if (s.downloadsTransferred > 0u) {
+            "Wi-Fi (${s.peerName}): ↓${s.collectionImported} ↑${s.collectionPushed} · серий: ${s.downloadsTransferred}"
+        } else {
+            "Wi-Fi (${s.peerName}): ↓${s.collectionImported} ↑${s.collectionPushed}"
+        }
+        state.copy(
+            wifiSync = state.wifiSync?.copy(lastSummary = s),
+            infoMessage = msg,
+        )
+    }
+
     is FfiEvent.CommentsLoaded -> {
         val page = event.page
         if (state.activeDetailId != null && state.activeDetailId != event.mediaId) {
@@ -604,6 +636,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     private val connectivityManager =
         application.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val wifiManager =
+        application.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private var multicastLock: WifiManager.MulticastLock? = null
     private val spotlightLoadedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<UInt>()
     @Volatile
     private var stage1WarmupStarted = false
@@ -627,6 +662,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 val downloads = repo.listDownloads()
                 val health = repo.netHealth()
                 val pendingSync = runCatching { repo.getPendingSyncCount() }.getOrDefault(0u)
+                val wifiSnap = runCatching { repo.getWifiSyncSnapshot() }.getOrNull()
                 _uiState.update {
                     it.copy(
                         settings = settings,
@@ -636,8 +672,13 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                         downloads = downloads,
                         netHealth = health,
                         pendingSyncCount = pendingSync,
+                        wifiSync = wifiSnap,
                     )
                 }
+                if (wifiSnap != null) {
+                    updateMulticastLock(wifiSnap.running)
+                }
+                runCatching { repo.startWifiSync() }
                 if (pendingSync > 0u) {
                     runCatching { repo.flushPendingSync() }
                 }
@@ -665,6 +706,12 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                 }
                 _uiState.update { reduceUiState(it, ev) }
                 when (ev) {
+                    is FfiEvent.WifiSyncStatusChanged -> {
+                        updateMulticastLock(ev.snapshot.running)
+                    }
+                    is FfiEvent.WifiSyncCompleted -> {
+                        refreshAfterWifiSync()
+                    }
                     is FfiEvent.HomeUpdated -> {
                         val state = _uiState.value
                         prefetchSpotlightBatch(state.spotlightIds)
@@ -753,6 +800,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         val prev = lastNetworkSignature
         val next = currentNetworkSignature() ?: return
         lastNetworkSignature = next
+        if (_uiState.value.wifiSync?.running == true) {
+            scanWifiPeers()
+        }
         if (shouldTriggerNetworkRecovery(prev, next)) {
             scheduleNetworkRecovery(debounceMs = 350L)
         }
@@ -763,6 +813,9 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         val current = currentNetworkSignature()
         if (current != null) {
             lastNetworkSignature = current
+        }
+        if (_uiState.value.wifiSync?.running == true) {
+            scanWifiPeers()
         }
         if (shouldTriggerNetworkRecovery(prev, current) || hasRecoverableFailure(_uiState.value)) {
             scheduleNetworkRecovery(debounceMs = 0L)
@@ -824,6 +877,7 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        updateMulticastLock(false)
         super.onCleared()
     }
 
@@ -1450,32 +1504,156 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
     fun setAutoSkipEnding(enabled: Boolean) {
         prefs.edit().putBoolean("auto_skip_ending", enabled).apply()
         _uiState.update { it.copy(autoSkipEnding = enabled) }
+        mirrorPortablePlayerPrefsToCore()
     }
 
     fun setAutoNextOnEnding(enabled: Boolean) {
         prefs.edit().putBoolean("auto_next_on_ending", enabled).apply()
         _uiState.update { it.copy(autoNextOnEnding = enabled) }
+        mirrorPortablePlayerPrefsToCore()
     }
 
     fun setSourcePriority(priority: Int) {
         val norm = priority.coerceIn(0, 1)
         prefs.edit().putInt("source_priority", norm).apply()
         _uiState.update { it.copy(sourcePriority = norm) }
+        mirrorPortablePlayerPrefsToCore()
     }
 
     fun setAutoFallbackSource(enabled: Boolean) {
         prefs.edit().putBoolean("auto_fallback_source", enabled).apply()
         _uiState.update { it.copy(autoFallbackSource = enabled) }
+        mirrorPortablePlayerPrefsToCore()
     }
 
     fun setAiringNotifications(enabled: Boolean) {
         prefs.edit().putBoolean("airing_notifications", enabled).apply()
         _uiState.update { it.copy(airingNotifications = enabled) }
+        mirrorPortablePlayerPrefsToCore()
     }
 
     fun setHideFillersDefault(enabled: Boolean) {
         prefs.edit().putBoolean("hide_fillers_default", enabled).apply()
         _uiState.update { it.copy(hideFillersDefault = enabled) }
+        mirrorPortablePlayerPrefsToCore()
+    }
+
+    private fun updateMulticastLock(acquire: Boolean) {
+        runCatching {
+            if (acquire) {
+                val lock = multicastLock ?: wifiManager?.createMulticastLock("aniwatch-wifi-sync")?.apply {
+                    setReferenceCounted(false)
+                }.also { multicastLock = it }
+                if (lock != null && !lock.isHeld) {
+                    lock.acquire()
+                }
+            } else {
+                val lock = multicastLock
+                if (lock != null && lock.isHeld) {
+                    lock.release()
+                }
+            }
+        }
+    }
+
+    private fun mirrorPortablePlayerPrefsToCore() {
+        val st = _uiState.value
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val existing = repo.getPortablePlayerPrefs()
+                repo.savePortablePlayerPrefs(
+                    existing.copy(
+                        autoSkipEnding = st.autoSkipEnding,
+                        autoNextOnEnding = st.autoNextOnEnding,
+                        sourcePriority = st.sourcePriority.coerceIn(0, 1).toUByte(),
+                        autoFallbackSource = st.autoFallbackSource,
+                        airingNotifications = st.airingNotifications,
+                        hideFillersDefault = st.hideFillersDefault,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun refreshAfterWifiSync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val tags = repo.getCollectionTags().associate { it.mediaId to it.tags }
+                val p = repo.getPortablePlayerPrefs()
+                prefs.edit()
+                    .putBoolean("auto_skip_ending", p.autoSkipEnding)
+                    .putBoolean("auto_next_on_ending", p.autoNextOnEnding)
+                    .putInt("source_priority", p.sourcePriority.toInt().coerceIn(0, 1))
+                    .putBoolean("auto_fallback_source", p.autoFallbackSource)
+                    .putBoolean("airing_notifications", p.airingNotifications)
+                    .putBoolean("hide_fillers_default", p.hideFillersDefault)
+                    .apply()
+                _uiState.update {
+                    it.copy(
+                        collectionTags = tags,
+                        autoSkipEnding = p.autoSkipEnding,
+                        autoNextOnEnding = p.autoNextOnEnding,
+                        sourcePriority = p.sourcePriority.toInt().coerceIn(0, 1),
+                        autoFallbackSource = p.autoFallbackSource,
+                        airingNotifications = p.airingNotifications,
+                        hideFillersDefault = p.hideFillersDefault,
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateWifiSyncConfig(config: FfiWifiSyncConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.updateWifiSyncConfig(config) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun startWifiPairing() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.startWifiPairing() }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun stopWifiPairing() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.stopWifiPairing() }
+        }
+    }
+
+    fun scanWifiPeers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.scanWifiPeers() }
+        }
+    }
+
+    fun pairWifiPeer(addr: String, pin: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.pairWifiPeer(addr.trim(), pin.trim()) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun unpairWifiPeer(deviceId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.unpairWifiPeer(deviceId) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun syncWifiPeer(deviceId: String, includeDownloads: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.syncWifiPeer(deviceId, includeDownloads) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun syncAllWifiPeers(includeDownloads: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.syncAllWifiPeers(includeDownloads) }
+        }
     }
 
     fun batchSetWatchStatus(mediaIds: List<UInt>, status: FfiWatchStatus) {
@@ -2079,6 +2257,17 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
                                     }
                                 }
                         }
+                        is FfiMagicLink.WatchParty -> {
+                            val nick = _uiState.value.authStatus.anilist?.username
+                                ?: _uiState.value.authStatus.shikimori?.username
+                                ?: "Гость"
+                            joinWatchParty(parsed.invite, nick)
+                            val mid = parsed.invite.mediaId
+                            if (mid != null) {
+                                openMedia(mid, parsed.invite.malId, "")
+                                _uiState.update { it.copy(pendingOpenMediaId = mid) }
+                            }
+                        }
                     }
                 }
                 .onFailure { err ->
@@ -2109,6 +2298,77 @@ class AniwatchViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(pendingOpenMediaId = null, pendingOpenSharedCollection = false)
         }
+    }
+
+    fun createWatchParty(
+        nickname: String,
+        controlMode: FfiPartyControlMode = FfiPartyControlMode.EVERYONE,
+        media: FfiPartyMediaTarget? = null,
+        posMs: ULong = 0uL,
+        playing: Boolean = false,
+        speedX100: UShort = 100u,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.createWatchParty(nickname, controlMode, media, posMs, playing, speedX100)
+            }.onSuccess { snap ->
+                _uiState.update { it.copy(watchParty = snap, infoMessage = "Лобби создано") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "Ошибка создания лобби") }
+            }
+        }
+    }
+
+    fun joinWatchParty(invite: FfiWatchPartyInvite, nickname: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.joinWatchParty(invite, nickname) }
+                .onSuccess { snap ->
+                    _uiState.update { it.copy(watchParty = snap, infoMessage = "Подключено к лобби") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = err.message ?: "Ошибка входа в лобби") }
+                }
+        }
+    }
+
+    fun leaveWatchParty() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.leaveWatchParty()
+            _uiState.update { it.copy(watchParty = null, pendingPartyDirective = null) }
+        }
+    }
+
+    fun setWatchPartyControlMode(mode: FfiPartyControlMode) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.setWatchPartyControlMode(mode) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun sendWatchPartyChat(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.sendWatchPartyChat(trimmed) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun onLocalPartyAction(action: FfiPartyPlaybackAction) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repo.watchPartyAction(action) }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = err.message) } }
+        }
+    }
+
+    fun onLocalPartyBuffering(buffering: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.watchPartyBuffering(buffering)
+        }
+    }
+
+    fun consumePartyDirective() {
+        _uiState.update { it.copy(pendingPartyDirective = null) }
     }
 }
 

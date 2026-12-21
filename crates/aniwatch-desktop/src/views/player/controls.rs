@@ -345,7 +345,24 @@ pub(super) fn draw_player_hud(
 
         let fs_btn_w = 34.0;
         let ep_btn_w = 98.0;
-        let right_reserve = fs_btn_w + 10.0 + if show_episodes_btn { ep_btn_w + 8.0 } else { 0.0 };
+        let party_label = match view.party.as_ref().filter(|p| p.active) {
+            Some(p) if view.party_unread_count > 0 => {
+                format!("Лобби · {} ({})", p.members.len(), view.party_unread_count)
+            }
+            Some(p) => format!("Лобби · {}", p.members.len()),
+            None => "Лобби".to_owned(),
+        };
+        let party_btn_w = (ui.layout_text(&party_label, &AppleType::caption_strong()).size.x + 36.0)
+            .max(88.0);
+        let right_reserve = fs_btn_w
+            + 10.0
+            + party_btn_w
+            + 8.0
+            + if show_episodes_btn {
+                ep_btn_w + 8.0
+            } else {
+                0.0
+            };
         let op_pill_w = op_seg.map_or(0.0, |_| 132.0);
         let title_x = back_rect.max.x + 14.0;
         let title_max_w =
@@ -399,8 +416,33 @@ pub(super) fn draw_player_hud(
             action.toggle_fullscreen = true;
         }
 
+        let party_rect = rect(fs_rect.min.x - 8.0 - party_btn_w, row_y, party_btn_w, 34.0);
+        let party_active_color = if view.party.as_ref().is_some_and(|p| p.active) {
+            pal.green
+        } else {
+            pal.accent
+        };
+        if hud_pill_btn(
+            &mut ui,
+            "watch-party",
+            party_rect,
+            Some(Icon::User),
+            &party_label,
+            view.party_drawer_open || view.party.as_ref().is_some_and(|p| p.active),
+            party_active_color,
+        ) {
+            view.party_drawer_open = !view.party_drawer_open;
+            if view.party_drawer_open {
+                view.party_unread_count = 0;
+                view.drawer_open = false;
+                view.settings_open = false;
+                view.shortcuts_open = false;
+            }
+            view.reveal_hud();
+        }
+
         if show_episodes_btn {
-            let ep_rect = rect(fs_rect.min.x - 8.0 - ep_btn_w, row_y, ep_btn_w, 34.0);
+            let ep_rect = rect(party_rect.min.x - 8.0 - ep_btn_w, row_y, ep_btn_w, 34.0);
             if hud_pill_btn(
                 &mut ui,
                 "episodes",
@@ -534,9 +576,9 @@ pub(super) fn draw_player_hud(
                 view.seek_dragging = false;
                 view.seek_pct = frac * 100.0;
                 if dur_sec > 0 {
-                    let target = (frac * dur_sec as f32).round() as u32;
+                    let target_ms = (frac * dur_sec as f32 * 1000.0).round() as u64;
                     view.seek_lock_until = Some(now + Duration::from_millis(900));
-                    bridge.seek_to(target);
+                    view.party_seek_to_ms(target_ms, ui.ctx, bridge);
                 }
                 view.reveal_hud();
             }
@@ -682,7 +724,7 @@ pub(super) fn draw_player_hud(
 
         let back10_r = Rect::from_center_size(vec2(x + 16.0, cy), Vec2::splat(32.0));
         if hud_icon_btn(&mut ui, "seek-back", back10_r, Icon::Backward, true, "-10 сек") {
-            bridge.seek_relative(-10);
+            view.party_seek_relative(-10, ui.ctx, bridge);
             view.reveal_hud();
         }
         x += 38.0;
@@ -706,7 +748,7 @@ pub(super) fn draw_player_hud(
             p.fill(play_r, Corner::Capsule, bg);
             p.icon(play_r.center(), 17.0, play_icon, pal.void_black);
             if r.clicked() {
-                bridge.toggle_pause();
+                view.party_toggle_pause(ui.ctx, bridge);
                 view.reveal_hud();
             }
         }
@@ -714,7 +756,7 @@ pub(super) fn draw_player_hud(
 
         let fwd10_r = Rect::from_center_size(vec2(x + 16.0, cy), Vec2::splat(32.0));
         if hud_icon_btn(&mut ui, "seek-fwd", fwd10_r, Icon::Forward, true, "+10 сек") {
-            bridge.seek_relative(10);
+            view.party_seek_relative(10, ui.ctx, bridge);
             view.reveal_hud();
         }
         x += 36.0;
@@ -746,7 +788,7 @@ pub(super) fn draw_player_hud(
         if skip85_r.max.x < row_rect.max.x - 360.0
             && hud_pill_btn(&mut ui, "skip-85", skip85_r, None, "+85 с", false, pal.accent)
         {
-            bridge.seek_relative(85);
+            view.party_seek_relative(85, ui.ctx, bridge);
             view.reveal_hud();
         }
 
@@ -782,7 +824,7 @@ pub(super) fn draw_player_hud(
             vec2(spd_w, 28.0),
         );
         if hud_pill_btn(&mut ui, "speed", spd_r, None, &spd_label, false, pal.accent) {
-            view.cycle_speed(speed_x100, bridge);
+            view.cycle_speed(speed_x100, ui.ctx, bridge);
             view.reveal_hud();
         }
 

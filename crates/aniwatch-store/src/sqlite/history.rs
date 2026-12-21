@@ -9,6 +9,7 @@ use super::SqliteStore;
 impl SqliteStore {
     /// Inserts or updates a playback watch position for `(media_id, episode)`.
     pub fn upsert_watch_position(&self, pos: &WatchPosition) -> Result<(), StoreError> {
+        let ts = i64::try_from(pos.updated_at_ms).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "INSERT INTO watch_positions (media_id, episode, position_sec, duration_sec, updated_at_ms)
@@ -23,7 +24,16 @@ impl SqliteStore {
             i64::from(pos.episode.get()),
             i64::from(pos.position_sec),
             i64::from(pos.duration_sec),
-            i64::try_from(pos.updated_at_ms).unwrap_or(i64::MAX),
+            ts,
+        ])?;
+        let mut del_tomb = conn.prepare_cached(
+            "DELETE FROM sync_tombstones
+             WHERE entity_kind = ?1 AND entity_key = ?2 AND deleted_at_ms <= ?3",
+        )?;
+        del_tomb.execute(params![
+            super::SYNC_TOMBSTONE_WATCH_POSITION,
+            format!("{}:{}", pos.media_id.get(), pos.episode.get()),
+            ts,
         ])?;
         Ok(())
     }
@@ -34,18 +44,44 @@ impl SqliteStore {
         media_id: MediaId,
         episode: EpisodeNumber,
     ) -> Result<bool, StoreError> {
+        let now_ts = i64::try_from(aniwatch_types::now_unix_ms()).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "DELETE FROM watch_positions WHERE media_id = ?1 AND episode = ?2",
         )?;
         let changed = stmt.execute(params![i64::from(media_id.get()), i64::from(episode.get())])?;
+        if changed > 0 {
+            let mut tomb = conn.prepare_cached(
+                "INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                     deleted_at_ms = MAX(sync_tombstones.deleted_at_ms, excluded.deleted_at_ms)",
+            )?;
+            tomb.execute(params![
+                super::SYNC_TOMBSTONE_WATCH_POSITION,
+                format!("{}:{}", media_id.get(), episode.get()),
+                now_ts,
+            ])?;
+        }
         Ok(changed > 0)
     }
 
     /// Removes all saved playback history entries.
     pub fn clear_watch_history(&self) -> Result<usize, StoreError> {
-        let conn = self.conn.lock();
-        let changed = conn.execute("DELETE FROM watch_positions", [])?;
+        let now_ts = i64::try_from(aniwatch_types::now_unix_ms()).unwrap_or(i64::MAX);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = {
+            let mut tomb = tx.prepare_cached(
+                "INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                 SELECT ?1, media_id || ':' || episode, ?2 FROM watch_positions
+                 ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                     deleted_at_ms = MAX(sync_tombstones.deleted_at_ms, excluded.deleted_at_ms)",
+            )?;
+            tomb.execute(params![super::SYNC_TOMBSTONE_WATCH_POSITION, now_ts])?;
+            tx.execute("DELETE FROM watch_positions", [])?
+        };
+        tx.commit()?;
         Ok(changed)
     }
 

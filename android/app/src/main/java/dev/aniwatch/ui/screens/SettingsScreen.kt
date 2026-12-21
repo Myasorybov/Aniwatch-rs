@@ -65,6 +65,7 @@ import uniffi.aniwatch_ffi.FfiCatalogSource
 import uniffi.aniwatch_ffi.FfiOAuthProvider
 import uniffi.aniwatch_ffi.FfiProxyMode
 import uniffi.aniwatch_ffi.FfiThemeSkin
+import uniffi.aniwatch_ffi.FfiWifiSyncConfig
 
 private val SkinOptions = listOf(
     FfiThemeSkin.AMOLED to "AMOLED",
@@ -115,6 +116,13 @@ fun SettingsScreen(
     onToggleAiringNotifications: (Boolean) -> Unit = {},
     onToggleHideFillers: (Boolean) -> Unit = {},
     onFlushPendingSync: () -> Unit = {},
+    onUpdateWifiSyncConfig: (FfiWifiSyncConfig) -> Unit = {},
+    onStartWifiPairing: () -> Unit = {},
+    onStopWifiPairing: () -> Unit = {},
+    onScanWifiPeers: () -> Unit = {},
+    onPairWifiPeer: (String, String) -> Unit = { _, _ -> },
+    onUnpairWifiPeer: (String) -> Unit = {},
+    onSyncWifiPeer: (String, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val pal = LocalPalette.current
@@ -127,6 +135,10 @@ fun SettingsScreen(
     var alVisible by remember { mutableStateOf(false) }
     var shikiInput by remember { mutableStateOf("") }
     var shikiVisible by remember { mutableStateOf(false) }
+    val wifi = state.wifiSync
+    var wifiName by remember(wifi?.config?.deviceName) { mutableStateOf(wifi?.config?.deviceName ?: "Android") }
+    var wifiAddr by remember { mutableStateOf("") }
+    var wifiPin by remember { mutableStateOf("") }
 
     Column(
         modifier = modifier
@@ -611,7 +623,249 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. Хранилище и база русских названий
+            // 5. Синхронизация по Wi-Fi
+            item(key = "sec_wifi_sync") {
+                SettingsGroup("Синхронизация по Wi-Fi") {
+                    val cfg = wifi?.config ?: FfiWifiSyncConfig(
+                        enabled = false,
+                        deviceName = wifiName,
+                        autoSync = true,
+                        syncDownloads = false,
+                    )
+                    SettingRow(
+                        title = "Включить Wi-Fi синхронизацию",
+                        subtitle = if (wifi?.running == true) {
+                            val ip = wifi.localIp ?: "—"
+                            "Сервер: $ip:${wifi.listenPort}"
+                        } else {
+                            "Локальная зашифрованная синхронизация с ПК и другими устройствами"
+                        },
+                        trailing = {
+                            Switch(
+                                checked = cfg.enabled,
+                                onCheckedChange = { enabled ->
+                                    onUpdateWifiSyncConfig(
+                                        cfg.copy(
+                                            enabled = enabled,
+                                            deviceName = wifiName.ifBlank { cfg.deviceName },
+                                        ),
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Автосинхронизация в Wi-Fi сети",
+                        subtitle = "Обновлять коллекцию, историю и настройки автоматически",
+                        trailing = {
+                            Switch(
+                                checked = cfg.autoSync,
+                                onCheckedChange = { onUpdateWifiSyncConfig(cfg.copy(autoSync = it)) },
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    SettingRow(
+                        title = "Переносить скачанные серии",
+                        subtitle = "Копировать отсутствующие офлайн-эпизоды при синхронизации",
+                        trailing = {
+                            Switch(
+                                checked = cfg.syncDownloads,
+                                onCheckedChange = { onUpdateWifiSyncConfig(cfg.copy(syncDownloads = it)) },
+                            )
+                        },
+                    )
+                    HairlineDivider()
+                    Column(
+                        modifier = Modifier.padding(Space.MD.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = wifiName,
+                                onValueChange = { wifiName = it },
+                                label = { Text("Имя устройства") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(Radius.MD.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            SecondaryButton(
+                                label = "Сохранить",
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                    onUpdateWifiSyncConfig(cfg.copy(deviceName = wifiName.trim()))
+                                },
+                            )
+                        }
+
+                        val pairing = wifi?.pairing
+                        if (pairing != null) {
+                            Text(
+                                text = "PIN: ${pairing.pin}  ·  ${pairing.localAddr}:${pairing.port}",
+                                style = AniType.bodyStrong,
+                                color = pal.green,
+                            )
+                            SecondaryButton(
+                                label = "Отменить сопряжение",
+                                onClick = onStopWifiPairing,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PrimaryButton(
+                                    label = "Показать PIN",
+                                    onClick = onStartWifiPairing,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SecondaryButton(
+                                    label = "Найти в сети",
+                                    onClick = onScanWifiPeers,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        val discovered = wifi?.discoveredPeers.orEmpty()
+                        if (discovered.isNotEmpty()) {
+                            Text("Найдены в сети:", style = AniType.captionStrong, color = pal.ink)
+                            discovered.forEach { peer ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(peer.deviceName, style = AniType.body, color = pal.ink)
+                                        Text(
+                                            "${peer.addr}:${peer.port}",
+                                            style = AniType.caption,
+                                            color = pal.inkMuted,
+                                        )
+                                    }
+                                    if (!peer.paired) {
+                                        SecondaryButton(
+                                            label = "Выбрать",
+                                            onClick = { wifiAddr = "${peer.addr}:${peer.port}" },
+                                        )
+                                    } else {
+                                        Text("Сопряжён", style = AniType.caption, color = pal.green)
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = wifiAddr,
+                            onValueChange = { wifiAddr = it },
+                            placeholder = { Text("IP:порт (напр. 192.168.1.10:47832)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(Radius.MD.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = wifiPin,
+                                onValueChange = { v -> wifiPin = v.filter(Char::isDigit).take(6) },
+                                placeholder = { Text("6-значный PIN") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Number,
+                                    imeAction = ImeAction.Done,
+                                ),
+                                shape = RoundedCornerShape(Radius.MD.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            PrimaryButton(
+                                label = "Сопрячь",
+                                enabled = wifiAddr.isNotBlank() && wifiPin.length == 6,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                    val pin = wifiPin
+                                    wifiPin = ""
+                                    onPairWifiPeer(wifiAddr.trim(), pin)
+                                },
+                            )
+                        }
+
+                        val paired = wifi?.pairedPeers.orEmpty()
+                        if (paired.isNotEmpty()) {
+                            HairlineDivider()
+                            Text("Сопряжённые устройства:", style = AniType.captionStrong, color = pal.ink)
+                            paired.forEach { peer ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    val status = if (peer.online) "онлайн" else "офлайн"
+                                    val dlInfo = if (peer.remoteDownloadsCount > 0u) {
+                                        " · серий: ${peer.remoteDownloadsCount}"
+                                    } else {
+                                        ""
+                                    }
+                                    Text(
+                                        "${peer.deviceName} ($status$dlInfo)",
+                                        style = AniType.bodyStrong,
+                                        color = if (peer.online) pal.green else pal.inkMuted,
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        PrimaryButton(
+                                            label = "Синхр.",
+                                            onClick = { onSyncWifiPeer(peer.deviceId, cfg.syncDownloads) },
+                                        )
+                                        SecondaryButton(
+                                            label = "Серии",
+                                            onClick = { onSyncWifiPeer(peer.deviceId, true) },
+                                        )
+                                        SecondaryButton(
+                                            label = "Отвязать",
+                                            tint = pal.red,
+                                            onClick = { onUnpairWifiPeer(peer.deviceId) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val transfer = wifi?.transfer
+                        if (transfer != null) {
+                            Text(
+                                text = "Передача ${transfer.mediaTitle} (ep ${transfer.episode}): ${transfer.completedFiles + 1u}/${transfer.totalFiles} · ${formatBytes(transfer.bytesTransferred.toLong())} / ${formatBytes(transfer.totalBytes.toLong())}",
+                                style = AniType.caption,
+                                color = pal.accent,
+                            )
+                        } else if (wifi?.syncing == true) {
+                            Text("Идёт синхронизация…", style = AniType.caption, color = pal.accent)
+                        }
+
+                        wifi?.lastSummary?.let { sum ->
+                            Text(
+                                text = "Последняя (${sum.peerName}): ↓${sum.collectionImported} ↑${sum.collectionPushed}, история: ${sum.historyImported}, теги: ${sum.tagsMerged}, серий: ${sum.downloadsTransferred}",
+                                style = AniType.caption,
+                                color = pal.inkMuted,
+                            )
+                        }
+                        wifi?.lastError?.let { err ->
+                            Text(err, style = AniType.caption, color = pal.red)
+                        }
+                    }
+                }
+            }
+
+            // 6. Хранилище и база русских названий
             item(key = "sec_storage") {
                 SettingsGroup("Хранилище и данные") {
                     Column(

@@ -627,6 +627,7 @@ pub(super) fn run_embedded_session(
 
     let mut episode_num = EpisodeNumber::try_from(req.episode).ok();
     let mut position_sec: u32 = req.resume_sec;
+    let mut position_ms: u64 = u64::from(req.resume_sec) * 1000;
     let mut duration_sec: u32 = 0;
     let mut buffered_sec: u32 = 0;
     let mut paused = false;
@@ -663,6 +664,7 @@ pub(super) fn run_embedded_session(
 
         let mut force_emit = false;
         let mut pending_seek_to: Option<u32> = None;
+        let mut pending_seek_ms: Option<u64> = None;
         let mut pending_seek_rel: i32 = 0;
         let mut pending_volume: Option<u8> = None;
 
@@ -686,6 +688,7 @@ pub(super) fn run_embedded_session(
                     req = *next_req;
                     episode_num = EpisodeNumber::try_from(req.episode).ok();
                     position_sec = req.resume_sec;
+                    position_ms = u64::from(req.resume_sec) * 1000;
                     duration_sec = 0;
                     buffered_sec = 0;
                     paused = false;
@@ -744,8 +747,24 @@ pub(super) fn run_embedded_session(
                     wake_render(&signal, true);
                     force_emit = true;
                 }
+                PlayerIpcCmd::SetPaused(next_paused) => {
+                    paused = next_paused;
+                    if let Err(err) = mpv.set_flag_async("pause", paused) {
+                        tracing::warn!(error = %err, paused, "failed to set pause");
+                    }
+                    save_position_needed = true;
+                    wake_render(&signal, true);
+                    force_emit = true;
+                }
                 PlayerIpcCmd::SeekTo(sec) => {
                     pending_seek_to = Some(sec);
+                    pending_seek_ms = None;
+                    pending_seek_rel = 0;
+                    save_position_needed = true;
+                }
+                PlayerIpcCmd::SeekToMs(ms) => {
+                    pending_seek_ms = Some(ms);
+                    pending_seek_to = None;
                     pending_seek_rel = 0;
                     save_position_needed = true;
                 }
@@ -775,6 +794,14 @@ pub(super) fn run_embedded_session(
                     persisted_prefs.speed_x100 = clamped;
                     let _ = core.save_player_state_prefs(persisted_prefs);
                     last_pref_save = Instant::now();
+                    force_emit = true;
+                }
+                PlayerIpcCmd::SetEphemeralSpeed(s_x100) => {
+                    let clamped = s_x100.clamp(25, 300);
+                    speed_x100 = clamped;
+                    if let Err(err) = mpv.set_double_async("speed", f64::from(clamped) / 100.0) {
+                        tracing::warn!(error = %err, speed_x100 = clamped, "failed to set ephemeral speed");
+                    }
                     force_emit = true;
                 }
                 PlayerIpcCmd::SetUpscaleMode(mode) => {
@@ -857,6 +884,23 @@ pub(super) fn run_embedded_session(
                 tracing::warn!(error = %err, target, "failed to seek_to");
             }
             position_sec = target;
+            position_ms = u64::from(target) * 1000;
+            wake_render(&signal, true);
+            force_emit = true;
+        }
+        if let Some(ms) = pending_seek_ms {
+            let max_ms = if duration_sec > 0 {
+                u64::from(duration_sec) * 1000
+            } else {
+                ms
+            };
+            let target_ms = ms.min(max_ms);
+            let target_str = format!("{:.3}", target_ms as f64 / 1000.0);
+            if let Err(err) = mpv.command_async(&["seek", &target_str, "absolute", "exact"]) {
+                tracing::warn!(error = %err, target_ms, "failed to seek_to_ms");
+            }
+            position_ms = target_ms;
+            position_sec = (target_ms / 1000) as u32;
             wake_render(&signal, true);
             force_emit = true;
         }
@@ -868,6 +912,7 @@ pub(super) fn run_embedded_session(
             let max_pos = i64::from(duration_sec.max(position_sec));
             position_sec = (i64::from(position_sec) + i64::from(pending_seek_rel))
                 .clamp(0, max_pos) as u32;
+            position_ms = u64::from(position_sec) * 1000;
             wake_render(&signal, true);
             force_emit = true;
         }
@@ -936,7 +981,9 @@ pub(super) fn run_embedded_session(
                     value,
                 } => match (reply_userdata, value) {
                     (PROP_TIME_POS, DecodedMpvProperty::Double(val)) => {
-                        position_sec = val.max(0.0) as u32;
+                        let clamped = val.max(0.0);
+                        position_sec = clamped as u32;
+                        position_ms = (clamped * 1000.0).round() as u64;
                         if val > 0.0 {
                             file_loaded = true;
                         }
@@ -1083,6 +1130,7 @@ pub(super) fn run_embedded_session(
                     title: req.title.clone(),
                     episode: req.episode,
                     position_sec,
+                    position_ms,
                     duration_sec,
                     buffered_sec,
                     buffering,
@@ -1101,6 +1149,7 @@ pub(super) fn run_embedded_session(
                     title: req.title.clone(),
                     episode: req.episode,
                     position_sec,
+                    position_ms,
                     duration_sec,
                     buffered_sec,
                     buffering,

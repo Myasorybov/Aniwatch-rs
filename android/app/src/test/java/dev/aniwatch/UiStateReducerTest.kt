@@ -58,6 +58,9 @@ import uniffi.aniwatch_ffi.FfiShelfSnapshot
 import uniffi.aniwatch_ffi.FfiTranslationOption
 import uniffi.aniwatch_ffi.FfiVideoQuality
 import uniffi.aniwatch_ffi.FfiVideoSourceKind
+import uniffi.aniwatch_ffi.FfiWifiSyncConfig
+import uniffi.aniwatch_ffi.FfiWifiSyncSnapshot
+import uniffi.aniwatch_ffi.FfiWifiSyncSummary
 
 class UiStateReducerTest {
     @Test
@@ -506,5 +509,47 @@ class UiStateReducerTest {
         assertEquals(0 to 18f, consumeVolumeDragSteps(accumulatedPx = 18f, stepPx = 36f))
         assertEquals(-1 to 4f, consumeVolumeDragSteps(accumulatedPx = 40f, stepPx = 36f))
         assertEquals(-2 to 8f, consumeVolumeDragSteps(accumulatedPx = 80f, stepPx = 36f))
+    }
+
+    @Test
+    fun reduceUiStateHandlesWifiSyncStatusAndCompletion() {
+        val snap = FfiWifiSyncSnapshot(
+            config = FfiWifiSyncConfig(
+                enabled = true,
+                deviceName = "Pixel",
+                autoSync = true,
+                syncDownloads = false,
+            ),
+            running = true,
+            deviceId = "abc",
+            localIp = "192.168.1.5",
+            listenPort = 47832u,
+            pairing = null,
+            discoveredPeers = emptyList(),
+            pairedPeers = emptyList(),
+            syncing = false,
+            transfer = null,
+            lastSummary = null,
+            lastError = null,
+        )
+        val afterStatus = reduceUiState(AniwatchUiState(), FfiEvent.WifiSyncStatusChanged(snap))
+        assertEquals(true, afterStatus.wifiSync?.running)
+        assertEquals("Pixel", afterStatus.wifiSync?.config?.deviceName)
+
+        val summary = FfiWifiSyncSummary(
+            peerDeviceId = "def",
+            peerName = "Desktop",
+            collectionImported = 4u,
+            collectionPushed = 7u,
+            historyImported = 2u,
+            tagsMerged = 1u,
+            translationsMerged = 3u,
+            settingsUpdated = true,
+            downloadsTransferred = 1u,
+            syncedAtMs = 123456u,
+        )
+        val afterDone = reduceUiState(afterStatus, FfiEvent.WifiSyncCompleted(summary))
+        assertEquals("Desktop", afterDone.wifiSync?.lastSummary?.peerName)
+        assertTrue(afterDone.infoMessage?.contains("Desktop") == true)
     }
 }

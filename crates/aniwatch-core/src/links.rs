@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 
 use aniwatch_types::{
-    MagicLink, MalId, MediaId, Score100, SharedCollectionEntry, SharedCollectionPayload, WatchStatus,
+    MagicLink, MalId, MediaId, Score100, SharedCollectionEntry, SharedCollectionPayload,
+    WatchPartyInvite, WatchStatus, MAX_PARTY_DIRECT_ADDRS,
 };
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -17,6 +18,8 @@ pub const MAGIC_LINK_SCHEME: &str = "aniwatch";
 pub const MAX_SHARED_COLLECTION_ITEMS: usize = 500;
 pub const MAX_LINK_PAYLOAD_CHARS: usize = 8192;
 pub const MAX_LINK_DECOMPRESSED_BYTES: usize = 32 * 1024;
+pub const MAX_PARTY_LINK_DECOMPRESSED_BYTES: usize = 4096;
+pub const MAX_PARTY_RELAY_URL_BYTES: usize = 256;
 pub const MAX_COLLECTION_TITLE_BYTES: usize = 80;
 
 const MAGIC_LINK_HOST: &str = "myasorybov.github.io";
@@ -38,6 +41,18 @@ struct WireSharedCollection {
     v: u8,
     name: SmolStr,
     items: Vec<WireSharedItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireWatchPartyInvite {
+    v: u8,
+    id: [u8; 32],
+    sec: [u8; 16],
+    r: Option<SmolStr>,
+    ip: Vec<SmolStr>,
+    a: Option<u32>,
+    m: Option<u32>,
+    ep: Option<u16>,
 }
 
 const fn watch_status_to_u8(status: WatchStatus) -> u8 {
@@ -132,6 +147,51 @@ pub fn encode_collection_magic_link(payload: &SharedCollectionPayload) -> Result
     Ok(format!("{MAGIC_LINK_WEB_BASE}?c={encoded}"))
 }
 
+/// Encodes a Watch Party invite into a serverless HTTPS magic link
+/// (`postcard` -> raw `deflate` -> unpadded `base64url`).
+pub fn encode_watch_party_magic_link(invite: &WatchPartyInvite) -> Result<String, CoreError> {
+    if invite.direct_addrs.len() > MAX_PARTY_DIRECT_ADDRS {
+        return Err(CoreError::InvalidMagicLink(
+            "too many direct addresses in watch party invite",
+        ));
+    }
+    if let Some(ref relay) = invite.relay_url {
+        validate_party_relay_url(relay.as_str())?;
+    }
+    if invite.episode == Some(0) {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party episode must be > 0",
+        ));
+    }
+
+    let wire = WireWatchPartyInvite {
+        v: WIRE_VERSION,
+        id: invite.host_id,
+        sec: invite.room_secret,
+        r: invite.relay_url.clone(),
+        ip: invite.direct_addrs.to_vec(),
+        a: invite.media_id.map(MediaId::get),
+        m: invite.mal_id.map(MalId::get),
+        ep: invite.episode,
+    };
+    let raw_bytes = postcard::to_allocvec(&wire)
+        .map_err(|_| CoreError::InvalidMagicLink("failed to serialize watch party invite"))?;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(&raw_bytes)
+        .map_err(|_| CoreError::InvalidMagicLink("failed to compress watch party invite"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|_| CoreError::InvalidMagicLink("failed to finalize compression"))?;
+    let encoded = base64url_encode_no_pad(&compressed);
+    if encoded.len() > MAX_LINK_PAYLOAD_CHARS {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party payload exceeds maximum link size",
+        ));
+    }
+    Ok(format!("{MAGIC_LINK_WEB_BASE}?p={encoded}"))
+}
+
 /// Parses an Aniwatch magic link (`https://...`, `http://...`, or `aniwatch://...`).
 pub fn parse_magic_link(raw: &str) -> Result<MagicLink, CoreError> {
     let trimmed = raw.trim();
@@ -185,6 +245,18 @@ fn parse_native_uri(rest: &str) -> Result<MagicLink, CoreError> {
         ));
     }
 
+    if host.eq_ignore_ascii_case("party") {
+        if let Some(p_val) = first_seg {
+            return decode_watch_party_param(p_val).map(MagicLink::WatchParty);
+        }
+        if let Some(p_val) = query_param(query, "p") {
+            return decode_watch_party_param(p_val).map(MagicLink::WatchParty);
+        }
+        return Err(CoreError::InvalidMagicLink(
+            "missing watch party payload parameter",
+        ));
+    }
+
     if host.eq_ignore_ascii_case("open") {
         return parse_query_target(query);
     }
@@ -214,6 +286,9 @@ fn parse_web_url(rest: &str) -> Result<MagicLink, CoreError> {
 }
 
 fn parse_query_target(query: &str) -> Result<MagicLink, CoreError> {
+    if let Some(p_val) = query_param(query, "p") {
+        return decode_watch_party_param(p_val).map(MagicLink::WatchParty);
+    }
     if let Some(c_val) = query_param(query, "c") {
         return decode_collection_param(c_val).map(MagicLink::Collection);
     }
@@ -315,6 +390,84 @@ fn decode_collection_param(encoded: &str) -> Result<SharedCollectionPayload, Cor
     Ok(SharedCollectionPayload {
         title: sanitize_collection_title(wire.name.as_str()),
         entries: entries.into_boxed_slice(),
+    })
+}
+
+fn validate_party_relay_url(relay: &str) -> Result<(), CoreError> {
+    if relay.is_empty() || relay.len() > MAX_PARTY_RELAY_URL_BYTES {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party relay URL length out of range",
+        ));
+    }
+    if !(relay.starts_with("https://") || relay.starts_with("http://")) {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party relay URL must use http or https",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_watch_party_param(encoded: &str) -> Result<WatchPartyInvite, CoreError> {
+    if encoded.is_empty() || encoded.len() > MAX_LINK_PAYLOAD_CHARS {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party payload length out of range",
+        ));
+    }
+    let compressed = base64url_decode_no_pad(encoded)?;
+    let decoder = DeflateDecoder::new(compressed.as_slice());
+    let mut decompressed = Vec::with_capacity(
+        compressed
+            .len()
+            .saturating_mul(3)
+            .min(MAX_PARTY_LINK_DECOMPRESSED_BYTES),
+    );
+    let mut limited = decoder.take(MAX_PARTY_LINK_DECOMPRESSED_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut decompressed)
+        .map_err(|_| CoreError::InvalidMagicLink("corrupt compressed watch party payload"))?;
+    if decompressed.len() > MAX_PARTY_LINK_DECOMPRESSED_BYTES {
+        return Err(CoreError::InvalidMagicLink(
+            "decompressed watch party payload exceeds size limit",
+        ));
+    }
+
+    let wire: WireWatchPartyInvite = postcard::from_bytes(&decompressed)
+        .map_err(|_| CoreError::InvalidMagicLink("corrupt watch party payload"))?;
+    if wire.v != WIRE_VERSION {
+        return Err(CoreError::InvalidMagicLink("unsupported link version"));
+    }
+    if wire.ip.len() > MAX_PARTY_DIRECT_ADDRS {
+        return Err(CoreError::InvalidMagicLink(
+            "too many direct addresses in watch party payload",
+        ));
+    }
+    if let Some(ref relay) = wire.r {
+        validate_party_relay_url(relay.as_str())?;
+    }
+    let media_id = wire
+        .a
+        .map(MediaId::try_from)
+        .transpose()
+        .map_err(|_| CoreError::InvalidMagicLink("invalid media_id in watch party invite"))?;
+    let mal_id = wire
+        .m
+        .map(MalId::try_from)
+        .transpose()
+        .map_err(|_| CoreError::InvalidMagicLink("invalid mal_id in watch party invite"))?;
+    if wire.ep == Some(0) {
+        return Err(CoreError::InvalidMagicLink(
+            "watch party episode must be > 0",
+        ));
+    }
+
+    Ok(WatchPartyInvite {
+        host_id: wire.id,
+        room_secret: wire.sec,
+        relay_url: wire.r,
+        direct_addrs: wire.ip.into_boxed_slice(),
+        media_id,
+        mal_id,
+        episode: wire.ep,
     })
 }
 
@@ -520,5 +673,42 @@ mod tests {
         enc.write_all(&bomb).unwrap();
         let b64_bomb = base64url_encode_no_pad(&enc.finish().unwrap());
         assert!(parse_magic_link(&format!("aniwatch://collection?c={b64_bomb}")).is_err());
+    }
+
+    #[test]
+    fn watch_party_link_roundtrip_and_validation() {
+        let invite = WatchPartyInvite {
+            host_id: [0x11; 32],
+            room_secret: [0x22; 16],
+            relay_url: Some(SmolStr::new_static("https://euc1-1.relay.n0.iroh-canary.iroh.link/")),
+            direct_addrs: Box::new([SmolStr::new_static("127.0.0.1:4433")]),
+            media_id: Some(MediaId::try_from(154587u32).unwrap()),
+            mal_id: Some(MalId::try_from(52991u32).unwrap()),
+            episode: Some(3),
+        };
+        let web = encode_watch_party_magic_link(&invite).unwrap();
+        assert!(web.starts_with(MAGIC_LINK_WEB_BASE));
+        let p_param = web.split_once("?p=").unwrap().1;
+        assert_eq!(parse_magic_link(&web).unwrap(), MagicLink::WatchParty(invite.clone()));
+        assert_eq!(
+            parse_magic_link(&format!("aniwatch://party?p={p_param}")).unwrap(),
+            MagicLink::WatchParty(invite.clone())
+        );
+        assert_eq!(
+            parse_magic_link(&format!("aniwatch://party/{p_param}")).unwrap(),
+            MagicLink::WatchParty(invite)
+        );
+
+        let bad_relay = WatchPartyInvite {
+            host_id: [0x11; 32],
+            room_secret: [0x22; 16],
+            relay_url: Some(SmolStr::new_static("javascript:alert(1)")),
+            direct_addrs: Box::new([]),
+            media_id: None,
+            mal_id: None,
+            episode: None,
+        };
+        assert!(encode_watch_party_magic_link(&bad_relay).is_err());
+        assert!(parse_magic_link("aniwatch://party?p=!!!").is_err());
     }
 }

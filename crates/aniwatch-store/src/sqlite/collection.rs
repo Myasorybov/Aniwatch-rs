@@ -112,22 +112,46 @@ impl SqliteStore {
                  score = excluded.score,
                  updated_at_ms = excluded.updated_at_ms",
         )?;
+        let ts = i64::try_from(entry.updated_at_ms).unwrap_or(i64::MAX);
         stmt.execute(params![
             i64::from(entry.media_id.get()),
             entry.mal_id.map(|m| i64::from(m.get())),
             i64::from(entry.status as u8),
             i64::from(entry.progress),
             entry.score.map(|s| i64::from(s.get())),
-            i64::try_from(entry.updated_at_ms).unwrap_or(i64::MAX),
+            ts,
+        ])?;
+        let mut del_tomb = conn.prepare_cached(
+            "DELETE FROM sync_tombstones
+             WHERE entity_kind = ?1 AND entity_key = ?2 AND deleted_at_ms <= ?3",
+        )?;
+        del_tomb.execute(params![
+            super::SYNC_TOMBSTONE_COLLECTION,
+            entry.media_id.get().to_string(),
+            ts,
         ])?;
         Ok(())
     }
 
     /// Deletes a collection entry, returning `true` if a row was removed.
     pub fn delete_collection(&self, media_id: MediaId) -> Result<bool, StoreError> {
+        let now_ts = i64::try_from(aniwatch_types::now_unix_ms()).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached("DELETE FROM collection_entries WHERE media_id = ?1")?;
         let changed = stmt.execute(params![i64::from(media_id.get())])?;
+        if changed > 0 {
+            let mut tomb = conn.prepare_cached(
+                "INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                     deleted_at_ms = MAX(sync_tombstones.deleted_at_ms, excluded.deleted_at_ms)",
+            )?;
+            tomb.execute(params![
+                super::SYNC_TOMBSTONE_COLLECTION,
+                media_id.get().to_string(),
+                now_ts,
+            ])?;
+        }
         Ok(changed > 0)
     }
 
@@ -163,13 +187,28 @@ impl SqliteStore {
         if media_ids.is_empty() {
             return Ok(0);
         }
+        let now_ts = i64::try_from(aniwatch_types::now_unix_ms()).unwrap_or(i64::MAX);
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let mut changed = 0usize;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM collection_entries WHERE media_id = ?1")?;
+            let mut tomb = tx.prepare_cached(
+                "INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                     deleted_at_ms = MAX(sync_tombstones.deleted_at_ms, excluded.deleted_at_ms)",
+            )?;
             for &id in media_ids {
-                changed += stmt.execute(params![i64::from(id.get())])?;
+                let removed = stmt.execute(params![i64::from(id.get())])?;
+                if removed > 0 {
+                    tomb.execute(params![
+                        super::SYNC_TOMBSTONE_COLLECTION,
+                        id.get().to_string(),
+                        now_ts,
+                    ])?;
+                    changed += removed;
+                }
             }
         }
         tx.commit()?;

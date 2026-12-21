@@ -118,6 +118,7 @@
       var a = params.get("a");
       var m = params.get("m");
       var c = params.get("c");
+      var p = params.get("p");
 
       var titleEl = document.getElementById("title");
       var descEl = document.getElementById("desc");
@@ -126,7 +127,11 @@
       var statusEl = document.getElementById("status");
 
       var deepLink = null;
-      if (c && /^[A-Za-z0-9_-]{1,8192}$/.test(c)) {
+      if (p && /^[A-Za-z0-9_-]{1,2048}$/.test(p)) {
+        deepLink = "aniwatch://party?p=" + p;
+        titleEl.textContent = "Совместный просмотр Aniwatch";
+        descEl.textContent = "Нажмите кнопку ниже, чтобы присоединиться к лобби и смотреть аниме вместе с полной синхронизацией и чатом.";
+      } else if (c && /^[A-Za-z0-9_-]{1,8192}$/.test(c)) {
         deepLink = "aniwatch://collection?c=" + c;
         titleEl.textContent = "Общая коллекция Aniwatch";
         descEl.textContent = "Нажмите кнопку ниже, чтобы открыть предпросмотр коллекции и при желании добавить тайтлы в свои списки.";

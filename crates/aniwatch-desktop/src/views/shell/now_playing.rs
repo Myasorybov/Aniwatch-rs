@@ -7,6 +7,7 @@ use crate::theme::{ApplePalette, AppleType, truncate_text};
 pub enum NowPlayingAction {
     None,
     OpenPlayer,
+    TogglePause,
 }
 
 pub(super) fn draw_now_playing_capsule(
@@ -63,7 +64,7 @@ pub(super) fn draw_now_playing_capsule(
                 } else {
                     let icon = if paused { Icon::Play } else { Icon::Pause };
                     if ui.add(Button::icon_only(icon).small().prominent()).clicked() {
-                        bridge.toggle_pause();
+                        action = NowPlayingAction::TogglePause;
                     }
                 }
 

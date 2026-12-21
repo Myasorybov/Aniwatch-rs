@@ -5,6 +5,7 @@ pub mod detail;
 pub mod genres;
 pub mod home;
 pub mod library;
+pub mod lobby;
 pub mod player;
 pub mod settings;
 pub mod shared_collection;

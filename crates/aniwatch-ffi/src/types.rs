@@ -1382,6 +1382,18 @@ pub enum FfiEvent {
     PendingSyncCountChanged {
         count: u32,
     },
+    WifiSyncStatusChanged {
+        snapshot: FfiWifiSyncSnapshot,
+    },
+    WifiSyncCompleted {
+        summary: FfiWifiSyncSummary,
+    },
+    WatchPartyUpdated {
+        snapshot: FfiWatchPartySnapshot,
+    },
+    WatchPartyPlaybackSync {
+        directive: FfiPartySyncDirective,
+    },
     ProxyDiagnostics {
         probes: Vec<FfiServiceProbe>,
     },
@@ -1583,6 +1595,9 @@ pub enum FfiMagicLink {
         title: String,
         entries: Vec<FfiSharedCollectionEntry>,
     },
+    WatchParty {
+        invite: FfiWatchPartyInvite,
+    },
 }
 
 impl From<MagicLink> for FfiMagicLink {
@@ -1596,6 +1611,638 @@ impl From<MagicLink> for FfiMagicLink {
                 title: payload.title.to_string(),
                 entries: payload.entries.iter().map(Into::into).collect(),
             },
+            MagicLink::WatchParty(invite) => Self::WatchParty {
+                invite: (&invite).into(),
+            },
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWifiDevicePlatform {
+    Desktop,
+    Android,
+    Unknown,
+}
+
+impl From<aniwatch_types::WifiDevicePlatform> for FfiWifiDevicePlatform {
+    fn from(p: aniwatch_types::WifiDevicePlatform) -> Self {
+        match p {
+            aniwatch_types::WifiDevicePlatform::Desktop => Self::Desktop,
+            aniwatch_types::WifiDevicePlatform::Android => Self::Android,
+            aniwatch_types::WifiDevicePlatform::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiSyncConfig {
+    pub enabled: bool,
+    pub device_name: String,
+    pub auto_sync: bool,
+    pub sync_downloads: bool,
+}
+
+impl From<&aniwatch_types::WifiSyncConfig> for FfiWifiSyncConfig {
+    fn from(c: &aniwatch_types::WifiSyncConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            device_name: c.device_name.to_string(),
+            auto_sync: c.auto_sync,
+            sync_downloads: c.sync_downloads,
+        }
+    }
+}
+
+impl From<FfiWifiSyncConfig> for aniwatch_types::WifiSyncConfig {
+    fn from(c: FfiWifiSyncConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            device_name: smol_str::SmolStr::from(c.device_name),
+            auto_sync: c.auto_sync,
+            sync_downloads: c.sync_downloads,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiPairingSession {
+    pub pin: String,
+    pub expires_at_ms: u64,
+    pub local_addr: String,
+    pub port: u16,
+}
+
+impl From<&aniwatch_types::WifiPairingSession> for FfiWifiPairingSession {
+    fn from(p: &aniwatch_types::WifiPairingSession) -> Self {
+        Self {
+            pin: p.pin.to_string(),
+            expires_at_ms: p.expires_at_ms,
+            local_addr: p.local_addr.to_string(),
+            port: p.port,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiDiscoveredPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub addr: String,
+    pub port: u16,
+    pub platform: FfiWifiDevicePlatform,
+    pub pairing_open: bool,
+    pub paired: bool,
+    pub last_seen_ms: u64,
+}
+
+impl From<&aniwatch_types::WifiDiscoveredPeer> for FfiWifiDiscoveredPeer {
+    fn from(p: &aniwatch_types::WifiDiscoveredPeer) -> Self {
+        Self {
+            device_id: p.device_id.to_string(),
+            device_name: p.device_name.to_string(),
+            addr: p.addr.to_string(),
+            port: p.port,
+            platform: p.platform.into(),
+            pairing_open: p.pairing_open,
+            paired: p.paired,
+            last_seen_ms: p.last_seen_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiPairedPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub last_addr: Option<String>,
+    pub last_synced_at_ms: Option<u64>,
+    pub paired_at_ms: u64,
+    pub online: bool,
+    pub remote_downloads_count: u32,
+}
+
+impl From<&aniwatch_types::WifiPairedPeer> for FfiWifiPairedPeer {
+    fn from(p: &aniwatch_types::WifiPairedPeer) -> Self {
+        Self {
+            device_id: p.device_id.to_string(),
+            device_name: p.device_name.to_string(),
+            last_addr: p.last_addr.as_ref().map(ToString::to_string),
+            last_synced_at_ms: p.last_synced_at_ms,
+            paired_at_ms: p.paired_at_ms,
+            online: p.online,
+            remote_downloads_count: p.remote_downloads_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiTransferProgress {
+    pub peer_name: String,
+    pub media_title: String,
+    pub episode: u16,
+    pub completed_files: u32,
+    pub total_files: u32,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+}
+
+impl From<&aniwatch_types::WifiTransferProgress> for FfiWifiTransferProgress {
+    fn from(t: &aniwatch_types::WifiTransferProgress) -> Self {
+        Self {
+            peer_name: t.peer_name.to_string(),
+            media_title: t.media_title.to_string(),
+            episode: t.episode,
+            completed_files: t.completed_files,
+            total_files: t.total_files,
+            bytes_transferred: t.bytes_transferred,
+            total_bytes: t.total_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiSyncSummary {
+    pub peer_device_id: String,
+    pub peer_name: String,
+    pub collection_imported: u32,
+    pub collection_pushed: u32,
+    pub history_imported: u32,
+    pub tags_merged: u32,
+    pub translations_merged: u32,
+    pub settings_updated: bool,
+    pub downloads_transferred: u32,
+    pub synced_at_ms: u64,
+}
+
+impl From<&aniwatch_types::WifiSyncSummary> for FfiWifiSyncSummary {
+    fn from(s: &aniwatch_types::WifiSyncSummary) -> Self {
+        Self {
+            peer_device_id: s.peer_device_id.to_string(),
+            peer_name: s.peer_name.to_string(),
+            collection_imported: s.collection_imported,
+            collection_pushed: s.collection_pushed,
+            history_imported: s.history_imported,
+            tags_merged: s.tags_merged,
+            translations_merged: s.translations_merged,
+            settings_updated: s.settings_updated,
+            downloads_transferred: s.downloads_transferred,
+            synced_at_ms: s.synced_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWifiSyncSnapshot {
+    pub config: FfiWifiSyncConfig,
+    pub running: bool,
+    pub device_id: String,
+    pub local_ip: Option<String>,
+    pub listen_port: u16,
+    pub pairing: Option<FfiWifiPairingSession>,
+    pub discovered_peers: Vec<FfiWifiDiscoveredPeer>,
+    pub paired_peers: Vec<FfiWifiPairedPeer>,
+    pub syncing: bool,
+    pub transfer: Option<FfiWifiTransferProgress>,
+    pub last_summary: Option<FfiWifiSyncSummary>,
+    pub last_error: Option<String>,
+}
+
+impl From<&aniwatch_types::WifiSyncSnapshot> for FfiWifiSyncSnapshot {
+    fn from(s: &aniwatch_types::WifiSyncSnapshot) -> Self {
+        Self {
+            config: (&s.config).into(),
+            running: s.running,
+            device_id: s.device_id.to_string(),
+            local_ip: s.local_ip.as_ref().map(ToString::to_string),
+            listen_port: s.listen_port,
+            pairing: s.pairing.as_ref().map(Into::into),
+            discovered_peers: s.discovered_peers.iter().map(Into::into).collect(),
+            paired_peers: s.paired_peers.iter().map(Into::into).collect(),
+            syncing: s.syncing,
+            transfer: s.transfer.as_ref().map(Into::into),
+            last_summary: s.last_summary.as_ref().map(Into::into),
+            last_error: s.last_error.as_ref().map(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPortablePlayerPrefs {
+    pub auto_skip_ending: bool,
+    pub auto_next_on_ending: bool,
+    pub hud_auto_hide_ms: u32,
+    pub preferred_audio_lang: Option<String>,
+    pub preferred_sub_lang: Option<String>,
+    pub sub_scale_pct: u16,
+    pub sub_pos: u8,
+    pub sub_delay_ms: i32,
+    pub audio_normalize: bool,
+    pub remember_volume: bool,
+    pub remember_speed: bool,
+    pub source_priority: u8,
+    pub auto_fallback_source: bool,
+    pub airing_notifications: bool,
+    pub hide_fillers_default: bool,
+}
+
+impl From<&aniwatch_types::PortablePlayerPrefs> for FfiPortablePlayerPrefs {
+    fn from(p: &aniwatch_types::PortablePlayerPrefs) -> Self {
+        Self {
+            auto_skip_ending: p.auto_skip_ending,
+            auto_next_on_ending: p.auto_next_on_ending,
+            hud_auto_hide_ms: p.hud_auto_hide_ms,
+            preferred_audio_lang: p.preferred_audio_lang.as_ref().map(ToString::to_string),
+            preferred_sub_lang: p.preferred_sub_lang.as_ref().map(ToString::to_string),
+            sub_scale_pct: p.sub_scale_pct,
+            sub_pos: p.sub_pos,
+            sub_delay_ms: p.sub_delay_ms,
+            audio_normalize: p.audio_normalize,
+            remember_volume: p.remember_volume,
+            remember_speed: p.remember_speed,
+            source_priority: p.source_priority,
+            auto_fallback_source: p.auto_fallback_source,
+            airing_notifications: p.airing_notifications,
+            hide_fillers_default: p.hide_fillers_default,
+        }
+    }
+}
+
+impl From<FfiPortablePlayerPrefs> for aniwatch_types::PortablePlayerPrefs {
+    fn from(p: FfiPortablePlayerPrefs) -> Self {
+        Self {
+            auto_skip_ending: p.auto_skip_ending,
+            auto_next_on_ending: p.auto_next_on_ending,
+            hud_auto_hide_ms: p.hud_auto_hide_ms,
+            preferred_audio_lang: p.preferred_audio_lang.map(smol_str::SmolStr::from),
+            preferred_sub_lang: p.preferred_sub_lang.map(smol_str::SmolStr::from),
+            sub_scale_pct: p.sub_scale_pct,
+            sub_pos: p.sub_pos,
+            sub_delay_ms: p.sub_delay_ms,
+            audio_normalize: p.audio_normalize,
+            remember_volume: p.remember_volume,
+            remember_speed: p.remember_speed,
+            source_priority: p.source_priority,
+            auto_fallback_source: p.auto_fallback_source,
+            airing_notifications: p.airing_notifications,
+            hide_fillers_default: p.hide_fillers_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPartyRole {
+    Host,
+    Guest,
+}
+
+impl From<aniwatch_types::PartyRole> for FfiPartyRole {
+    fn from(v: aniwatch_types::PartyRole) -> Self {
+        match v {
+            aniwatch_types::PartyRole::Host => Self::Host,
+            aniwatch_types::PartyRole::Guest => Self::Guest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPartyControlMode {
+    Everyone,
+    HostOnly,
+}
+
+impl From<aniwatch_types::PartyControlMode> for FfiPartyControlMode {
+    fn from(v: aniwatch_types::PartyControlMode) -> Self {
+        match v {
+            aniwatch_types::PartyControlMode::Everyone => Self::Everyone,
+            aniwatch_types::PartyControlMode::HostOnly => Self::HostOnly,
+        }
+    }
+}
+
+impl From<FfiPartyControlMode> for aniwatch_types::PartyControlMode {
+    fn from(v: FfiPartyControlMode) -> Self {
+        match v {
+            FfiPartyControlMode::Everyone => Self::Everyone,
+            FfiPartyControlMode::HostOnly => Self::HostOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPartyConnectionState {
+    Idle,
+    Starting,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
+impl From<aniwatch_types::PartyConnectionState> for FfiPartyConnectionState {
+    fn from(v: aniwatch_types::PartyConnectionState) -> Self {
+        match v {
+            aniwatch_types::PartyConnectionState::Idle => Self::Idle,
+            aniwatch_types::PartyConnectionState::Starting => Self::Starting,
+            aniwatch_types::PartyConnectionState::Connecting => Self::Connecting,
+            aniwatch_types::PartyConnectionState::Connected => Self::Connected,
+            aniwatch_types::PartyConnectionState::Reconnecting => Self::Reconnecting,
+            aniwatch_types::PartyConnectionState::Error => Self::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPartyConnectionPath {
+    Unknown,
+    Direct,
+    Relay,
+    Local,
+}
+
+impl From<aniwatch_types::PartyConnectionPath> for FfiPartyConnectionPath {
+    fn from(v: aniwatch_types::PartyConnectionPath) -> Self {
+        match v {
+            aniwatch_types::PartyConnectionPath::Unknown => Self::Unknown,
+            aniwatch_types::PartyConnectionPath::Direct => Self::Direct,
+            aniwatch_types::PartyConnectionPath::Relay => Self::Relay,
+            aniwatch_types::PartyConnectionPath::Local => Self::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWatchPartyInvite {
+    pub host_id: Vec<u8>,
+    pub room_secret: Vec<u8>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub media_id: Option<u32>,
+    pub mal_id: Option<u32>,
+    pub episode: Option<u16>,
+}
+
+impl From<&aniwatch_types::WatchPartyInvite> for FfiWatchPartyInvite {
+    fn from(i: &aniwatch_types::WatchPartyInvite) -> Self {
+        Self {
+            host_id: i.host_id.to_vec(),
+            room_secret: i.room_secret.to_vec(),
+            relay_url: i.relay_url.as_ref().map(ToString::to_string),
+            direct_addrs: i.direct_addrs.iter().map(ToString::to_string).collect(),
+            media_id: i.media_id.map(MediaId::get),
+            mal_id: i.mal_id.map(MalId::get),
+            episode: i.episode,
+        }
+    }
+}
+
+impl TryFrom<FfiWatchPartyInvite> for aniwatch_types::WatchPartyInvite {
+    type Error = crate::error::AniwatchFfiError;
+
+    fn try_from(i: FfiWatchPartyInvite) -> Result<Self, Self::Error> {
+        let host_id: [u8; 32] = i.host_id.try_into().map_err(|_| {
+            crate::error::AniwatchFfiError::Validation {
+                msg: "host_id must be 32 bytes".to_owned(),
+            }
+        })?;
+        let room_secret: [u8; 16] = i.room_secret.try_into().map_err(|_| {
+            crate::error::AniwatchFfiError::Validation {
+                msg: "room_secret must be 16 bytes".to_owned(),
+            }
+        })?;
+        let media_id = i.media_id.map(MediaId::try_from).transpose()?;
+        let mal_id = i.mal_id.map(MalId::try_from).transpose()?;
+        Ok(Self {
+            host_id,
+            room_secret,
+            relay_url: i.relay_url.map(smol_str::SmolStr::from),
+            direct_addrs: i
+                .direct_addrs
+                .into_iter()
+                .map(smol_str::SmolStr::from)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            media_id,
+            mal_id,
+            episode: i.episode,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartyMediaTarget {
+    pub media_id: u32,
+    pub mal_id: Option<u32>,
+    pub title: String,
+    pub episode: u16,
+    pub source: FfiVideoSourceKind,
+    pub translation_id: String,
+    pub translation_name: String,
+}
+
+impl From<&aniwatch_types::PartyMediaTarget> for FfiPartyMediaTarget {
+    fn from(m: &aniwatch_types::PartyMediaTarget) -> Self {
+        Self {
+            media_id: m.media_id.get(),
+            mal_id: m.mal_id.map(MalId::get),
+            title: m.title.to_string(),
+            episode: m.episode,
+            source: m.source.into(),
+            translation_id: m.translation_id.to_string(),
+            translation_name: m.translation_name.to_string(),
+        }
+    }
+}
+
+impl TryFrom<FfiPartyMediaTarget> for aniwatch_types::PartyMediaTarget {
+    type Error = crate::error::AniwatchFfiError;
+
+    fn try_from(m: FfiPartyMediaTarget) -> Result<Self, Self::Error> {
+        Ok(Self {
+            media_id: MediaId::try_from(m.media_id)?,
+            mal_id: m.mal_id.map(MalId::try_from).transpose()?,
+            title: smol_str::SmolStr::from(m.title),
+            episode: m.episode,
+            source: m.source.into(),
+            translation_id: smol_str::SmolStr::from(m.translation_id),
+            translation_name: smol_str::SmolStr::from(m.translation_name),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartyPlaybackState {
+    pub seq: u64,
+    pub media: Option<FfiPartyMediaTarget>,
+    pub playing: bool,
+    pub anchor_pos_ms: u64,
+    pub anchor_room_ms: i64,
+    pub speed_x100: u16,
+    pub waiting_for_peer: Option<String>,
+}
+
+impl From<&aniwatch_types::PartyPlaybackState> for FfiPartyPlaybackState {
+    fn from(s: &aniwatch_types::PartyPlaybackState) -> Self {
+        Self {
+            seq: s.seq,
+            media: s.media.as_ref().map(Into::into),
+            playing: s.playing,
+            anchor_pos_ms: s.anchor_pos_ms,
+            anchor_room_ms: s.anchor_room_ms,
+            speed_x100: s.speed_x100,
+            waiting_for_peer: s.waiting_for_peer.as_ref().map(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartyMember {
+    pub peer_id: String,
+    pub nickname: String,
+    pub role: FfiPartyRole,
+    pub buffering: bool,
+    pub rtt_ms: Option<u32>,
+    pub is_self: bool,
+}
+
+impl From<&aniwatch_types::PartyMember> for FfiPartyMember {
+    fn from(m: &aniwatch_types::PartyMember) -> Self {
+        Self {
+            peer_id: m.peer_id.to_string(),
+            nickname: m.nickname.to_string(),
+            role: m.role.into(),
+            buffering: m.buffering,
+            rtt_ms: m.rtt_ms,
+            is_self: m.is_self,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartyChatMessage {
+    pub id: u64,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+    pub system: bool,
+}
+
+impl From<&aniwatch_types::PartyChatMessage> for FfiPartyChatMessage {
+    fn from(m: &aniwatch_types::PartyChatMessage) -> Self {
+        Self {
+            id: m.id,
+            sender_id: m.sender_id.to_string(),
+            sender_name: m.sender_name.to_string(),
+            text: m.text.to_string(),
+            timestamp_ms: m.timestamp_ms,
+            system: m.system,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWatchPartySnapshot {
+    pub active: bool,
+    pub role: FfiPartyRole,
+    pub state: FfiPartyConnectionState,
+    pub path: FfiPartyConnectionPath,
+    pub control_mode: FfiPartyControlMode,
+    pub invite_url: Option<String>,
+    pub self_nickname: String,
+    pub clock_offset_ms: i64,
+    pub playback: FfiPartyPlaybackState,
+    pub members: Vec<FfiPartyMember>,
+    pub messages: Vec<FfiPartyChatMessage>,
+    pub last_error: Option<String>,
+}
+
+impl From<&aniwatch_types::WatchPartySnapshot> for FfiWatchPartySnapshot {
+    fn from(s: &aniwatch_types::WatchPartySnapshot) -> Self {
+        Self {
+            active: s.active,
+            role: s.role.into(),
+            state: s.state.into(),
+            path: s.path.into(),
+            control_mode: s.control_mode.into(),
+            invite_url: s.invite_url.as_ref().map(ToString::to_string),
+            self_nickname: s.self_nickname.to_string(),
+            clock_offset_ms: s.clock_offset_ms,
+            playback: (&s.playback).into(),
+            members: s.members.iter().map(Into::into).collect(),
+            messages: s.messages.iter().map(Into::into).collect(),
+            last_error: s.last_error.as_ref().map(ToString::to_string),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartySyncDirective {
+    pub seq: u64,
+    pub media: Option<FfiPartyMediaTarget>,
+    pub should_play: bool,
+    pub target_pos_ms: u64,
+    pub speed_x100: u16,
+    pub force_seek: bool,
+    pub reason: String,
+}
+
+impl From<&aniwatch_types::PartySyncDirective> for FfiPartySyncDirective {
+    fn from(d: &aniwatch_types::PartySyncDirective) -> Self {
+        Self {
+            seq: d.seq,
+            media: d.media.as_ref().map(Into::into),
+            should_play: d.should_play,
+            target_pos_ms: d.target_pos_ms,
+            speed_x100: d.speed_x100,
+            force_seek: d.force_seek,
+            reason: d.reason.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPartyPlaybackAction {
+    Play {
+        pos_ms: u64,
+    },
+    Pause {
+        pos_ms: u64,
+    },
+    Seek {
+        pos_ms: u64,
+    },
+    SetSpeed {
+        speed_x100: u16,
+        pos_ms: u64,
+    },
+    SwitchMedia {
+        media: FfiPartyMediaTarget,
+        pos_ms: u64,
+        playing: bool,
+    },
+}
+
+impl TryFrom<FfiPartyPlaybackAction> for aniwatch_types::PartyPlaybackAction {
+    type Error = crate::error::AniwatchFfiError;
+
+    fn try_from(a: FfiPartyPlaybackAction) -> Result<Self, Self::Error> {
+        Ok(match a {
+            FfiPartyPlaybackAction::Play { pos_ms } => Self::Play { pos_ms },
+            FfiPartyPlaybackAction::Pause { pos_ms } => Self::Pause { pos_ms },
+            FfiPartyPlaybackAction::Seek { pos_ms } => Self::Seek { pos_ms },
+            FfiPartyPlaybackAction::SetSpeed { speed_x100, pos_ms } => {
+                Self::SetSpeed { speed_x100, pos_ms }
+            }
+            FfiPartyPlaybackAction::SwitchMedia {
+                media,
+                pos_ms,
+                playing,
+            } => Self::SwitchMedia {
+                media: Box::new(media.try_into()?),
+                pos_ms,
+                playing,
+            },
+        })
     }
 }

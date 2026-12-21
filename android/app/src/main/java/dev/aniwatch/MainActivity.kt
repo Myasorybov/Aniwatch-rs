@@ -311,6 +311,13 @@ class MainActivity : ComponentActivity() {
                                         onToggleAiringNotifications = viewModel::setAiringNotifications,
                                         onToggleHideFillers = viewModel::setHideFillersDefault,
                                         onFlushPendingSync = viewModel::flushPendingSync,
+                                        onUpdateWifiSyncConfig = viewModel::updateWifiSyncConfig,
+                                        onStartWifiPairing = viewModel::startWifiPairing,
+                                        onStopWifiPairing = viewModel::stopWifiPairing,
+                                        onScanWifiPeers = viewModel::scanWifiPeers,
+                                        onPairWifiPeer = viewModel::pairWifiPeer,
+                                        onUnpairWifiPeer = viewModel::unpairWifiPeer,
+                                        onSyncWifiPeer = viewModel::syncWifiPeer,
                                     )
                                 }
                                 composable(ROUTE_DETAIL) {

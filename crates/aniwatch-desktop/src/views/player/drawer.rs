@@ -588,7 +588,7 @@ pub(super) fn draw_settings_popover(
         view.switch_translation(src, tr_id, bridge);
     }
     if let Some(spd) = pick_speed {
-        bridge.set_speed(spd);
+        view.party_set_speed(spd, ctx, bridge);
         view.reveal_hud();
     }
     if let Some(mode) = pick_upscale {

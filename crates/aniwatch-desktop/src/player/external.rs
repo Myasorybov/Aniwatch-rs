@@ -190,8 +190,17 @@ async fn run_ipc_loop<S>(
                     PlayerIpcCmd::TogglePause => {
                         let _ = writer.write_all(b"{\"command\":[\"cycle\",\"pause\"]}\n").await;
                     }
+                    PlayerIpcCmd::SetPaused(p) => {
+                        let msg = format!("{{\"command\":[\"set_property\",\"pause\",{p}]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
                     PlayerIpcCmd::SeekTo(sec) => {
                         let msg = format!("{{\"command\":[\"seek\",{sec},\"absolute\"]}}\n");
+                        let _ = writer.write_all(msg.as_bytes()).await;
+                    }
+                    PlayerIpcCmd::SeekToMs(ms) => {
+                        let secs = ms as f64 / 1000.0;
+                        let msg = format!("{{\"command\":[\"seek\",{secs:.3},\"absolute\",\"exact\"]}}\n");
                         let _ = writer.write_all(msg.as_bytes()).await;
                     }
                     PlayerIpcCmd::SeekRelative(delta) => {
@@ -208,7 +217,7 @@ async fn run_ipc_loop<S>(
                         let msg = format!("{{\"command\":[\"set_property\",\"mute\",{muted}]}}\n");
                         let _ = writer.write_all(msg.as_bytes()).await;
                     }
-                    PlayerIpcCmd::SetSpeed(s) => {
+                    PlayerIpcCmd::SetSpeed(s) | PlayerIpcCmd::SetEphemeralSpeed(s) => {
                         speed_x100 = s.clamp(25, 300);
                         let rate = f64::from(speed_x100) / 100.0;
                         let msg = format!("{{\"command\":[\"set_property\",\"speed\",{rate:.2}]}}\n");
@@ -316,6 +325,7 @@ async fn run_ipc_loop<S>(
                 }
 
                 let position_sec = pos.map_or(0, |v| v.max(0.0) as u32);
+                let position_ms = pos.map_or(0, |v| (v.max(0.0) * 1000.0).round() as u64);
                 let duration_sec = dur.map_or(0, |v| v.max(0.0) as u32);
                 let buffered_sec = cache_time
                     .map_or(position_sec, |v| (v.max(0.0) as u32).max(position_sec));
@@ -378,6 +388,7 @@ async fn run_ipc_loop<S>(
                             title: req.title.clone(),
                             episode: req.episode,
                             position_sec,
+                            position_ms,
                             duration_sec,
                             buffered_sec,
                             buffering,
@@ -396,6 +407,7 @@ async fn run_ipc_loop<S>(
                             title: req.title.clone(),
                             episode: req.episode,
                             position_sec,
+                            position_ms,
                             duration_sec,
                             buffered_sec,
                             buffering,

@@ -2,7 +2,7 @@ use crate::error::StoreError;
 
 use super::SqliteStore;
 
-const CURRENT_SCHEMA_VERSION: u32 = 6;
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 impl SqliteStore {
     pub(super) fn migrate(&self) -> Result<(), StoreError> {
@@ -160,6 +160,29 @@ impl SqliteStore {
                     ON collection_entries(updated_at_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_downloads_updated
                     ON downloaded_episodes(updated_at_ms DESC, media_id ASC, episode ASC);
+                ",
+            )?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS sync_tombstones (
+                    entity_kind INTEGER NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    deleted_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (entity_kind, entity_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted
+                    ON sync_tombstones(deleted_at_ms);
+
+                CREATE TABLE IF NOT EXISTS wifi_paired_devices (
+                    device_id TEXT PRIMARY KEY NOT NULL,
+                    device_name TEXT NOT NULL,
+                    shared_secret_enc BLOB NOT NULL,
+                    last_addr TEXT,
+                    last_synced_at_ms INTEGER,
+                    paired_at_ms INTEGER NOT NULL
+                );
                 ",
             )?;
         }

@@ -67,6 +67,7 @@ impl CoreHandle {
         self.0
             .emit(CoreEvent::SettingsUpdated(Box::new(settings)));
         self.0.emit(CoreEvent::NetHealthChanged(self.net_health()));
+        self.0.notify_wifi_local_change();
         Ok(())
     }
 
@@ -195,10 +196,11 @@ impl CoreHandle {
         media_id: MediaId,
         pref: &StoredMediaTranslation,
     ) -> Result<(), CoreError> {
-        Ok(self
-            .0
+        self.0
             .db
-            .set_media_translation(media_id, pref, now_unix_ms())?)
+            .set_media_translation(media_id, pref, now_unix_ms())?;
+        self.0.notify_wifi_local_change();
+        Ok(())
     }
 
     pub fn get_player_extra_prefs(&self) -> Result<StoredPlayerExtraPrefs, CoreError> {
@@ -206,7 +208,11 @@ impl CoreHandle {
     }
 
     pub fn save_player_extra_prefs(&self, prefs: &StoredPlayerExtraPrefs) -> Result<(), CoreError> {
-        Ok(self.0.db.set_player_extra_prefs(prefs, now_unix_ms())?)
+        self.0
+            .db
+            .set_player_extra_prefs(prefs, now_unix_ms())?;
+        self.0.notify_wifi_local_change();
+        Ok(())
     }
 
     pub fn get_window_size(&self) -> Result<Option<StoredWindowSize>, CoreError> {
@@ -225,7 +231,11 @@ impl CoreHandle {
         &self,
         prefs: &StoredPlayerAdvancedPrefs,
     ) -> Result<(), CoreError> {
-        Ok(self.0.db.set_player_advanced_prefs(prefs, now_unix_ms())?)
+        self.0
+            .db
+            .set_player_advanced_prefs(prefs, now_unix_ms())?;
+        self.0.notify_wifi_local_change();
+        Ok(())
     }
 
     pub fn get_pending_sync_count(&self) -> Result<u32, CoreError> {
@@ -253,7 +263,9 @@ impl CoreHandle {
         } else {
             all.push((raw_id, cleaned));
         }
-        Ok(self.0.db.set_collection_tags(&all, now_unix_ms())?)
+        self.0.db.set_collection_tags(&all, now_unix_ms())?;
+        self.0.notify_wifi_local_change();
+        Ok(())
     }
 
     pub fn import_collection_tags(&self, incoming: &[(u32, Vec<SmolStr>)]) -> Result<(), CoreError> {

@@ -66,6 +66,35 @@ fn ffi_client_boots_persists_collection_and_streams_events() {
         .blob_path_if_cached(1535, FfiImageVariant::Thumb)
         .is_none());
     assert!(client.set_watch_status(0, FfiWatchStatus::Watching, 1).is_err());
+
+    let wifi = client.get_wifi_sync_snapshot();
+    assert!(!wifi.config.enabled);
+    assert!(!wifi.running);
+    let mut cfg = wifi.config;
+    cfg.device_name = "SmokeDevice".to_owned();
+    cfg.auto_sync = false;
+    client.update_wifi_sync_config(cfg).unwrap();
+    let wifi_after = client.get_wifi_sync_snapshot();
+    assert_eq!(wifi_after.config.device_name, "SmokeDevice");
+    assert!(!wifi_after.config.auto_sync);
+
+    let party = client.get_watch_party_snapshot();
+    assert!(!party.active);
+    let invite = aniwatch_types::WatchPartyInvite {
+        host_id: [0x11; 32],
+        room_secret: [0x22; 16],
+        relay_url: None,
+        direct_addrs: Box::new([smol_str::SmolStr::new_static("127.0.0.1:4433")]),
+        media_id: Some(aniwatch_types::MediaId::try_from(1535u32).unwrap()),
+        mal_id: None,
+        episode: Some(2),
+    };
+    let party_url = aniwatch_core::encode_watch_party_magic_link(&invite).unwrap();
+    let parsed_party = client.parse_magic_link(party_url).unwrap();
+    assert!(matches!(
+        parsed_party,
+        aniwatch_ffi::FfiMagicLink::WatchParty { .. }
+    ));
 }
 
 #[test]

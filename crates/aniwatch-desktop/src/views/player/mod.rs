@@ -5,8 +5,9 @@ use aniwatch_store::StoredPlayerExtraPrefs;
 use aniwatch_types::soa::EpisodeTable;
 use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, VideoSourceKind};
 use aniwatch_types::{
-    EpisodeNumber, EpisodeSkipTimes, MalId, MediaDetail, MediaId, PlayerUpscaleMode, RelatedMedia,
-    SafeImageUrl, SkipSegment,
+    EpisodeNumber, EpisodeSkipTimes, MalId, MediaDetail, MediaId, PartyControlMode,
+    PartyMediaTarget, PartyPlaybackAction, PartyRole, PartySyncDirective, PlayerUpscaleMode,
+    RelatedMedia, SafeImageUrl, SkipSegment, WatchPartySnapshot,
 };
 use rust_glass::animation::Tuning;
 use rust_glass::input::Key;
@@ -19,6 +20,7 @@ use crate::theme::{ApplePalette, AppleType, contain_rect};
 
 mod controls;
 mod drawer;
+mod party_drawer;
 
 const SPEED_STEPS: [u16; 5] = [100, 125, 150, 200, 75];
 #[cfg(test)]
@@ -160,9 +162,23 @@ pub struct PlayerView {
     pub(super) pointer_over_hud: bool,
 
     pub(super) drawer_open: bool,
+    pub(super) party_drawer_open: bool,
     pub(super) settings_open: bool,
     pub(super) shortcuts_open: bool,
     pub(super) fullscreen: bool,
+    pub(super) party: Option<WatchPartySnapshot>,
+    pub(super) party_nick_input: String,
+    pub(super) party_join_input: String,
+    pub(super) party_chat_input: String,
+    pub(super) party_host_only_draft: bool,
+    pub(super) party_unread_count: u32,
+    pub(super) party_last_seen_msg_id: u64,
+    pub(super) party_echo_suppress_until: Option<Instant>,
+    pub(super) party_last_drift_check: Option<Instant>,
+    pub(super) party_drift_nudged: bool,
+    pub(super) party_was_buffering: bool,
+    pub(super) party_pending_directive: Option<PartySyncDirective>,
+    pub(super) party_auto_copied_url: Option<Box<str>>,
     pub(super) pending_translation_switch: Option<(VideoSourceKind, SmolStr, u32)>,
     pub(super) auto_next_deadline: Option<Instant>,
     pub(super) auto_next_cancelled: bool,
@@ -197,6 +213,13 @@ impl PlayerView {
             .unwrap_or_default()
             .volume
             .min(100);
+        let initial_nick = bridge
+            .core()
+            .auth_status()
+            .ok()
+            .and_then(|s| s.anilist.or(s.shikimori))
+            .map(|p| p.username.to_string())
+            .unwrap_or_default();
         Self {
             session: None,
             last_request: None,
@@ -221,9 +244,23 @@ impl PlayerView {
             was_paused: false,
             pointer_over_hud: false,
             drawer_open: false,
+            party_drawer_open: false,
             settings_open: false,
             shortcuts_open: false,
             fullscreen: false,
+            party: None,
+            party_nick_input: initial_nick,
+            party_join_input: String::new(),
+            party_chat_input: String::new(),
+            party_host_only_draft: false,
+            party_unread_count: 0,
+            party_last_seen_msg_id: 0,
+            party_echo_suppress_until: None,
+            party_last_drift_check: None,
+            party_drift_nudged: false,
+            party_was_buffering: false,
+            party_pending_directive: None,
+            party_auto_copied_url: None,
             pending_translation_switch: None,
             auto_next_deadline: None,
             auto_next_cancelled: false,
@@ -275,6 +312,261 @@ impl PlayerView {
         self.settings_open = false;
         self.shortcuts_open = false;
         self.reveal_hud();
+    }
+
+    pub fn open_party_drawer(&mut self) {
+        self.party_drawer_open = true;
+        self.drawer_open = false;
+        self.settings_open = false;
+        self.shortcuts_open = false;
+        self.party_unread_count = 0;
+        self.reveal_hud();
+    }
+
+    pub(super) fn current_playback_tuple(&self) -> (u64, bool, u16) {
+        match &self.player_state {
+            PlayerState::Playing {
+                position_ms,
+                speed_x100,
+                ..
+            } => (*position_ms, true, *speed_x100),
+            PlayerState::Paused {
+                position_ms,
+                speed_x100,
+                ..
+            } => (*position_ms, false, *speed_x100),
+            _ => (
+                self.session.as_ref().map_or(0, |s| u64::from(s.resume_sec) * 1000),
+                false,
+                100,
+            ),
+        }
+    }
+
+    pub(super) fn party_active(&self) -> Option<&WatchPartySnapshot> {
+        self.party.as_ref().filter(|p| p.active)
+    }
+
+    pub(super) fn party_can_control(&self) -> bool {
+        let Some(p) = self.party_active() else {
+            return true;
+        };
+        p.role == PartyRole::Host || p.control_mode == PartyControlMode::Everyone
+    }
+
+    pub(super) fn party_toggle_pause(&mut self, ctx: &mut Context, bridge: &CoreBridge) {
+        if self.party_active().is_none() {
+            bridge.toggle_pause();
+            return;
+        }
+        if !self.party_can_control() {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Управлять воспроизведением может только хост",
+            );
+            return;
+        }
+        let (pos_ms, playing, _) = self.current_playback_tuple();
+        self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(500));
+        bridge.set_paused(playing);
+        let action = if playing {
+            PartyPlaybackAction::Pause { pos_ms }
+        } else {
+            PartyPlaybackAction::Play { pos_ms }
+        };
+        bridge.dispatch(CoreCommand::WatchPartyAction(Box::new(action)));
+    }
+
+    pub(super) fn party_seek_to_ms(
+        &mut self,
+        target_ms: u64,
+        ctx: &mut Context,
+        bridge: &CoreBridge,
+    ) {
+        if self.party_active().is_none() {
+            bridge.seek_to_ms(target_ms);
+            return;
+        }
+        if !self.party_can_control() {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Управлять воспроизведением может только хост",
+            );
+            return;
+        }
+        self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(500));
+        bridge.seek_to_ms(target_ms);
+        bridge.dispatch(CoreCommand::WatchPartyAction(Box::new(
+            PartyPlaybackAction::Seek { pos_ms: target_ms },
+        )));
+    }
+
+    pub(super) fn party_seek_relative(
+        &mut self,
+        delta_sec: i32,
+        ctx: &mut Context,
+        bridge: &CoreBridge,
+    ) {
+        if self.party_active().is_none() {
+            bridge.seek_relative(delta_sec);
+            return;
+        }
+        let (pos_ms, _, _) = self.current_playback_tuple();
+        let next = (pos_ms as i64 + i64::from(delta_sec) * 1000).max(0) as u64;
+        self.party_seek_to_ms(next, ctx, bridge);
+    }
+
+    pub(super) fn party_set_speed(
+        &mut self,
+        speed_x100: u16,
+        ctx: &mut Context,
+        bridge: &CoreBridge,
+    ) {
+        if self.party_active().is_none() {
+            bridge.set_speed(speed_x100);
+            return;
+        }
+        if !self.party_can_control() {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Управлять воспроизведением может только хост",
+            );
+            return;
+        }
+        let (pos_ms, _, _) = self.current_playback_tuple();
+        self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(500));
+        bridge.set_ephemeral_speed(speed_x100);
+        bridge.dispatch(CoreCommand::WatchPartyAction(Box::new(
+            PartyPlaybackAction::SetSpeed { speed_x100, pos_ms },
+        )));
+    }
+
+    pub fn apply_party_snapshot(&mut self, snap: WatchPartySnapshot, ctx: &mut Context) {
+        if snap.active && snap.role == PartyRole::Host {
+            if let Some(ref url) = snap.invite_url {
+                if self.party_auto_copied_url.as_deref() != Some(url.as_ref()) {
+                    self.party_auto_copied_url = Some(url.clone());
+                    ctx.copy_text(url.to_string());
+                    ctx.toast(
+                        Some(Icon::Check),
+                        "Лобби создано — ссылка скопирована в буфер обмена",
+                    );
+                }
+            }
+        } else if !snap.active {
+            self.party_auto_copied_url = None;
+            self.party_unread_count = 0;
+            self.party_last_seen_msg_id = 0;
+            self.party_drift_nudged = false;
+            self.party_was_buffering = false;
+            self.party_pending_directive = None;
+        }
+
+        let max_id = snap.messages.last().map_or(0, |m| m.id);
+        if self.party_drawer_open {
+            self.party_unread_count = 0;
+            self.party_last_seen_msg_id = max_id;
+        } else if max_id > self.party_last_seen_msg_id {
+            let new_msgs = snap
+                .messages
+                .iter()
+                .filter(|m| m.id > self.party_last_seen_msg_id && !m.system)
+                .count() as u32;
+            self.party_unread_count = self.party_unread_count.saturating_add(new_msgs);
+            self.party_last_seen_msg_id = max_id;
+        }
+
+        self.party = Some(snap);
+    }
+
+    pub fn clear_session(&mut self) {
+        self.session = None;
+        self.last_request = None;
+    }
+
+    pub fn broadcast_session_to_party(
+        &mut self,
+        meta: &PlayerSessionMeta,
+        ctx: &mut Context,
+        bridge: &CoreBridge,
+    ) {
+        if self.party_active().is_none() || !self.party_can_control() || meta.is_theme {
+            return;
+        }
+        let target = PartyMediaTarget {
+            media_id: meta.media_id,
+            mal_id: meta.mal_id,
+            title: meta.title.clone(),
+            episode: meta.episode,
+            source: meta.source,
+            translation_id: meta.translation_id.clone(),
+            translation_name: meta.translation_name.clone(),
+        };
+        self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(700));
+        bridge.dispatch(CoreCommand::WatchPartyAction(Box::new(
+            PartyPlaybackAction::SwitchMedia {
+                media: Box::new(target),
+                pos_ms: u64::from(meta.resume_sec) * 1000,
+                playing: true,
+            },
+        )));
+        ctx.toast(
+            Some(Icon::Wifi),
+            format!("Запущено в лобби: {} — Серия {}", meta.title, meta.episode),
+        );
+    }
+
+    pub fn apply_party_sync_directive(
+        &mut self,
+        dir: PartySyncDirective,
+        in_player: bool,
+        bridge: &CoreBridge,
+    ) -> Option<PartyMediaTarget> {
+        if let Some(ref target) = dir.media {
+            if !in_player {
+                let should_open = matches!(dir.reason.as_str(), "media" | "welcome")
+                    || (self.session.is_none() && dir.should_play);
+                if should_open {
+                    let ret = target.clone();
+                    self.party_pending_directive = Some(dir);
+                    return Some(ret);
+                }
+                return None;
+            }
+            let same_media = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.media_id == target.media_id && !s.is_theme);
+            if !same_media {
+                let ret = target.clone();
+                self.party_pending_directive = Some(dir);
+                return Some(ret);
+            }
+            let same_ep = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.episode == target.episode);
+            if !same_ep {
+                let ep_num = target.episode;
+                self.party_pending_directive = Some(dir);
+                self.switch_episode_local(ep_num, bridge);
+                return None;
+            }
+        }
+        if !in_player {
+            return None;
+        }
+
+        self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(500));
+        let (local_ms, _, _) = self.current_playback_tuple();
+        bridge.set_paused(!dir.should_play);
+        let diff = (local_ms as i64 - dir.target_pos_ms as i64).abs();
+        if dir.force_seek || diff > 750 {
+            bridge.seek_to_ms(dir.target_pos_ms);
+        }
+        bridge.set_ephemeral_speed(dir.speed_x100);
+        self.party_drift_nudged = false;
+        None
     }
 
     pub fn set_preferred_upscale(&mut self, mode: PlayerUpscaleMode) {
@@ -670,7 +962,15 @@ impl PlayerView {
             episode: episode.get(),
             title: SmolStr::from(format!("{} — Серия {}", session.title, episode.get())),
             source: MediaSource::Remote(stream.url),
-            resume_sec: session.resume_sec,
+            resume_sec: self
+                .party_pending_directive
+                .as_ref()
+                .filter(|d| {
+                    d.media.as_ref().is_some_and(|m| {
+                        m.media_id == media_id && m.episode == episode.get()
+                    })
+                })
+                .map_or(session.resume_sec, |d| (d.target_pos_ms / 1000) as u32),
             referer: stream.referer,
             opening_skip,
             upscale_mode: settings.player_upscale,
@@ -678,6 +978,20 @@ impl PlayerView {
         };
         self.last_request = Some(req.clone());
         bridge.play_in_mpv(req);
+        if let Some(dir) = self.party_pending_directive.take() {
+            if dir
+                .media
+                .as_ref()
+                .is_some_and(|m| m.media_id == media_id && m.episode == episode.get())
+            {
+                self.party_echo_suppress_until =
+                    Some(Instant::now() + Duration::from_millis(700));
+                bridge.set_paused(!dir.should_play);
+                bridge.set_ephemeral_speed(dir.speed_x100);
+            } else {
+                self.party_pending_directive = Some(dir);
+            }
+        }
         if self.opening_skip.is_some() || self.ending_skip.is_some() {
             bridge.set_player_skip_times(self.opening_skip, self.ending_skip);
         }
@@ -698,7 +1012,39 @@ impl PlayerView {
         s.episodes.numbers.get(idx + 1).copied()
     }
 
-    pub(super) fn switch_episode(&mut self, ep_num: u16, _ctx: &mut Context, bridge: &CoreBridge) {
+    pub(super) fn switch_episode(&mut self, ep_num: u16, ctx: &mut Context, bridge: &CoreBridge) {
+        if self.party_active().is_some() {
+            if !self.party_can_control() {
+                ctx.toast(
+                    Some(Icon::Warning),
+                    "Управлять воспроизведением может только хост",
+                );
+                return;
+            }
+            if let Some(ref s) = self.session {
+                let target = PartyMediaTarget {
+                    media_id: s.media_id,
+                    mal_id: s.mal_id,
+                    title: s.title.clone(),
+                    episode: ep_num,
+                    source: s.source,
+                    translation_id: s.translation_id.clone(),
+                    translation_name: s.translation_name.clone(),
+                };
+                self.party_echo_suppress_until = Some(Instant::now() + Duration::from_millis(600));
+                bridge.dispatch(CoreCommand::WatchPartyAction(Box::new(
+                    PartyPlaybackAction::SwitchMedia {
+                        media: Box::new(target),
+                        pos_ms: 0,
+                        playing: true,
+                    },
+                )));
+            }
+        }
+        self.switch_episode_local(ep_num, bridge);
+    }
+
+    pub(super) fn switch_episode_local(&mut self, ep_num: u16, bridge: &CoreBridge) {
         self.last_request = None;
         self.seek_pct = 0.0;
         self.seek_dragging = false;
@@ -751,6 +1097,7 @@ impl PlayerView {
 
         if is_paused
             || self.drawer_open
+            || self.party_drawer_open
             || self.settings_open
             || self.shortcuts_open
             || self.seek_dragging
@@ -786,13 +1133,13 @@ impl PlayerView {
         }
     }
 
-    pub(super) fn cycle_speed(&self, cur_speed_x100: u16, bridge: &CoreBridge) {
+    pub(super) fn cycle_speed(&mut self, cur_speed_x100: u16, ctx: &mut Context, bridge: &CoreBridge) {
         let idx = SPEED_STEPS
             .iter()
             .position(|&s| s == cur_speed_x100)
             .unwrap_or(0);
         let next = SPEED_STEPS[(idx + 1) % SPEED_STEPS.len()];
-        bridge.set_speed(next);
+        self.party_set_speed(next, ctx, bridge);
     }
 
     pub(super) fn cycle_upscale(&mut self, bridge: &CoreBridge) {
@@ -977,6 +1324,9 @@ impl PlayerView {
             } else if self.settings_open {
                 self.settings_open = false;
                 self.reveal_hud();
+            } else if self.party_drawer_open {
+                self.party_drawer_open = false;
+                self.reveal_hud();
             } else if self.drawer_open {
                 self.drawer_open = false;
                 self.reveal_hud();
@@ -989,7 +1339,7 @@ impl PlayerView {
                 self.release_video_texture(ctx);
                 exit_action = PlayerExitAction::Back;
             }
-        } else if !self.drawer_open {
+        } else if !self.drawer_open && !self.party_drawer_open {
             let shift = ctx.input.modifiers.shift;
             if ctx.input.take_key(Key::Char('f'))
                 || ctx.input.take_key(Key::Char('а'))
@@ -1006,25 +1356,26 @@ impl PlayerView {
                 if self.shortcuts_open {
                     self.settings_open = false;
                     self.drawer_open = false;
+                    self.party_drawer_open = false;
                 }
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Space)
                 || ctx.input.take_key(Key::Char('k'))
                 || ctx.input.take_key(Key::Char('л'))
             {
-                bridge.toggle_pause();
+                self.party_toggle_pause(ctx, bridge);
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Left) {
-                bridge.seek_relative(if shift { -85 } else { -5 });
+                self.party_seek_relative(if shift { -85 } else { -5 }, ctx, bridge);
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Right) {
-                bridge.seek_relative(if shift { 85 } else { 5 });
+                self.party_seek_relative(if shift { 85 } else { 5 }, ctx, bridge);
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Char('j')) || ctx.input.take_key(Key::Char('о')) {
-                bridge.seek_relative(-10);
+                self.party_seek_relative(-10, ctx, bridge);
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Char('l')) || ctx.input.take_key(Key::Char('д')) {
-                bridge.seek_relative(10);
+                self.party_seek_relative(10, ctx, bridge);
                 self.reveal_hud();
             } else if ctx.input.take_key(Key::Up) {
                 let v = (self.volume_pct.round() as u8).saturating_add(5).min(100);
@@ -1160,21 +1511,85 @@ impl PlayerView {
             }
         );
 
+        // Watch Party buffering reporter & drift correction.
+        if let Some(party_snap) = self.party.clone().filter(|p| p.active) {
+            if is_buffering != self.party_was_buffering {
+                self.party_was_buffering = is_buffering;
+                bridge.dispatch(CoreCommand::WatchPartyBuffering(is_buffering));
+            }
+            let suppressed = self.party_echo_suppress_until.is_some_and(|t| now < t);
+            let due = self
+                .party_last_drift_check
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500));
+            if due
+                && !suppressed
+                && !self.seek_dragging
+                && !is_buffering
+                && party_snap.state == aniwatch_types::PartyConnectionState::Connected
+                && party_snap.playback.playing
+                && party_snap.playback.waiting_for_peer.is_none()
+                && is_playing
+            {
+                self.party_last_drift_check = Some(now);
+                let room_now = (aniwatch_types::now_unix_ms() as i64)
+                    .saturating_add(party_snap.clock_offset_ms);
+                let expected = party_snap.playback.expected_position_ms(room_now);
+                let (local_ms, _, _) = self.current_playback_tuple();
+                let drift = local_ms as i64 - expected as i64;
+                let nominal = party_snap.playback.speed_x100.clamp(25, 300);
+                if drift.abs() < 350 {
+                    if self.party_drift_nudged {
+                        bridge.set_ephemeral_speed(nominal);
+                        self.party_drift_nudged = false;
+                    }
+                } else if drift.abs() <= 2000 {
+                    let nudge = if drift > 0 {
+                        (nominal.saturating_sub(5)).max(50)
+                    } else {
+                        (nominal.saturating_add(5)).min(250)
+                    };
+                    bridge.set_ephemeral_speed(nudge);
+                    self.party_drift_nudged = true;
+                } else {
+                    self.party_echo_suppress_until = Some(now + Duration::from_millis(600));
+                    bridge.seek_to_ms(expected);
+                    bridge.set_ephemeral_speed(nominal);
+                    self.party_drift_nudged = false;
+                }
+            }
+        }
+
+        let party_waiting_text = self
+            .party
+            .as_ref()
+            .filter(|p| p.active)
+            .and_then(|p| p.playback.waiting_for_peer.as_ref())
+            .map(|name| format!("Ожидание буферизации: {name}…"));
+
         region(ctx, "player-stage", screen, |ui| {
             let stage_rect = ui.available();
             let resp = ui.interact(Id::new("player-canvas"), stage_rect, Sense::Click);
+            let mut stage_toggle_pause = false;
             if resp.clicked() {
-                if self.drawer_open || self.settings_open || self.shortcuts_open {
+                if self.drawer_open
+                    || self.party_drawer_open
+                    || self.settings_open
+                    || self.shortcuts_open
+                {
                     self.drawer_open = false;
+                    self.party_drawer_open = false;
                     self.settings_open = false;
                     self.shortcuts_open = false;
                 } else {
-                    bridge.toggle_pause();
+                    stage_toggle_pause = true;
                     if ui.ctx.input.double_clicked {
                         self.toggle_fullscreen(ui.ctx);
                     }
                 }
                 self.reveal_hud();
+            }
+            if stage_toggle_pause {
+                self.party_toggle_pause(ui.ctx, bridge);
             }
             if !self.drawer_open && resp.hovered && ui.ctx.input.scroll.y.abs() > 0.1 {
                 let delta = if ui.ctx.input.scroll.y > 0.0 { 5i16 } else { -5i16 };
@@ -1200,6 +1615,8 @@ impl PlayerView {
                         (Some("Буферизация видео…"), true)
                     }
                 }
+            } else if let Some(ref wait_msg) = party_waiting_text {
+                (Some(wait_msg.as_str()), true)
             } else if is_buffering {
                 (Some("Буферизация…"), true)
             } else {
@@ -1383,6 +1800,12 @@ impl PlayerView {
                 open_related_id = Some(rel_id);
             }
         }
+        if self.party_drawer_open {
+            let party_rect = party_drawer::draw_party_drawer(self, ctx, bridge, pal);
+            if ctx.input.pointer.is_some_and(|p| party_rect.contains(p)) {
+                self.pointer_over_hud = true;
+            }
+        }
         if let Some(rel_id) = open_related_id {
             self.discord_rpc.set_activity(None);
             self.last_rpc_state = None;
@@ -1477,9 +1900,23 @@ mod tests {
             was_paused: false,
             pointer_over_hud: false,
             drawer_open: false,
+            party_drawer_open: false,
             settings_open: false,
             shortcuts_open: false,
             fullscreen: false,
+            party: None,
+            party_nick_input: String::new(),
+            party_join_input: String::new(),
+            party_chat_input: String::new(),
+            party_host_only_draft: false,
+            party_unread_count: 0,
+            party_last_seen_msg_id: 0,
+            party_echo_suppress_until: None,
+            party_last_drift_check: None,
+            party_drift_nudged: false,
+            party_was_buffering: false,
+            party_pending_directive: None,
+            party_auto_copied_url: None,
             pending_translation_switch: None,
             auto_next_deadline: None,
             auto_next_cancelled: false,
@@ -1603,6 +2040,7 @@ mod tests {
             title: SmolStr::new_static("Test — Серия 1"),
             episode: 1,
             position_sec: 100,
+            position_ms: 100_000,
             duration_sec: 1000,
             buffered_sec: 300,
             buffering: false,

@@ -37,6 +37,10 @@ mod downloads;
 mod prefetch;
 mod settings;
 mod video;
+mod watch_party;
+mod wifi_sync;
+use watch_party::WatchPartyRuntime;
+use wifi_sync::WifiSyncRuntime;
 
 #[doc(hidden)]
 pub use video::merge_watch_positions;
@@ -232,6 +236,10 @@ pub struct AppCore {
     pub(super) idle_cancel: Mutex<Option<CancellationToken>>,
     pub(super) download_sem: Arc<Semaphore>,
     pub(super) download_cancels: Mutex<HashMap<(MediaId, EpisodeNumber), CancellationToken>>,
+    pub(super) wifi_sync: Mutex<Option<WifiSyncRuntime>>,
+    pub(super) wifi_local_change: Arc<tokio::sync::Notify>,
+    #[cfg_attr(not(feature = "watch-party"), allow(dead_code))]
+    pub(super) watch_party: Mutex<Option<WatchPartyRuntime>>,
     pub(super) runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
 }
 
@@ -437,6 +445,9 @@ impl AppCore {
             idle_cancel: Mutex::new(None),
             download_sem: Arc::new(Semaphore::new(2)),
             download_cancels: Mutex::new(HashMap::new()),
+            wifi_sync: Mutex::new(None),
+            wifi_local_change: Arc::new(tokio::sync::Notify::new()),
+            watch_party: Mutex::new(None),
             runtime_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         })
     }
@@ -860,6 +871,59 @@ impl CoreHandle {
             }
             CoreCommand::FlushPendingSync => {
                 let _ = self.flush_pending_sync().await?;
+            }
+            CoreCommand::StartWifiSync => {
+                self.start_wifi_sync()?;
+            }
+            CoreCommand::UpdateWifiSyncConfig(cfg) => {
+                self.update_wifi_sync_config(*cfg)?;
+            }
+            CoreCommand::StartWifiPairing => {
+                let _ = self.start_wifi_pairing()?;
+            }
+            CoreCommand::StopWifiPairing => {
+                self.stop_wifi_pairing();
+            }
+            CoreCommand::PairWifiPeer { addr, pin } => {
+                let _ = self.pair_wifi_peer(&addr, pin.as_str()).await?;
+            }
+            CoreCommand::UnpairWifiPeer(device_id) => {
+                let _ = self.unpair_wifi_peer(device_id.as_str())?;
+            }
+            CoreCommand::SyncWifiPeer {
+                device_id,
+                include_downloads,
+            } => {
+                let _ = self
+                    .sync_wifi_peer(device_id.as_str(), include_downloads)
+                    .await?;
+            }
+            CoreCommand::SyncAllWifiPeers { include_downloads } => {
+                let _ = self.sync_all_wifi_peers(include_downloads).await;
+            }
+            CoreCommand::ScanWifiPeers => {
+                self.scan_wifi_peers();
+            }
+            CoreCommand::CreateWatchParty(req) => {
+                let _ = self.create_watch_party(*req).await?;
+            }
+            CoreCommand::JoinWatchParty(req) => {
+                let _ = self.join_watch_party(*req).await?;
+            }
+            CoreCommand::LeaveWatchParty => {
+                self.leave_watch_party();
+            }
+            CoreCommand::SetWatchPartyControlMode(mode) => {
+                self.set_watch_party_control_mode(mode)?;
+            }
+            CoreCommand::SendWatchPartyChat(text) => {
+                self.send_watch_party_chat(&text)?;
+            }
+            CoreCommand::WatchPartyAction(action) => {
+                self.watch_party_action(*action)?;
+            }
+            CoreCommand::WatchPartyBuffering(buffering) => {
+                self.watch_party_buffering(buffering);
             }
         }
         Ok(())

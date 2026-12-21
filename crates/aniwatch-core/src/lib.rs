@@ -17,7 +17,7 @@ pub use error::CoreError;
 pub use events::{CoreCommand, CoreEvent, ImageTarget, PrefetchTarget};
 pub use images::{synthetic_image_media_id, ImagePipeline};
 pub use links::{
-    encode_anime_magic_link, encode_collection_magic_link, parse_magic_link, MAGIC_LINK_SCHEME,
-    MAGIC_LINK_WEB_BASE, MAX_LINK_DECOMPRESSED_BYTES, MAX_LINK_PAYLOAD_CHARS,
-    MAX_SHARED_COLLECTION_ITEMS,
+    encode_anime_magic_link, encode_collection_magic_link, encode_watch_party_magic_link,
+    parse_magic_link, MAGIC_LINK_SCHEME, MAGIC_LINK_WEB_BASE, MAX_LINK_DECOMPRESSED_BYTES,
+    MAX_LINK_PAYLOAD_CHARS, MAX_SHARED_COLLECTION_ITEMS,
 };

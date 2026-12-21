@@ -129,6 +129,7 @@ pub enum PlayerState {
         title: SmolStr,
         episode: u16,
         position_sec: u32,
+        position_ms: u64,
         duration_sec: u32,
         buffered_sec: u32,
         buffering: bool,
@@ -146,6 +147,7 @@ pub enum PlayerState {
         title: SmolStr,
         episode: u16,
         position_sec: u32,
+        position_ms: u64,
         duration_sec: u32,
         buffered_sec: u32,
         buffering: bool,
@@ -173,11 +175,14 @@ pub enum PlayerIpcCmd {
         hls_session: Option<aniwatch_core::HlsProxySession>,
     },
     TogglePause,
+    SetPaused(bool),
     SeekTo(u32),
+    SeekToMs(u64),
     SeekRelative(i32),
     SetVolume(u8),
     ToggleMute,
     SetSpeed(u16),
+    SetEphemeralSpeed(u16),
     SetUpscaleMode(PlayerUpscaleMode),
     SetSkipTimes {
         opening: Option<SkipSegment>,
@@ -323,9 +328,21 @@ impl MpvController {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetPaused(paused));
+        }
+    }
+
     pub fn seek_to(&self, sec: u32) {
         if let Some(tx) = &self.ipc_tx {
             let _ = tx.send(PlayerIpcCmd::SeekTo(sec));
+        }
+    }
+
+    pub fn seek_to_ms(&self, pos_ms: u64) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SeekToMs(pos_ms));
         }
     }
 
@@ -350,6 +367,12 @@ impl MpvController {
     pub fn set_speed(&self, speed_x100: u16) {
         if let Some(tx) = &self.ipc_tx {
             let _ = tx.send(PlayerIpcCmd::SetSpeed(speed_x100));
+        }
+    }
+
+    pub fn set_ephemeral_speed(&self, speed_x100: u16) {
+        if let Some(tx) = &self.ipc_tx {
+            let _ = tx.send(PlayerIpcCmd::SetEphemeralSpeed(speed_x100));
         }
     }
 
@@ -821,6 +844,7 @@ mod tests {
             title: SmolStr::new_static("Test"),
             episode: 1,
             position_sec: 45,
+            position_ms: 45_000,
             duration_sec: 1400,
             buffered_sec: 60,
             buffering: false,

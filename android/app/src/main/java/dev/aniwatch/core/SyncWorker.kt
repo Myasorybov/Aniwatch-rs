@@ -17,6 +17,7 @@ class SyncWorker(
         runCatching { repo.syncDataset() }
         runCatching { repo.refreshHome() }
         runCatching { repo.flushPendingSync() }
+        runCatching { repo.syncAllWifiPeers(includeDownloads = false) }
         val prefs = applicationContext.getSharedPreferences("aniwatch_prefs", Context.MODE_PRIVATE)
         if (prefs.getBoolean("airing_notifications", true)) {
             val alerts = runCatching { repo.checkAiringNotifications() }.getOrDefault(emptyList())

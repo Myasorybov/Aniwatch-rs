@@ -9,7 +9,7 @@ pub use blob::{BlobStats, BlobStore, DEFAULT_BLOB_BUDGET_BYTES, MAX_SINGLE_BLOB_
 pub use error::StoreError;
 pub use sqlite::{
     CacheLookup, DatasetStats, RussianTitleMatches, SqliteStore, StoredMediaTranslation,
-    StoredPlayerAdvancedPrefs, StoredPlayerExtraPrefs, StoredPlayerState, StoredProxyConfig,
-    StoredProxyMode, StoredWindowSize,
+    StoredPairedDevice, StoredPlayerAdvancedPrefs, StoredPlayerExtraPrefs, StoredPlayerState,
+    StoredProxyConfig, StoredProxyMode, StoredWindowSize,
 };
 pub use vault::TokenVault;

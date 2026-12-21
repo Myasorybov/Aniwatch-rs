@@ -7,6 +7,8 @@ pub mod media;
 pub mod soa;
 pub mod ui;
 pub mod video;
+pub mod watch_party;
+pub mod wifi_sync;
 
 pub use auth::{
     AccountProfile, AccountSyncSummary, AuthStatus, ConnectAccountRequest, OAuthProvider,
@@ -38,6 +40,18 @@ pub use video::{
     DownloadedEpisode, EpisodeFlags, EpisodeSkipTimes, LibraryInsights, ResolvedStream,
     SkipSegment, ThemeItem, ThemeKind, TranslationOption, VideoQuality, VideoSourceKind,
     WatchHistoryEntry, WatchPosition,
+};
+pub use watch_party::{
+    CreateWatchPartyRequest, JoinWatchPartyRequest, PartyChatMessage, PartyConnectionPath,
+    PartyConnectionState, PartyControlMode, PartyMediaTarget, PartyMember, PartyPlaybackAction,
+    PartyPlaybackState, PartyRole, PartySyncDirective, WatchPartyInvite, WatchPartySnapshot,
+    MAX_PARTY_CHAT_BYTES, MAX_PARTY_CHAT_MESSAGES, MAX_PARTY_DIRECT_ADDRS, MAX_PARTY_MEMBERS,
+    MAX_PARTY_NICKNAME_BYTES,
+};
+pub use wifi_sync::{
+    PortablePlayerPrefs, WifiDevicePlatform, WifiDiscoveredPeer, WifiPairedPeer,
+    WifiPairingSession, WifiPin, WifiSyncConfig, WifiSyncSnapshot, WifiSyncSummary,
+    WifiTransferProgress,
 };
 
 /// Unix time in milliseconds for persisted timestamps and cache expiry.

@@ -26,6 +26,8 @@ pub use settings::{
     StoredWindowSize,
 };
 mod swr;
+mod wifi_sync;
+pub use wifi_sync::{StoredPairedDevice, SYNC_TOMBSTONE_COLLECTION, SYNC_TOMBSTONE_WATCH_POSITION};
 
 #[cfg(test)]
 mod tests;

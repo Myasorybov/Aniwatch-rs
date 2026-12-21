@@ -35,6 +35,7 @@ impl CoreHandle {
             duration_sec,
             updated_at_ms: now_ms,
         })?;
+        self.0.notify_wifi_local_change();
 
         if super::video::episode_watched(position_sec, duration_sec) {
             let existing = self.0.db.get_collection_entry(media_id)?;
@@ -69,6 +70,7 @@ impl CoreHandle {
         self.0.db.upsert_collection(entry)?;
         let table = self.0.db.load_collection_table()?;
         self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        self.0.notify_wifi_local_change();
         self.spawn_background_push(entry.clone());
         Ok(())
     }
@@ -237,6 +239,7 @@ impl CoreHandle {
         if changed > 0 {
             let table = self.0.db.load_collection_table()?;
             self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+            self.0.notify_wifi_local_change();
             for &id in media_ids {
                 if let Ok(Some(entry)) = self.0.db.get_collection_entry(id) {
                     self.spawn_background_push(entry);
@@ -251,6 +254,7 @@ impl CoreHandle {
         if changed > 0 {
             let table = self.0.db.load_collection_table()?;
             self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+            self.0.notify_wifi_local_change();
         }
         Ok(changed)
     }
@@ -411,6 +415,9 @@ impl CoreHandle {
         let deleted = self.0.db.delete_collection(media_id)?;
         let table = self.0.db.load_collection_table()?;
         self.0.emit(CoreEvent::CollectionUpdated(Arc::new(table)));
+        if deleted {
+            self.0.notify_wifi_local_change();
+        }
         Ok(deleted)
     }
 
@@ -497,17 +504,23 @@ impl CoreHandle {
         media_id: MediaId,
         episode: EpisodeNumber,
     ) -> Result<(), CoreError> {
-        self.0.db.delete_watch_position(media_id, episode)?;
+        let removed = self.0.db.delete_watch_position(media_id, episode)?;
         let history = self.0.db.list_recent_watch_history(50)?;
         self.0
             .emit(CoreEvent::WatchHistoryLoaded(history.into_boxed_slice()));
+        if removed {
+            self.0.notify_wifi_local_change();
+        }
         Ok(())
     }
 
     pub fn clear_watch_history(&self) -> Result<(), CoreError> {
-        self.0.db.clear_watch_history()?;
+        let removed = self.0.db.clear_watch_history()?;
         self.0
             .emit(CoreEvent::WatchHistoryLoaded(Box::new([])));
+        if removed > 0 {
+            self.0.notify_wifi_local_change();
+        }
         Ok(())
     }
 

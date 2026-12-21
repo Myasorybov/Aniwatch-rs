@@ -7,12 +7,18 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["watch-party"]
+watch-party = ["dep:iroh"]
+
 [dependencies]
 aniwatch-types.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
+iroh = { workspace = true, optional = true }
 parking_lot.workspace = true
+postcard.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

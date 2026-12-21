@@ -9,10 +9,12 @@ use aniwatch_types::video::{
 };
 use aniwatch_types::{
     AccountSyncSummary, AppSettings, AuthStatus, CollectionEntry, ConnectAccountRequest,
-    DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber, HomeFeedPage, HomeSnapshot, ImageKey,
-    MalId, MediaDetail, MediaId, NetHealth, OAuthProvider, ProxyDiagnostics, SafeImageUrl,
-    Score100, SearchFilter, SearchResults, SharedCollectionPayload, SharedCollectionSnapshot,
-    ShikimoriCommentsPage, UiCommand, ViewportRange, WatchStatus,
+    CreateWatchPartyRequest, DownloadEpisodeRequest, DownloadedEpisode, EpisodeNumber,
+    HomeFeedPage, HomeSnapshot, ImageKey, JoinWatchPartyRequest, MalId, MediaDetail, MediaId,
+    NetHealth, OAuthProvider, PartyControlMode, PartyPlaybackAction, PartySyncDirective,
+    ProxyDiagnostics, SafeImageUrl, Score100, SearchFilter, SearchResults, SharedCollectionPayload,
+    SharedCollectionSnapshot, ShikimoriCommentsPage, UiCommand, ViewportRange, WatchPartySnapshot,
+    WatchStatus, WifiSyncConfig, WifiSyncSnapshot, WifiSyncSummary,
 };
 use smol_str::SmolStr;
 
@@ -165,6 +167,30 @@ pub enum CoreCommand {
     LoadPersonalRecommendations,
     LoadLibraryInsights,
     FlushPendingSync,
+    StartWifiSync,
+    UpdateWifiSyncConfig(Box<WifiSyncConfig>),
+    StartWifiPairing,
+    StopWifiPairing,
+    PairWifiPeer {
+        addr: Box<str>,
+        pin: SmolStr,
+    },
+    UnpairWifiPeer(SmolStr),
+    SyncWifiPeer {
+        device_id: SmolStr,
+        include_downloads: bool,
+    },
+    SyncAllWifiPeers {
+        include_downloads: bool,
+    },
+    ScanWifiPeers,
+    CreateWatchParty(Box<CreateWatchPartyRequest>),
+    JoinWatchParty(Box<JoinWatchPartyRequest>),
+    LeaveWatchParty,
+    SetWatchPartyControlMode(PartyControlMode),
+    SendWatchPartyChat(Box<str>),
+    WatchPartyAction(Box<PartyPlaybackAction>),
+    WatchPartyBuffering(bool),
 }
 
 impl From<UiCommand> for CoreCommand {
@@ -249,6 +275,10 @@ pub enum CoreEvent {
     RecommendationsLoaded(Arc<MediaCardTable>),
     LibraryInsightsLoaded(Box<LibraryInsights>),
     PendingSyncCountChanged(u32),
+    WifiSyncStatusChanged(Arc<WifiSyncSnapshot>),
+    WifiSyncCompleted(Box<WifiSyncSummary>),
+    WatchPartyUpdated(Arc<WatchPartySnapshot>),
+    WatchPartyPlaybackSync(Box<PartySyncDirective>),
     Error(SmolStr),
 }
 

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use aniwatch_core::CoreCommand;
-use aniwatch_types::{MediaId, NetHealth, ThemeSkin, WatchStatus};
+use aniwatch_types::{MediaId, NetHealth, PartyMediaTarget, ThemeSkin, VideoSourceKind, WatchStatus};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
@@ -16,6 +16,7 @@ use crate::views::catalog::CatalogView;
 use crate::views::detail::{DetailAction, DetailView};
 use crate::views::home::{HomeAction, HomeView};
 use crate::views::library::{LibraryAction, LibraryView};
+use crate::views::lobby::{LobbyAction, LobbyView};
 use crate::views::player::PlayerView;
 use crate::views::settings::SettingsView;
 use crate::views::shared_collection::{SharedCollectionAction, SharedCollectionView};
@@ -34,6 +35,7 @@ pub enum NavSection {
     Detail = 5,
     Player = 6,
     SharedCollection = 7,
+    Lobby = 8,
 }
 
 impl NavSection {
@@ -48,16 +50,18 @@ impl NavSection {
             Self::Detail => "О тайтле",
             Self::Player => "Плеер",
             Self::SharedCollection => "Коллекция",
+            Self::Lobby => "Лобби",
         }
     }
 }
 
 const HEADER_HEIGHT: f32 = 68.0;
-const PRIMARY_TABS: [NavSection; 5] = [
+const PRIMARY_TABS: [NavSection; 6] = [
     NavSection::Home,
     NavSection::Catalog,
     NavSection::Library,
     NavSection::Calendar,
+    NavSection::Lobby,
     NavSection::Settings,
 ];
 
@@ -119,6 +123,13 @@ impl Navigation {
     }
 }
 
+type PendingPartyAutoplay = (
+    MediaId,
+    Option<u16>,
+    Option<(VideoSourceKind, smol_str::SmolStr)>,
+    bool,
+);
+
 pub struct AniwatchApp {
     pub(super) bridge: CoreBridge,
     pub(super) cache: L1ImageCache,
@@ -134,6 +145,7 @@ pub struct AniwatchApp {
     window_focused: bool,
     pub(super) last_recovery_at: Option<Instant>,
     pub(super) pending_autoplay: Option<(MediaId, Option<u16>)>,
+    pub(super) pending_party_autoplay: Option<PendingPartyAutoplay>,
     last_window_size: (f32, f32),
     deeplink_inbox: DeepLinkInbox,
     pending_link: Option<String>,
@@ -145,6 +157,7 @@ pub struct AniwatchApp {
     pub(super) catalog: CatalogView,
     pub(super) library: LibraryView,
     pub(super) calendar: CalendarView,
+    pub(super) lobby: LobbyView,
     pub(super) detail: DetailView,
     pub(super) player: PlayerView,
     pub(super) settings: SettingsView,
@@ -189,6 +202,7 @@ impl AniwatchApp {
         library.reload_tags(&bridge);
         bridge.dispatch(CoreCommand::LoadLibraryInsights);
         bridge.dispatch(CoreCommand::FlushPendingSync);
+        bridge.dispatch(CoreCommand::StartWifiSync);
         let mut calendar = CalendarView::new(prefer_ru);
         calendar.set_my_media_ids(my_ids);
         let last_window_size = bridge
@@ -198,6 +212,7 @@ impl AniwatchApp {
             .flatten()
             .map_or((1360.0, 860.0), |s| (s.width, s.height));
         let detail = DetailView::new(prefer_ru);
+        let lobby = LobbyView::new(&bridge);
         let player = PlayerView::new(&bridge);
         let settings = SettingsView::new(&bridge, saved_settings);
         let shared_collection = SharedCollectionView::new(prefer_ru);
@@ -219,6 +234,7 @@ impl AniwatchApp {
             window_focused: true,
             last_recovery_at: None,
             pending_autoplay: None,
+            pending_party_autoplay: None,
             last_window_size,
             deeplink_inbox: DeepLinkInbox::new(),
             pending_link: initial_link,
@@ -229,6 +245,7 @@ impl AniwatchApp {
             catalog,
             library,
             calendar,
+            lobby,
             detail,
             player,
             settings,
@@ -256,6 +273,34 @@ impl AniwatchApp {
                     source_url: trimmed.into(),
                     payload: Box::new(payload),
                 });
+            }
+            Ok(aniwatch_types::MagicLink::WatchParty(invite)) => {
+                let nickname = self
+                    .bridge
+                    .core()
+                    .auth_status()
+                    .ok()
+                    .and_then(|s| s.anilist.or(s.shikimori))
+                    .map_or_else(
+                        || smol_str::SmolStr::new_static("Гость"),
+                        |p| p.username,
+                    );
+                self.bridge.dispatch(CoreCommand::JoinWatchParty(Box::new(
+                    aniwatch_types::JoinWatchPartyRequest {
+                        invite: invite.clone(),
+                        nickname,
+                    },
+                )));
+                self.nav.open(NavSection::Lobby);
+                if let Some(mid) = invite.media_id {
+                    let target_id = self
+                        .bridge
+                        .core()
+                        .resolve_magic_link_media_id(mid, invite.mal_id);
+                    self.pending_party_autoplay = Some((target_id, invite.episode, None, false));
+                    self.detail.open(target_id, &self.bridge, &mut self.cache);
+                }
+                ctx.toast(Some(Icon::Wifi), "Подключение к лобби…");
             }
             Err(err) => {
                 ctx.toast(Some(Icon::Warning), format!("Не удалось открыть ссылку: {err}"));
@@ -303,10 +348,68 @@ impl AniwatchApp {
         let Some((target_id, target_ep)) = self.pending_autoplay else {
             return;
         };
-        if !self.detail.is_sources_ready_for(target_id) {
+        if !self.detail.is_detail_ready_for(target_id)
+            || !self.detail.is_sources_ready_for(target_id)
+        {
             return;
         }
         self.pending_autoplay = None;
+        if let Some(meta) = self
+            .detail
+            .build_autoplay_session(target_id, target_ep, &self.bridge)
+        {
+            self.nav.open(NavSection::Player);
+            self.player.release_video_texture(ctx);
+            self.player.open_session(&meta, &self.bridge);
+            self.player.broadcast_session_to_party(&meta, ctx, &self.bridge);
+        }
+    }
+
+    pub(super) fn start_party_media_autoplay(
+        &mut self,
+        target: &PartyMediaTarget,
+        ctx: &mut Context,
+    ) {
+        let target_id = self
+            .bridge
+            .core()
+            .resolve_magic_link_media_id(target.media_id, target.mal_id);
+        self.pending_party_autoplay = Some((
+            target_id,
+            Some(target.episode),
+            Some((target.source, target.translation_id.clone())),
+            false,
+        ));
+        self.detail.open(target_id, &self.bridge, &mut self.cache);
+        self.try_pending_party_autoplay(ctx);
+    }
+
+    pub(super) fn try_pending_party_autoplay(&mut self, ctx: &mut Context) {
+        let Some((target_id, target_ep, ref preferred_tr, attempted)) =
+            self.pending_party_autoplay.clone()
+        else {
+            return;
+        };
+        if !self.detail.is_detail_ready_for(target_id)
+            || !self.detail.is_sources_ready_for(target_id)
+        {
+            return;
+        }
+        if !attempted {
+            if let Some((src, ref tr_id)) = preferred_tr {
+                self.pending_party_autoplay =
+                    Some((target_id, target_ep, preferred_tr.clone(), true));
+                if self.detail.select_preferred_translation_if_available(
+                    target_id,
+                    *src,
+                    tr_id.as_str(),
+                    &self.bridge,
+                ) {
+                    return;
+                }
+            }
+        }
+        self.pending_party_autoplay = None;
         if let Some(meta) = self
             .detail
             .build_autoplay_session(target_id, target_ep, &self.bridge)
@@ -354,7 +457,9 @@ impl AniwatchApp {
                 self.nav.open(NavSection::Library);
             } else if ctx.input.take_key(Key::Char('4')) {
                 self.nav.open(NavSection::Calendar);
-            } else if ctx.input.take_key(Key::Char('5')) || ctx.input.take_key(Key::Char(',')) {
+            } else if ctx.input.take_key(Key::Char('5')) {
+                self.nav.open(NavSection::Lobby);
+            } else if ctx.input.take_key(Key::Char('6')) || ctx.input.take_key(Key::Char(',')) {
                 self.nav.open(NavSection::Settings);
             }
         } else if self.link_bar_open && ctx.input.take_key(Key::Escape) {
@@ -414,17 +519,33 @@ impl AniwatchApp {
             }
 
             let tabs = rect(
-                if compact { 176.0 } else { 205.0 },
+                if compact { 160.0 } else { 205.0 },
                 0.0,
-                560.0,
+                660.0,
                 HEADER_HEIGHT,
             );
             ui.row_in_rect("tabs", tabs, |ui| {
-                ui.spacing = if compact { 0.0 } else { 6.0 };
+                ui.spacing = if compact { 0.0 } else { 4.0 };
                 for tab in PRIMARY_TABS {
                     let active = self.nav.tab == tab;
-                    ui.ctx.theme.accent = if active { pal.link } else { pal.ink_secondary };
-                    let r = ui.add(Button::new(tab.title_ru()).plain().selected(active));
+                    let lobby_live = (tab == NavSection::Lobby)
+                        .then(|| self.lobby.active_member_count())
+                        .flatten();
+                    let label = match lobby_live {
+                        Some(n) if self.lobby.unread_count() > 0 => {
+                            format!("Лобби · {n} ({})", self.lobby.unread_count())
+                        }
+                        Some(n) => format!("Лобби · {n}"),
+                        None => tab.title_ru().to_owned(),
+                    };
+                    ui.ctx.theme.accent = if active {
+                        pal.link
+                    } else if lobby_live.is_some() {
+                        pal.green
+                    } else {
+                        pal.ink_secondary
+                    };
+                    let r = ui.add(Button::new(&label).plain().selected(active));
                     if active {
                         ui.painter().fill(
                             rect(
@@ -604,6 +725,7 @@ impl App for AniwatchApp {
             match self.player.show(ctx, &self.bridge, pal) {
                 crate::views::player::PlayerExitAction::None => {}
                 crate::views::player::PlayerExitAction::Back => {
+                    self.player.clear_session();
                     self.nav.back();
                     ctx.request_repaint();
                     if self.nav.active() == NavSection::Detail {
@@ -612,6 +734,7 @@ impl App for AniwatchApp {
                     }
                 }
                 crate::views::player::PlayerExitAction::OpenRelated(id) => {
+                    self.player.clear_session();
                     self.open_detail(id);
                     ctx.request_repaint();
                 }
@@ -636,6 +759,7 @@ impl App for AniwatchApp {
         let mut next_quick_nav = None;
         let mut next_offline = None;
         let mut next_player_meta = None;
+        let mut next_party_media: Option<PartyMediaTarget> = None;
         let mut next_theme = None;
         let mut next_skin = None;
 
@@ -673,6 +797,13 @@ impl App for AniwatchApp {
                 NavSection::Calendar => {
                     next_open_detail = self.calendar.show(ui, &self.bridge, &mut self.cache, pal);
                 }
+                NavSection::Lobby => match self.lobby.show(ui, &self.bridge, pal) {
+                    LobbyAction::None => {}
+                    LobbyAction::OpenCatalog => self.nav.open(NavSection::Catalog),
+                    LobbyAction::OpenLibrary => self.nav.open(NavSection::Library),
+                    LobbyAction::OpenPlayer => self.nav.open(NavSection::Player),
+                    LobbyAction::OpenPartyMedia(target) => next_party_media = Some(target),
+                },
                 NavSection::Detail => {
                     match self.detail.show(ui, &self.bridge, &mut self.cache, pal) {
                         DetailAction::None => {}
@@ -729,6 +860,10 @@ impl App for AniwatchApp {
             self.nav.open(NavSection::Player);
             self.player.release_video_texture(ctx);
             self.player.open_session(&meta, &self.bridge);
+            self.player.broadcast_session_to_party(&meta, ctx, &self.bridge);
+        }
+        if let Some(target) = next_party_media {
+            self.start_party_media_autoplay(&target, ctx);
         }
         if let Some((media_id, title, url)) = next_theme {
             self.nav.open(NavSection::Player);
@@ -776,14 +911,18 @@ impl App for AniwatchApp {
             }
         }
         let np_center = vec2(screen.center().x, screen.max.y - 44.0);
-        if let now_playing::NowPlayingAction::OpenPlayer = now_playing::draw_now_playing_capsule(
+        match now_playing::draw_now_playing_capsule(
             &self.player_state,
             ctx,
             &self.bridge,
             pal,
             np_center,
         ) {
-            self.nav.open(NavSection::Player);
+            now_playing::NowPlayingAction::None => {}
+            now_playing::NowPlayingAction::OpenPlayer => self.nav.open(NavSection::Player),
+            now_playing::NowPlayingAction::TogglePause => {
+                self.player.party_toggle_pause(ctx, &self.bridge);
+            }
         }
     }
 

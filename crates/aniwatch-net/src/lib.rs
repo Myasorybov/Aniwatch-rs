@@ -16,6 +16,9 @@ pub mod scheduler;
 pub mod shikimori;
 pub mod singleflight;
 pub(crate) mod util;
+#[cfg(feature = "watch-party")]
+pub mod watch_party;
+pub mod wifi_sync;
 
 pub use aniliberty::{
     decode_release_json, decode_search_response, resolve_aniliberty_stream, AnilibertyClient,

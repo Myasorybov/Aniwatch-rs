@@ -23,6 +23,9 @@ use crate::types::{
     FfiMagicLink, FfiMediaDetail, FfiMediaTags, FfiNetHealth, FfiOAuthProvider, FfiProxyConfig,
     FfiProxyMode, FfiResolvedStream, FfiSearchFilter, FfiSearchResults, FfiSharedCollectionEntry,
     FfiSharedCollectionSnapshot, FfiTranslationPref, FfiVideoQuality, FfiVideoSourceKind,
+    FfiWifiPairingSession, FfiWifiSyncConfig, FfiWifiSyncSnapshot, FfiWifiSyncSummary,
+    FfiPortablePlayerPrefs, FfiPartyControlMode, FfiPartyMediaTarget, FfiPartyPlaybackAction,
+    FfiWatchPartyInvite, FfiWatchPartySnapshot,
     FfiViewportRange, FfiWatchHistoryEntry, FfiWatchStatus, FfiAiringNotification,
 };
 
@@ -982,6 +985,171 @@ impl AniwatchClient {
             .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
         Ok(())
     }
+
+    pub fn get_wifi_sync_snapshot(&self) -> FfiWifiSyncSnapshot {
+        (&self.core.get_wifi_sync_snapshot()).into()
+    }
+
+    pub fn start_wifi_sync(&self) -> Result<(), AniwatchFfiError> {
+        Ok(self.core.start_wifi_sync()?)
+    }
+
+    pub fn update_wifi_sync_config(
+        &self,
+        config: FfiWifiSyncConfig,
+    ) -> Result<(), AniwatchFfiError> {
+        Ok(self.core.update_wifi_sync_config(config.into())?)
+    }
+
+    pub fn start_wifi_pairing(&self) -> Result<FfiWifiPairingSession, AniwatchFfiError> {
+        let session = self.core.start_wifi_pairing()?;
+        Ok((&session).into())
+    }
+
+    pub fn stop_wifi_pairing(&self) {
+        self.core.stop_wifi_pairing();
+    }
+
+    pub fn scan_wifi_peers(&self) {
+        self.core.scan_wifi_peers();
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn unpair_wifi_peer(&self, device_id: String) -> Result<bool, AniwatchFfiError> {
+        Ok(self.core.unpair_wifi_peer(&device_id)?)
+    }
+
+    pub async fn pair_wifi_peer(
+        &self,
+        addr: String,
+        pin: String,
+    ) -> Result<FfiWifiSyncSummary, AniwatchFfiError> {
+        let core = self.core.clone();
+        let summary = self
+            .rt()?
+            .spawn(async move { core.pair_wifi_peer(&addr, &pin).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&summary).into())
+    }
+
+    pub async fn sync_wifi_peer(
+        &self,
+        device_id: String,
+        include_downloads: bool,
+    ) -> Result<FfiWifiSyncSummary, AniwatchFfiError> {
+        let core = self.core.clone();
+        let summary = self
+            .rt()?
+            .spawn(async move { core.sync_wifi_peer(&device_id, include_downloads).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&summary).into())
+    }
+
+    pub async fn sync_all_wifi_peers(
+        &self,
+        include_downloads: bool,
+    ) -> Result<u32, AniwatchFfiError> {
+        let core = self.core.clone();
+        let count = self
+            .rt()?
+            .spawn(async move { core.sync_all_wifi_peers(include_downloads).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })?;
+        Ok(count)
+    }
+
+    pub fn get_portable_player_prefs(&self) -> Result<FfiPortablePlayerPrefs, AniwatchFfiError> {
+        let prefs = self.core.get_portable_player_prefs()?;
+        Ok((&prefs).into())
+    }
+
+    pub fn save_portable_player_prefs(
+        &self,
+        prefs: FfiPortablePlayerPrefs,
+    ) -> Result<(), AniwatchFfiError> {
+        Ok(self.core.save_portable_player_prefs(&prefs.into())?)
+    }
+
+    #[must_use]
+    pub fn get_watch_party_snapshot(&self) -> FfiWatchPartySnapshot {
+        (&self.core.get_watch_party_snapshot()).into()
+    }
+
+    pub async fn create_watch_party(
+        &self,
+        nickname: String,
+        control_mode: FfiPartyControlMode,
+        media: Option<FfiPartyMediaTarget>,
+        pos_ms: u64,
+        playing: bool,
+        speed_x100: u16,
+    ) -> Result<FfiWatchPartySnapshot, AniwatchFfiError> {
+        let initial_media = media.map(aniwatch_types::PartyMediaTarget::try_from).transpose()?;
+        let req = aniwatch_types::CreateWatchPartyRequest {
+            nickname: smol_str::SmolStr::from(nickname),
+            control_mode: control_mode.into(),
+            initial_media,
+            initial_pos_ms: pos_ms,
+            initial_playing: playing,
+            speed_x100,
+        };
+        let core = self.core.clone();
+        let snap = self
+            .rt()?
+            .spawn(async move { core.create_watch_party(req).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&snap).into())
+    }
+
+    pub async fn join_watch_party(
+        &self,
+        invite: FfiWatchPartyInvite,
+        nickname: String,
+    ) -> Result<FfiWatchPartySnapshot, AniwatchFfiError> {
+        let invite = aniwatch_types::WatchPartyInvite::try_from(invite)?;
+        let req = aniwatch_types::JoinWatchPartyRequest {
+            invite,
+            nickname: smol_str::SmolStr::from(nickname),
+        };
+        let core = self.core.clone();
+        let snap = self
+            .rt()?
+            .spawn(async move { core.join_watch_party(req).await })
+            .await
+            .map_err(|e| AniwatchFfiError::Internal { msg: e.to_string() })??;
+        Ok((&snap).into())
+    }
+
+    pub fn leave_watch_party(&self) {
+        self.core.leave_watch_party();
+    }
+
+    pub fn set_watch_party_control_mode(
+        &self,
+        mode: FfiPartyControlMode,
+    ) -> Result<(), AniwatchFfiError> {
+        Ok(self.core.set_watch_party_control_mode(mode.into())?)
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn send_watch_party_chat(&self, text: String) -> Result<(), AniwatchFfiError> {
+        Ok(self.core.send_watch_party_chat(&text)?)
+    }
+
+    pub fn watch_party_action(
+        &self,
+        action: FfiPartyPlaybackAction,
+    ) -> Result<(), AniwatchFfiError> {
+        let mapped = aniwatch_types::PartyPlaybackAction::try_from(action)?;
+        Ok(self.core.watch_party_action(mapped)?)
+    }
+
+    pub fn watch_party_buffering(&self, buffering: bool) {
+        self.core.watch_party_buffering(buffering);
+    }
 }
 
 fn map_image_target(t: &FfiImageTarget) -> Option<ImageTarget> {
@@ -1122,6 +1290,18 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiEvent> {
             insights: insights.as_ref().into(),
         },
         CoreEvent::PendingSyncCountChanged(count) => FfiEvent::PendingSyncCountChanged { count },
+        CoreEvent::WifiSyncStatusChanged(snap) => FfiEvent::WifiSyncStatusChanged {
+            snapshot: snap.as_ref().into(),
+        },
+        CoreEvent::WifiSyncCompleted(summary) => FfiEvent::WifiSyncCompleted {
+            summary: summary.as_ref().into(),
+        },
+        CoreEvent::WatchPartyUpdated(snap) => FfiEvent::WatchPartyUpdated {
+            snapshot: snap.as_ref().into(),
+        },
+        CoreEvent::WatchPartyPlaybackSync(dir) => FfiEvent::WatchPartyPlaybackSync {
+            directive: dir.as_ref().into(),
+        },
         CoreEvent::Error(msg) => FfiEvent::Error {
             message: msg.to_string(),
         },

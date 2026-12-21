@@ -3,6 +3,7 @@ use smol_str::SmolStr;
 
 use crate::ids::{MalId, MediaId, Score100};
 use crate::media::{MediaCard, WatchStatus};
+use crate::watch_party::WatchPartyInvite;
 
 /// Compact entry encoded inside a shareable collection magic link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,7 @@ pub enum MagicLink {
         mal_id: Option<MalId>,
     },
     Collection(SharedCollectionPayload),
+    WatchParty(WatchPartyInvite),
 }
 
 /// A shared collection entry enriched with fetched card metadata (when available).

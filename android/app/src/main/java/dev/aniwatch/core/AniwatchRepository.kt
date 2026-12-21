@@ -50,6 +50,16 @@ import uniffi.aniwatch_ffi.FfiVideoSourceKind
 import uniffi.aniwatch_ffi.FfiViewportRange
 import uniffi.aniwatch_ffi.FfiWatchHistoryEntry
 import uniffi.aniwatch_ffi.FfiWatchStatus
+import uniffi.aniwatch_ffi.FfiPortablePlayerPrefs
+import uniffi.aniwatch_ffi.FfiPartyControlMode
+import uniffi.aniwatch_ffi.FfiPartyMediaTarget
+import uniffi.aniwatch_ffi.FfiPartyPlaybackAction
+import uniffi.aniwatch_ffi.FfiWatchPartyInvite
+import uniffi.aniwatch_ffi.FfiWatchPartySnapshot
+import uniffi.aniwatch_ffi.FfiWifiPairingSession
+import uniffi.aniwatch_ffi.FfiWifiSyncConfig
+import uniffi.aniwatch_ffi.FfiWifiSyncSnapshot
+import uniffi.aniwatch_ffi.FfiWifiSyncSummary
 
 /**
  * Thin bridge to Rust `AniwatchClient` via UniFFI. Zero domain logic, SQLite, or HTTP in Kotlin.
@@ -236,4 +246,49 @@ class AniwatchRepository(context: Context) {
         entries: List<FfiSharedCollectionEntry>,
         overwriteExisting: Boolean,
     ): UInt = client.importSharedCollection(entries, overwriteExisting)
+
+    fun getWifiSyncSnapshot(): FfiWifiSyncSnapshot = client.getWifiSyncSnapshot()
+    fun startWifiSync() = client.startWifiSync()
+    fun updateWifiSyncConfig(config: FfiWifiSyncConfig) = client.updateWifiSyncConfig(config)
+    fun startWifiPairing(): FfiWifiPairingSession = client.startWifiPairing()
+    fun stopWifiPairing() = client.stopWifiPairing()
+    fun scanWifiPeers() = client.scanWifiPeers()
+    fun unpairWifiPeer(deviceId: String): Boolean = client.unpairWifiPeer(deviceId)
+    suspend fun pairWifiPeer(addr: String, pin: String): FfiWifiSyncSummary =
+        client.pairWifiPeer(addr, pin)
+    suspend fun syncWifiPeer(deviceId: String, includeDownloads: Boolean): FfiWifiSyncSummary =
+        client.syncWifiPeer(deviceId, includeDownloads)
+    suspend fun syncAllWifiPeers(includeDownloads: Boolean): UInt =
+        client.syncAllWifiPeers(includeDownloads)
+    fun getPortablePlayerPrefs(): FfiPortablePlayerPrefs = client.getPortablePlayerPrefs()
+    fun savePortablePlayerPrefs(prefs: FfiPortablePlayerPrefs) =
+        client.savePortablePlayerPrefs(prefs)
+
+    fun getWatchPartySnapshot(): FfiWatchPartySnapshot = client.getWatchPartySnapshot()
+
+    suspend fun createWatchParty(
+        nickname: String,
+        controlMode: FfiPartyControlMode,
+        media: FfiPartyMediaTarget?,
+        posMs: ULong,
+        playing: Boolean,
+        speedX100: UShort,
+    ): FfiWatchPartySnapshot =
+        client.createWatchParty(nickname, controlMode, media, posMs, playing, speedX100)
+
+    suspend fun joinWatchParty(
+        invite: FfiWatchPartyInvite,
+        nickname: String,
+    ): FfiWatchPartySnapshot = client.joinWatchParty(invite, nickname)
+
+    fun leaveWatchParty() = client.leaveWatchParty()
+
+    fun setWatchPartyControlMode(mode: FfiPartyControlMode) =
+        client.setWatchPartyControlMode(mode)
+
+    fun sendWatchPartyChat(text: String) = client.sendWatchPartyChat(text)
+
+    fun watchPartyAction(action: FfiPartyPlaybackAction) = client.watchPartyAction(action)
+
+    fun watchPartyBuffering(buffering: Boolean) = client.watchPartyBuffering(buffering)
 }

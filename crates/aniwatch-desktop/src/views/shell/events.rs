@@ -32,6 +32,8 @@ impl AniwatchApp {
             CoreEvent::MediaLoaded(detail) => {
                 self.detail
                     .apply_detail(Arc::unwrap_or_clone(detail), &self.bridge);
+                self.try_pending_autoplay(ctx);
+                self.try_pending_party_autoplay(ctx);
             }
             CoreEvent::CommentsLoaded(page) => {
                 self.detail.apply_comments(Arc::unwrap_or_clone(page));
@@ -118,6 +120,7 @@ impl AniwatchApp {
                     &self.bridge,
                 );
                 self.try_pending_autoplay(ctx);
+                self.try_pending_party_autoplay(ctx);
             }
             CoreEvent::StreamResolved {
                 media_id,
@@ -151,6 +154,55 @@ impl AniwatchApp {
             }
             CoreEvent::PendingSyncCountChanged(count) => {
                 self.settings.apply_pending_sync_count(count);
+            }
+            CoreEvent::WifiSyncStatusChanged(snap) => {
+                self.settings
+                    .apply_wifi_sync_snapshot(Arc::unwrap_or_clone(snap));
+            }
+            CoreEvent::WifiSyncCompleted(summary) => {
+                self.settings.apply_wifi_sync_completed(*summary.clone(), &self.bridge);
+                self.library.reload_tags(&self.bridge);
+                let msg = if summary.downloads_transferred > 0 {
+                    format!(
+                        "Wi-Fi синхронизация с {}: ↓{} ↑{}, серий: {}",
+                        summary.peer_name,
+                        summary.collection_imported,
+                        summary.collection_pushed,
+                        summary.downloads_transferred
+                    )
+                } else {
+                    format!(
+                        "Wi-Fi синхронизация с {}: ↓{} ↑{}",
+                        summary.peer_name,
+                        summary.collection_imported,
+                        summary.collection_pushed
+                    )
+                };
+                ctx.toast(Some(Icon::Check), msg);
+            }
+            CoreEvent::WatchPartyUpdated(snap) => {
+                self.lobby.apply_party_snapshot(
+                    (*snap).clone(),
+                    self.nav.active() == super::NavSection::Lobby,
+                );
+                self.player
+                    .apply_party_snapshot(Arc::unwrap_or_clone(snap), ctx);
+            }
+            CoreEvent::WatchPartyPlaybackSync(dir) => {
+                let in_player = self.nav.active() == super::NavSection::Player;
+                if let Some(target) =
+                    self.player
+                        .apply_party_sync_directive(*dir, in_player, &self.bridge)
+                {
+                    ctx.toast(
+                        Some(Icon::Wifi),
+                        format!(
+                            "В лобби запущено: {} — Серия {}",
+                            target.title, target.episode
+                        ),
+                    );
+                    self.start_party_media_autoplay(&target, ctx);
+                }
             }
             CoreEvent::ImageReady { .. } => {}
             CoreEvent::SettingsUpdated(settings) => {

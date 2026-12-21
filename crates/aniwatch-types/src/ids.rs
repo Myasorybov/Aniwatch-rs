@@ -18,6 +18,8 @@ pub enum ValidationError {
     InvalidImageUrl(&'static str),
     #[error("invalid OAuth token: {0}")]
     InvalidToken(&'static str),
+    #[error("invalid format for {0}")]
+    InvalidFormat(&'static str),
 }
 
 macro_rules! define_nonzero_u32_id {

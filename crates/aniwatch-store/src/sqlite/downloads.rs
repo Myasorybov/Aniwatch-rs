@@ -242,6 +242,16 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Counts completed downloaded episodes using the `idx_downloads_status` index (zero row allocations).
+    pub fn count_completed_downloads(&self) -> Result<u32, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*) FROM downloaded_episodes WHERE status = ?1",
+        )?;
+        let count: i64 = stmt.query_row(params![status_to_u8(DownloadStatus::Completed)], |r| r.get(0))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     pub fn list_downloads_for_media(
         &self,
         media_id: MediaId,

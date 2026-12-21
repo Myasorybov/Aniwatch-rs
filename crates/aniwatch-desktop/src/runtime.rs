@@ -272,8 +272,16 @@ impl CoreBridge {
         self.player.lock().toggle_pause();
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.player.lock().set_paused(paused);
+    }
+
     pub fn seek_to(&self, sec: u32) {
         self.player.lock().seek_to(sec);
+    }
+
+    pub fn seek_to_ms(&self, pos_ms: u64) {
+        self.player.lock().seek_to_ms(pos_ms);
     }
 
     pub fn seek_relative(&self, delta_sec: i32) {
@@ -290,6 +298,10 @@ impl CoreBridge {
 
     pub fn set_speed(&self, speed_x100: u16) {
         self.player.lock().set_speed(speed_x100);
+    }
+
+    pub fn set_ephemeral_speed(&self, speed_x100: u16) {
+        self.player.lock().set_ephemeral_speed(speed_x100);
     }
 
     pub fn skip_opening(&self, end_sec: u16) {

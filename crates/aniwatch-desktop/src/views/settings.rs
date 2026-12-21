@@ -3,7 +3,8 @@ use aniwatch_net::{ProxyMode as NetProxyMode, ProxySettings};
 use aniwatch_store::{BlobStats, DatasetStats, StoredProxyMode};
 use aniwatch_types::{
     AccountSyncSummary, AppSettings, AuthStatus, CatalogSource, ConnectAccountRequest, NetHealth,
-    OAuthProvider, OAuthToken, PlayerUpscaleMode, ProxyDiagnostics, ThemeSkin,
+    OAuthProvider, OAuthToken, PlayerUpscaleMode, ProxyDiagnostics, ThemeSkin, WifiSyncSnapshot,
+    WifiSyncSummary,
 };
 use rust_glass::prelude::*;
 
@@ -49,6 +50,10 @@ pub struct SettingsView {
     pub(super) audio_lang_input: String,
     pub(super) sub_lang_input: String,
     pub(super) extra_prefs_dirty: bool,
+    pub(super) wifi_sync: WifiSyncSnapshot,
+    pub(super) wifi_device_name: String,
+    pub(super) wifi_manual_addr: String,
+    pub(super) wifi_pin_input: String,
 }
 
 impl SettingsView {
@@ -77,6 +82,8 @@ impl SettingsView {
             .as_deref()
             .unwrap_or("")
             .to_owned();
+        let wifi_sync = bridge.core().get_wifi_sync_snapshot();
+        let wifi_device_name = wifi_sync.config.device_name.to_string();
         let (proxy_mode, proxy_url) = match stored_proxy {
             Some(cfg) => (cfg.mode, cfg.url.to_string()),
             None => (StoredProxyMode::None, String::new()),
@@ -106,6 +113,10 @@ impl SettingsView {
             audio_lang_input,
             sub_lang_input,
             extra_prefs_dirty: false,
+            wifi_sync,
+            wifi_device_name,
+            wifi_manual_addr: String::new(),
+            wifi_pin_input: String::new(),
         }
     }
 
@@ -152,6 +163,41 @@ impl SettingsView {
 
     pub fn apply_pending_sync_count(&mut self, count: u32) {
         self.pending_sync_count = count;
+    }
+
+    pub fn apply_wifi_sync_snapshot(&mut self, snapshot: WifiSyncSnapshot) {
+        if self.wifi_device_name.trim().is_empty() {
+            self.wifi_device_name = snapshot.config.device_name.to_string();
+        }
+        self.wifi_sync = snapshot;
+    }
+
+    pub fn apply_wifi_sync_completed(&mut self, summary: WifiSyncSummary, bridge: &CoreBridge) {
+        self.wifi_sync.last_summary = Some(summary);
+        self.extra_prefs = bridge.core().get_player_extra_prefs().unwrap_or_default();
+        self.adv_prefs = bridge.core().get_player_advanced_prefs().unwrap_or_default();
+        self.audio_lang_input = self
+            .extra_prefs
+            .preferred_audio_lang
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
+        self.sub_lang_input = self
+            .extra_prefs
+            .preferred_sub_lang
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
+        self.extra_prefs_dirty = true;
+    }
+
+    fn save_wifi_config(&self, bridge: &CoreBridge) {
+        let mut cfg = self.wifi_sync.config.clone();
+        let trimmed = self.wifi_device_name.trim();
+        if !trimmed.is_empty() {
+            cfg.device_name = smol_str::SmolStr::from(trimmed);
+        }
+        bridge.dispatch(CoreCommand::UpdateWifiSyncConfig(Box::new(cfg)));
     }
 
     fn save_adv_prefs(&mut self, bridge: &CoreBridge) {
@@ -709,7 +755,229 @@ impl SettingsView {
 
                     ui.space(SPACE_MD);
 
-                    // 5. Хранилище и кэш
+                    // 5. Синхронизация по Wi-Fi
+                    section(ui, "Синхронизация по Wi-Fi", |ui| {
+                        SettingsRow::new("Включить Wi-Fi синхронизацию")
+                            .icon(Icon::Wifi, if self.wifi_sync.running { pal.green } else { pal.ink_muted })
+                            .show(ui, |ui| {
+                                let prev = self.wifi_sync.config.enabled;
+                                ui.add(Toggle::new(&mut self.wifi_sync.config.enabled));
+                                if self.wifi_sync.config.enabled != prev {
+                                    self.save_wifi_config(bridge);
+                                }
+                            });
+
+                        let addr_info = match (&self.wifi_sync.local_ip, self.wifi_sync.running) {
+                            (Some(ip), true) => format!("Сервер запущен: {ip}:{}", self.wifi_sync.listen_port),
+                            (_, true) => format!("Сервер запущен на порту {}", self.wifi_sync.listen_port),
+                            _ => "Отключено — включите, чтобы синхронизировать библиотеку и настройки в локальной сети".to_owned(),
+                        };
+                        ui.caption(&addr_info);
+
+                        ui.space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            ui.spacing = SPACE_SM;
+                            ui.add(
+                                TextEdit::new(&mut self.wifi_device_name)
+                                    .hint("Имя устройства")
+                                    .width(240.0),
+                            );
+                            if ui.add(Button::new("Сохранить имя").small()).clicked() {
+                                self.save_wifi_config(bridge);
+                                ui.ctx.toast(Some(Icon::Check), "Имя устройства сохранено");
+                            }
+                        });
+
+                        SettingsRow::new("Автосинхронизация в Wi-Fi сети")
+                            .icon(Icon::Check, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.wifi_sync.config.auto_sync;
+                                ui.add(Toggle::new(&mut self.wifi_sync.config.auto_sync));
+                                if self.wifi_sync.config.auto_sync != prev {
+                                    self.save_wifi_config(bridge);
+                                }
+                            });
+
+                        SettingsRow::new("Переносить скачанные серии")
+                            .icon(Icon::Download, pal.accent)
+                            .show(ui, |ui| {
+                                let prev = self.wifi_sync.config.sync_downloads;
+                                ui.add(Toggle::new(&mut self.wifi_sync.config.sync_downloads));
+                                if self.wifi_sync.config.sync_downloads != prev {
+                                    self.save_wifi_config(bridge);
+                                }
+                            });
+
+                        ui.space(SPACE_XS);
+                        ui.separator();
+                        ui.space(SPACE_XS);
+
+                        if let Some(ref pair) = self.wifi_sync.pairing {
+                            ui.styled_text(
+                                &format!(
+                                    "Код сопряжения: {}   ({}:{})",
+                                    pair.pin, pair.local_addr, pair.port
+                                ),
+                                AppleType::caption_strong(),
+                                pal.green,
+                            );
+                            ui.space(4.0);
+                            if ui.add(Button::new("Отменить сопряжение").small()).clicked() {
+                                bridge.dispatch(CoreCommand::StopWifiPairing);
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing = SPACE_SM;
+                                if ui.prominent_button("Показать PIN-код").clicked() {
+                                    bridge.dispatch(CoreCommand::StartWifiPairing);
+                                }
+                                if ui.button("Найти в сети").clicked() {
+                                    bridge.dispatch(CoreCommand::ScanWifiPeers);
+                                }
+                            });
+                        }
+
+                        if !self.wifi_sync.discovered_peers.is_empty() {
+                            ui.space(SPACE_XS);
+                            ui.styled_text("Найдены в сети:", AppleType::caption_strong(), pal.ink);
+                            for peer in self.wifi_sync.discovered_peers.iter() {
+                                let status_tag = if peer.paired {
+                                    "сопряжён"
+                                } else if peer.pairing_open {
+                                    "ждёт PIN"
+                                } else {
+                                    "в сети"
+                                };
+                                let label = format!(
+                                    "{} ({}:{}) · {}",
+                                    peer.device_name, peer.addr, peer.port, status_tag
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing = SPACE_SM;
+                                    ui.caption(&label);
+                                    if !peer.paired
+                                        && ui.add(Button::new("Выбрать").small()).clicked()
+                                    {
+                                        self.wifi_manual_addr =
+                                            format!("{}:{}", peer.addr, peer.port);
+                                    }
+                                });
+                            }
+                        }
+
+                        ui.space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            ui.spacing = SPACE_SM;
+                            ui.add(
+                                TextEdit::new(&mut self.wifi_manual_addr)
+                                    .hint("IP:порт (напр. 192.168.1.10:47832)")
+                                    .width(260.0),
+                            );
+                            ui.add(
+                                TextEdit::new(&mut self.wifi_pin_input)
+                                    .hint("6-значный PIN")
+                                    .width(130.0),
+                            );
+                            if ui.prominent_button("Сопрячь").clicked() {
+                                let addr = self.wifi_manual_addr.trim().to_owned();
+                                let pin = self.wifi_pin_input.trim().to_owned();
+                                if !addr.is_empty() && pin.len() == 6 {
+                                    bridge.dispatch(CoreCommand::PairWifiPeer {
+                                        addr: addr.into_boxed_str(),
+                                        pin: smol_str::SmolStr::from(pin),
+                                    });
+                                    self.wifi_pin_input.clear();
+                                } else {
+                                    ui.ctx.toast(
+                                        Some(Icon::Warning),
+                                        "Укажите IP:порт и 6-значный PIN-код",
+                                    );
+                                }
+                            }
+                        });
+
+                        if !self.wifi_sync.paired_peers.is_empty() {
+                            ui.space(SPACE_SM);
+                            ui.separator();
+                            ui.space(SPACE_XS);
+                            ui.styled_text("Сопряжённые устройства:", AppleType::caption_strong(), pal.ink);
+                            for peer in self.wifi_sync.paired_peers.iter() {
+                                let state_txt = if peer.online { "онлайн" } else { "офлайн" };
+                                let dl_txt = if peer.remote_downloads_count > 0 {
+                                    format!(" · серий: {}", peer.remote_downloads_count)
+                                } else {
+                                    String::new()
+                                };
+                                let row_label = format!("{} ({state_txt}{dl_txt})", peer.device_name);
+                                ui.horizontal(|ui| {
+                                    ui.spacing = SPACE_SM;
+                                    ui.styled_text(
+                                        &row_label,
+                                        AppleType::caption(),
+                                        if peer.online { pal.green } else { pal.ink_muted },
+                                    );
+                                    if ui.add(Button::new("Синхр.").small()).clicked() {
+                                        bridge.dispatch(CoreCommand::SyncWifiPeer {
+                                            device_id: peer.device_id.clone(),
+                                            include_downloads: self.wifi_sync.config.sync_downloads,
+                                        });
+                                    }
+                                    if ui.add(Button::new("Серии").small()).clicked() {
+                                        bridge.dispatch(CoreCommand::SyncWifiPeer {
+                                            device_id: peer.device_id.clone(),
+                                            include_downloads: true,
+                                        });
+                                    }
+                                    if ui
+                                        .add(Button::new("Отвязать").small().tinted(pal.red))
+                                        .clicked()
+                                    {
+                                        bridge.dispatch(CoreCommand::UnpairWifiPeer(
+                                            peer.device_id.clone(),
+                                        ));
+                                    }
+                                });
+                            }
+                        }
+
+                        if let Some(ref tr) = self.wifi_sync.transfer {
+                            ui.space(SPACE_XS);
+                            let done_mb = tr.bytes_transferred as f64 / (1024.0 * 1024.0);
+                            let tot_mb = tr.total_bytes as f64 / (1024.0 * 1024.0);
+                            ui.caption(&format!(
+                                "Передача {}: серия {} ({}/{}) · {done_mb:.1} / {tot_mb:.1} МБ",
+                                tr.media_title,
+                                tr.episode,
+                                tr.completed_files + 1,
+                                tr.total_files,
+                            ));
+                        } else if self.wifi_sync.syncing {
+                            ui.space(SPACE_XS);
+                            ui.caption("Идёт синхронизация по Wi-Fi…");
+                        }
+
+                        if let Some(ref sum) = self.wifi_sync.last_summary {
+                            ui.space(SPACE_XS);
+                            ui.caption(&format!(
+                                "Последняя Wi-Fi синхронизация ({}): ↓{} ↑{}, история: {}, теги: {}, озвучки: {}, серий: {}",
+                                sum.peer_name,
+                                sum.collection_imported,
+                                sum.collection_pushed,
+                                sum.history_imported,
+                                sum.tags_merged,
+                                sum.translations_merged,
+                                sum.downloads_transferred,
+                            ));
+                        }
+                        if let Some(ref err) = self.wifi_sync.last_error {
+                            ui.space(SPACE_XS);
+                            ui.styled_text(err, AppleType::caption(), pal.red);
+                        }
+                    });
+
+                    ui.space(SPACE_MD);
+
+                    // 6. Хранилище и кэш
                     section(ui, "Хранилище и кэш", |ui| {
                         SettingsRow::new("Лимит кэша обложек")
                             .icon(Icon::Folder, pal.accent)
