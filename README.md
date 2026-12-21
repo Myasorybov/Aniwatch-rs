@@ -37,6 +37,8 @@
 - **Каталог, календарь и библиотека:** поиск с историей запросов, фильтрами по жанрам, формату, сезону и году, выбор случайного тайтла, расписание онгоингов с поиском и фильтром «Только мои», история просмотра (продолжение/удаление/очистка), пользовательские списки (поиск, личные оценки `1–10`, экспорт/импорт JSON), статистика (время просмотра и гистограмма оценок) и офлайн-загрузки серий.
 - **Источники данных и видео:** AniList (batched GraphQL), Shikimori (автоматическая ротация зеркал и резервный режим при блокировке AniList), Aniliberty, Kodik, AnimeThemes, AniSkip (OP/ED таймкоды), локальный HTTP/2 HLS-прокси.
 - **Синхронизация аккаунтов:** OAuth2-интеграция с AniList и Shikimori (шифрованное хранение токенов через `TokenVault` и `AndroidKeyStore`).
+- **Совместный просмотр (Watch Party):** P2P-лобби без собственного сервера поверх QUIC (`iroh` с NAT traversal и автоматическим relay-fallback), синхронизация воспроизведения/перемотки/скорости по мини-NTP, барьер буферизации, чат лобби, права управления (все/только хост) и пригласительные ссылки (`aniwatch://party` / `https://myasorybov.github.io/Aniwatch-rs/open?p=...`).
+- **Синхронизация по Wi-Fi (Desktop ↔ Android):** локальное UDP-обнаружение, сопряжение по 6-значному PIN-коду и зашифрованный обмен коллекциями, историей, позициями просмотра, тегами, озвучками, настройками плеера и скачанными офлайн-сериями.
 - **Плееры:**
   - **Desktop:** встроенный `libmpv` (`embedded-mpv`) или внешний `mpv` по IPC (Unix-сокеты на Linux и Named Pipes на Windows) с полноэкранным режимом, выбором аудио/субтитров, автопереключением серий, автопропуском OP/ED и передачей во внешний `mpv`.
   - **Android (BETA):** `Media3` (`ExoPlayer`) с HLS, режимом «картинка в картинке» (PiP), выбором дорожек/субтитров, OP/ED таймкодами, автопропуском опенинга и эндинга, жестами и офлайн-воспроизведением.
@@ -56,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scrip
 Установить конкретную версию релиза:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --version v0.1.4
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --version v0.2.0
 ```
 
 Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`):
@@ -88,7 +90,7 @@ irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/inst
 Установить конкретную версию релиза:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Version v0.1.4
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Version v0.2.0
 ```
 
 Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`, по умолчанию без `libmpv` под внешний `mpv`):
@@ -109,9 +111,9 @@ irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/inst
 
 Готовые сборки доступны на странице [Releases](https://github.com/Myasorybov/Aniwatch-rs/releases):
 
-- **Linux (`aniwatch-v0.1.4-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` со встроенным плеером (`embedded-mpv`, требует системные `libmpv`, `EGL`, `GL` и `glibc >= 2.44`).
-- **Windows (`aniwatch-v0.1.4-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
-- **Android BETA (`aniwatch-android-v0.1.4-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
+- **Linux (`aniwatch-v0.2.0-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` со встроенным плеером (`embedded-mpv`, требует системные `libmpv`, `EGL`, `GL` и `glibc >= 2.44`).
+- **Windows (`aniwatch-v0.2.0-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
+- **Android BETA (`aniwatch-android-v0.2.0-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
 
 ---
 

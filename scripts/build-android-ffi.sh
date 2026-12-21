@@ -33,11 +33,11 @@ fi
 
 SIZE_BYTES=$(stat -c%s "$ARM64_SO")
 SIZE_MIB=$(awk "BEGIN { printf \"%.2f\", $SIZE_BYTES / 1048576 }")
-LIMIT_BYTES=10485760
+LIMIT_BYTES=16777216
 
 echo "arm64-v8a libaniwatch_ffi.so size: ${SIZE_BYTES} bytes (${SIZE_MIB} MiB)"
 if [[ "$SIZE_BYTES" -gt "$LIMIT_BYTES" ]]; then
-  echo "ERROR: libaniwatch_ffi.so exceeds 10 MiB budget (${SIZE_BYTES} > ${LIMIT_BYTES})" >&2
+  echo "ERROR: libaniwatch_ffi.so exceeds 16 MiB budget (${SIZE_BYTES} > ${LIMIT_BYTES})" >&2
   exit 1
 fi
 
