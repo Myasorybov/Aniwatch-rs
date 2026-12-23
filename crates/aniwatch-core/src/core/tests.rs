@@ -390,6 +390,14 @@ async fn save_watch_position_auto_advances_collection_at_85_percent() {
 }
 
 async fn spawn_http_json_mock(body: &'static str, hits: Arc<AtomicUsize>) -> String {
+    spawn_routed_json_mock(move |_| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        body
+    })
+    .await
+}
+
+async fn spawn_routed_json_mock(respond: impl Fn(&str) -> &'static str + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -397,9 +405,10 @@ async fn spawn_http_json_mock(body: &'static str, hits: Arc<AtomicUsize>) -> Str
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            hits.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 4096];
-            let _ = socket.read(&mut buf).await;
+            let n = socket.read(&mut buf).await.unwrap_or_default();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let body = respond(request.split_whitespace().nth(1).unwrap_or_default());
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -852,6 +861,210 @@ async fn spawn_kodik_player_mock() -> String {
         }
     });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn cold_aniliberty_resolution_uses_card_and_reuses_all_qualities_while_kodik_stalls() {
+    let dir = tempdir().unwrap();
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let base = spawn_routed_json_mock(move |path| {
+        seen.lock().push(path.to_owned());
+        match path {
+            "/app/search/releases?query=Frieren" => r#"[
+                {"id":2,"name":{"main":"Frieren 2"},"episodes":[{"ordinal":1,"hls_720":"https://cache.libria.fun/other.m3u8"}]},
+                {"id":9612,"name":{"main":"Фрирен","english":"Frieren"}}
+            ]"#,
+            "/anime/releases/9612" => r#"{"id":9612,"episodes":[{"ordinal":1,
+                "hls_480":"https://cache.libria.fun/1/480.m3u8",
+                "hls_720":"https://cache.libria.fun/1/720.m3u8",
+                "hls_1080":"https://cache.libria.fun/1/1080.m3u8"}]}"#,
+            _ => "[]",
+        }
+    }).await;
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(base.into());
+    cfg.kodik_search_base = Some(format!("http://{}", slow.local_addr().unwrap()).into());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let card = sample_shelf().cards.to_card(0).unwrap();
+    handle.0.db.upsert_media_card(&card, now_unix_ms()).unwrap();
+    let ep = EpisodeNumber::try_from(1u16).unwrap();
+    for (quality, height) in [
+        (VideoQuality::Q720, 720),
+        (VideoQuality::Q480, 480),
+        (VideoQuality::Q1080, 1080),
+    ] {
+        let stream = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.resolve_stream(
+                card.id,
+                VideoSourceKind::Aniliberty,
+                ANILIBERTY_TRANSLATION_ID,
+                ep,
+                quality,
+            ),
+        )
+        .await
+        .expect("Kodik delayed AniLibria playback")
+        .unwrap();
+        assert_eq!(stream.quality, quality);
+        assert_eq!(
+            stream.url.as_str(),
+            format!("https://cache.libria.fun/1/{height}.m3u8")
+        );
+    }
+    assert!(!handle.0.video_sources.lock()[&card.id].complete);
+    assert_eq!(
+        requests.lock().as_slice(),
+        ["/app/search/releases?query=Frieren", "/anime/releases/9612"]
+    );
+}
+
+#[tokio::test]
+async fn aniliberty_fallback_titles_do_not_fetch_same_release_twice() {
+    let dir = tempdir().unwrap();
+    let details = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&details);
+    let base = spawn_routed_json_mock(move |path| {
+        if path == "/anime/releases/9612" {
+            hits.fetch_add(1, Ordering::SeqCst);
+            r#"{"id":9612,"episodes":[]}"#
+        } else {
+            r#"[{"id":9612,"name":{"main":"Фрирен","english":"Frieren"}}]"#
+        }
+    })
+    .await;
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(base.into());
+    cfg.kodik_search_base = Some(
+        spawn_http_json_mock(r#"{"results":[]}"#, Arc::new(AtomicUsize::new(0)))
+            .await
+            .into(),
+    );
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    handle
+        .0
+        .db
+        .bulk_replace_dataset(&[(55, "Фрирен")], &[(55, 42)], "test", None)
+        .unwrap();
+    let id = MediaId::try_from(42u32).unwrap();
+    handle
+        .load_video_sources(id, None, "Frieren")
+        .await
+        .unwrap();
+    assert_eq!(details.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cold_resolution_uses_selected_provider_before_other_provider_responds() {
+    let dir = tempdir().unwrap();
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let body = r#"{"results":[{"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"/seria/1001/deadbeef/720p"}}}}]}"#;
+    let kodik = spawn_http_json_mock(body, Arc::new(AtomicUsize::new(0))).await;
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(format!("http://{}", slow.local_addr().unwrap()).into());
+    cfg.kodik_search_base = Some(kodik.into());
+    cfg.kodik_player_base = Some(spawn_kodik_player_mock().await.into());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    handle
+        .0
+        .db
+        .bulk_replace_dataset(&[(55, "Тест")], &[(55, 42)], "test", None)
+        .unwrap();
+    let id = MediaId::try_from(42u32).unwrap();
+    let ep = EpisodeNumber::try_from(1u16).unwrap();
+    let stream = tokio::time::timeout(
+        Duration::from_secs(1),
+        handle.resolve_stream(id, VideoSourceKind::Kodik, "610", ep, VideoQuality::Q720),
+    )
+    .await
+    .expect("unrelated provider delayed playback")
+    .unwrap();
+    assert_eq!(
+        stream.url.as_str(),
+        "https://cdn.example.com/hls/master.m3u8"
+    );
+    assert!(!handle.0.video_sources.lock()[&id].complete);
+}
+
+#[tokio::test]
+async fn foreground_video_sources_join_silent_prefetch_before_slow_provider_finishes() {
+    let dir = tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let kodik_body = r#"{"results":[{"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"/seria/1001/deadbeef/720p"}}}}]}"#;
+    let kodik = spawn_http_json_mock(kodik_body, Arc::clone(&hits)).await;
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = CoreConfig::in_memory(dir.path().to_path_buf());
+    cfg.aniliberty_base = Some(format!("http://{}", slow.local_addr().unwrap()).into());
+    cfg.kodik_search_base = Some(kodik.into());
+    cfg.kodik_player_base = Some(spawn_kodik_player_mock().await.into());
+    cfg.https_only = false;
+    let handle = CoreHandle::new(&cfg).unwrap();
+    let id = MediaId::try_from(42u32).unwrap();
+    let mut rx = handle.subscribe();
+    let loader = handle.clone();
+    let warmup = tokio::spawn(async move {
+        loader
+            .load_video_sources_inner(id, None, "Test", false, &CancellationToken::new())
+            .await
+    });
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), slow.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !handle.0.video_sources.lock().contains_key(&id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rx.try_recv().is_err(), "prefetch must stay silent");
+    let loader = handle.clone();
+    let start = std::time::Instant::now();
+    let foreground = tokio::spawn(async move { loader.load_video_sources(id, None, "Test").await });
+    let partial = recv_event_timeout(&mut rx, Duration::from_secs(1)).await;
+    assert!(
+        matches!(partial, Some(CoreEvent::VideoSourcesLoaded { translations, .. })
+        if translations.len() == 1 && translations[0].id == "610")
+    );
+    let ep = EpisodeNumber::try_from(1u16).unwrap();
+    let stream = handle
+        .resolve_stream(id, VideoSourceKind::Kodik, "610", ep, VideoQuality::Q720)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.url.as_str(),
+        "https://cdn.example.com/hls/master.m3u8"
+    );
+    eprintln!(
+        "Kodik stream ready after {:?} with AniLiberty still blocked",
+        start.elapsed()
+    );
+    assert!(!warmup.is_finished());
+    let mut buf = [0; 4096];
+    assert!(socket.read(&mut buf).await.unwrap() > 0);
+    let body = r#"[{"id":1,"alias":"test","name":{"main":"Test"},"episodes":[{"ordinal":1,"hls_720":"https://cache.libria.fun/1/720.m3u8"}]}]"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    warmup.await.unwrap().unwrap();
+    foreground.await.unwrap().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::StreamResolved { .. })
+    ));
+    assert!(
+        matches!(rx.try_recv(), Ok(CoreEvent::VideoSourcesLoaded { translations, .. })
+        if translations.len() == 2)
+    );
 }
 
 #[tokio::test]
@@ -1979,6 +2192,21 @@ async fn video_sources_persist_in_sqlite_swr_across_restarts() {
         cfg.kodik_search_base = Some(kodik_url.into_boxed_str());
         cfg.https_only = false;
         let handle = CoreHandle::new(&cfg).unwrap();
+        // A direct resume has neither a loaded detail page nor a cached card.
+        let stream = handle
+            .resolve_stream(
+                id,
+                VideoSourceKind::Aniliberty,
+                ANILIBERTY_TRANSLATION_ID,
+                EpisodeNumber::try_from(1u16).unwrap(),
+                VideoQuality::Q1080,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.url.as_str(),
+            "https://cache.libria.fun/videos/1/1080.m3u8"
+        );
         let mut rx = handle.subscribe();
         handle.load_video_sources(id, None, "Frieren").await.unwrap();
         let ev = recv_event_timeout(&mut rx, Duration::from_millis(300)).await;
@@ -2038,8 +2266,10 @@ async fn prefetch_stream_warms_standby_hls_proxy_reused_by_start() {
         .unwrap();
 
     let standby_url = {
-        let guard = handle.0.standby_hls.lock();
+        let mut guard = handle.0.standby_hls.lock();
         assert_eq!(guard.len(), 1);
+        // A 24-minute episode still has 4m48s to play at the 80% prefetch point.
+        guard[0].created_at_ms -= 288_000;
         guard[0].session.local_url().to_owned()
     };
 
@@ -2049,6 +2279,18 @@ async fn prefetch_stream_warms_standby_hls_proxy_reused_by_start() {
         .start_hls_proxy_session(&safe_url, None, 0)
         .expect("should reuse standby session");
     assert_eq!(reused.local_url(), standby_url);
+    // A second VideoSourcesLoaded event must not download the active episode twice.
+    handle
+        .prefetch_stream(
+            id,
+            VideoSourceKind::Aniliberty,
+            ANILIBERTY_TRANSLATION_ID,
+            ep1,
+            VideoQuality::Q720,
+            0,
+        )
+        .await
+        .unwrap();
     assert!(handle.0.standby_hls.lock().is_empty());
 }
 

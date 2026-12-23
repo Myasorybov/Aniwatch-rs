@@ -6,6 +6,7 @@ use aniwatch_types::video::{ResolvedStream, TranslationOption, VideoQuality, Vid
 use aniwatch_types::{SafeImageUrl, SkipSegment};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
@@ -84,6 +85,80 @@ impl AnilibertyClient {
         );
         let bytes = self.get_json(&url, cancel).await?;
         decode_search_response(&bytes)
+    }
+
+    /// Searches Aniliberty across deduplicated `queries` and resolves full release details
+    /// when a summary search result omits the `episodes` field (`None`).
+    /// Does NOT trigger an extra fetch when a release explicitly reports `"episodes": []`.
+    pub async fn search_and_resolve_release(
+        &self,
+        queries: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Option<AnilibertyRelease>, NetError> {
+        let mut dedup: SmallVec<[&str; 4]> = SmallVec::new();
+        let mut seen_lower: SmallVec<[String; 4]> = SmallVec::new();
+        for q in queries {
+            let trimmed = q.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            if seen_lower.iter().any(|s| s == &lower) {
+                continue;
+            }
+            seen_lower.push(lower);
+            dedup.push(trimmed);
+        }
+        let mut fetched: SmallVec<[String; 2]> = SmallVec::new();
+        for query in &dedup {
+            let url = format!(
+                "{}/app/search/releases?query={}",
+                self.base_url.trim_end_matches('/'),
+                url_encode_component(query)
+            );
+            let bytes = self.get_json(&url, cancel).await?;
+            let decoded = decode_search_response_detailed(&bytes)?;
+
+            // Rank summaries together with full releases. A different season
+            // with embedded episodes must not outrank an exact title match.
+            let Some((_, best)) = decoded
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    !item.release.episodes.is_empty()
+                        || (item.episodes_omitted
+                            && (!item.release.alias.is_empty() || item.release.id > 0))
+                })
+                .max_by_key(|(idx, item)| {
+                    (
+                        score_release_match(&item.match_names, &dedup),
+                        !item.release.episodes.is_empty(),
+                        std::cmp::Reverse(*idx),
+                    )
+                })
+            else {
+                continue;
+            };
+            if !best.release.episodes.is_empty() {
+                return Ok(Some(best.release));
+            }
+
+            let key = if best.release.alias.is_empty() {
+                best.release.id.to_string()
+            } else {
+                best.release.alias.to_string()
+            };
+            if fetched.contains(&key) {
+                continue;
+            }
+            match self.fetch_release(&key, cancel).await {
+                Ok(full) if !full.episodes.is_empty() => return Ok(Some(full)),
+                Ok(_) | Err(NetError::HttpStatus { status: 404, .. }) => fetched.push(key),
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(None)
     }
 
     /// Fetches a single release with full episode list by numeric ID or alias.
@@ -177,6 +252,8 @@ struct RawAniName<'a> {
     main: Option<Cow<'a, str>>,
     #[serde(borrow)]
     english: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    alternative: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +288,101 @@ struct RawAniRelease<'a> {
     name: Option<RawAniName<'a>>,
     #[serde(default, borrow)]
     episodes: Option<Vec<Option<RawAniEpisode<'a>>>>,
+}
+
+struct DecodedSearchRelease {
+    release: AnilibertyRelease,
+    episodes_omitted: bool,
+    match_names: SmallVec<[SmolStr; 4]>,
+}
+
+fn normalize_match_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(if lc == 'ё' { 'е' } else { lc });
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn score_release_match(match_names: &[SmolStr], queries: &[&str]) -> u32 {
+    let mut best = 0u32;
+    for query in queries {
+        let q_norm = normalize_match_text(query);
+        if q_norm.is_empty() {
+            continue;
+        }
+        let q_tokens: SmallVec<[&str; 8]> = q_norm.split(' ').filter(|s| !s.is_empty()).collect();
+        for name in match_names {
+            let n_norm = normalize_match_text(name.as_str());
+            if n_norm.is_empty() {
+                continue;
+            }
+            let score = if n_norm == q_norm {
+                1000
+            } else if n_norm.starts_with(&q_norm) {
+                700
+            } else if n_norm.contains(&q_norm) {
+                500
+            } else if q_tokens.len() > 1 {
+                let hits = q_tokens
+                    .iter()
+                    .filter(|t| n_norm.split(' ').any(|w| w == **t))
+                    .count();
+                if hits == q_tokens.len() {
+                    400
+                } else {
+                    u32::try_from(hits * 50).unwrap_or(300)
+                }
+            } else {
+                0
+            };
+            if score > best {
+                best = score;
+            }
+        }
+    }
+    best
+}
+
+fn convert_release_with_meta(raw: RawAniRelease<'_>) -> DecodedSearchRelease {
+    let mut match_names: SmallVec<[SmolStr; 4]> = SmallVec::new();
+    if let Some(ref n) = raw.name {
+        for cand in [
+            n.main.as_deref(),
+            n.english.as_deref(),
+            n.alternative.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let t = cand.trim();
+            if !t.is_empty() {
+                match_names.push(SmolStr::from(t));
+            }
+        }
+    }
+    if let Some(alias) = raw.alias.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match_names.push(SmolStr::from(alias.replace('-', " ")));
+    }
+    let episodes_omitted = raw.episodes.is_none();
+    let release = convert_release(raw);
+    DecodedSearchRelease {
+        release,
+        episodes_omitted,
+        match_names,
+    }
 }
 
 fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
@@ -313,9 +485,9 @@ fn convert_release(raw: RawAniRelease<'_>) -> AnilibertyRelease {
     }
 }
 
-/// Decodes an Aniliberty search response (supports both `[...]` and `{ data: [...] }`)
-/// using zero-copy `sonic-rs` borrowing without `#[serde(untagged)]`.
-pub fn decode_search_response(json_bytes: &[u8]) -> Result<Vec<AnilibertyRelease>, NetError> {
+fn decode_search_response_detailed(
+    json_bytes: &[u8],
+) -> Result<Vec<DecodedSearchRelease>, NetError> {
     #[derive(Deserialize)]
     struct Wrapped<'a> {
         #[serde(default, borrow)]
@@ -332,7 +504,16 @@ pub fn decode_search_response(json_bytes: &[u8]) -> Result<Vec<AnilibertyRelease
         let wrapped: Wrapped<'_> = sonic_rs::from_slice(json_bytes)?;
         wrapped.data.unwrap_or_default()
     };
-    Ok(list.into_iter().map(convert_release).collect())
+    Ok(list.into_iter().map(convert_release_with_meta).collect())
+}
+
+/// Decodes an Aniliberty search response (supports both `[...]` and `{ data: [...] }`)
+/// using zero-copy `sonic-rs` borrowing without `#[serde(untagged)]`.
+pub fn decode_search_response(json_bytes: &[u8]) -> Result<Vec<AnilibertyRelease>, NetError> {
+    Ok(decode_search_response_detailed(json_bytes)?
+        .into_iter()
+        .map(|d| d.release)
+        .collect())
 }
 
 /// Decodes a single Aniliberty release JSON response.
@@ -404,5 +585,105 @@ mod tests {
         let stream = resolve_aniliberty_stream(&rel.episodes, 1, VideoQuality::Q720).unwrap();
         assert_eq!(stream.quality, VideoQuality::Q720);
         assert_eq!(stream.source, VideoSourceKind::Aniliberty);
+    }
+
+    #[tokio::test]
+    async fn search_and_resolve_release_fetches_details_when_episodes_omitted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&reqs);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("").to_owned();
+                reqs_srv.lock().push(first_line.clone());
+
+                let body = if first_line.contains("/app/search/releases?query=Miss") {
+                    r#"[]"#
+                } else if first_line.contains("/app/search/releases?query=Frieren") {
+                    r#"[{"id":9612,"alias":"sousou-no-frieren","name":{"main":"Фрирен","english":"Frieren"}}]"#
+                } else if first_line.contains("/anime/releases/sousou-no-frieren") {
+                    r#"{"id":9612,"alias":"sousou-no-frieren","name":{"main":"Фрирен"},"episodes":[{"ordinal":1,"name":"Ep 1","duration":1440,"hls_720":"https://cache.libria.fun/videos/1/720.m3u8"}]}"#
+                } else {
+                    r#"[]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let net = Arc::new(
+            NetClient::new(&crate::client::NetConfig {
+                https_only: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let client = AnilibertyClient::with_base_url(net, format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+
+        let resolved = client
+            .search_and_resolve_release(&["Miss", "miss", "Frieren"], &cancel)
+            .await
+            .unwrap()
+            .expect("should resolve full release");
+        assert_eq!(resolved.alias, "sousou-no-frieren");
+        assert_eq!(resolved.episodes.len(), 1);
+        assert_eq!(reqs.lock().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn search_and_resolve_release_skips_detail_fetch_when_episodes_explicitly_empty() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&reqs);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("").to_owned();
+                reqs_srv.lock().push(first_line);
+
+                let body = r#"[{"id":1,"alias":"empty","name":{"main":"Empty"},"episodes":[]}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let net = Arc::new(
+            NetClient::new(&crate::client::NetConfig {
+                https_only: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let client = AnilibertyClient::with_base_url(net, format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+
+        let resolved = client
+            .search_and_resolve_release(&["Empty"], &cancel)
+            .await
+            .unwrap();
+        assert!(resolved.is_none());
+        assert_eq!(reqs.lock().len(), 1);
     }
 }

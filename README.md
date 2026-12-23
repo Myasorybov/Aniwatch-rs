@@ -58,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scrip
 Установить конкретную версию релиза:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.sh | bash -s -- --version v0.2.1
 ```
 
 Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`):
@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/inst
 Установить конкретную версию релиза:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Version v0.2.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/install.ps1))) -Version v0.2.1
 ```
 
 Собрать и установить актуальную git-версию из исходников (требуются `git` и `cargo`, по умолчанию без `libmpv` под внешний `mpv`):
@@ -111,9 +111,9 @@ irm https://raw.githubusercontent.com/Myasorybov/Aniwatch-rs/master/scripts/inst
 
 Готовые сборки доступны на странице [Releases](https://github.com/Myasorybov/Aniwatch-rs/releases):
 
-- **Linux (`aniwatch-v0.2.0-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` со встроенным плеером (`embedded-mpv`, требует системные `libmpv`, `EGL`, `GL` и `glibc >= 2.44`).
-- **Windows (`aniwatch-v0.2.0-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
-- **Android BETA (`aniwatch-android-v0.2.0-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
+- **Linux (`aniwatch-v0.2.1-linux-x86_64.tar.gz`)** — релизный бинарник `aniwatch-desktop` со встроенным плеером (`embedded-mpv`, требует системные `libmpv`, `EGL`, `GL` и `glibc >= 2.44`).
+- **Windows (`aniwatch-v0.2.1-windows-x86_64.zip`)** — автономный `aniwatch-desktop.exe` (для воспроизведения видео установите `mpv` в `PATH` или поместите `mpv.exe` рядом с `aniwatch-desktop.exe`).
+- **Android BETA (`aniwatch-android-v0.2.1-beta.apk`)** — тестовый APK (`arm64-v8a` + `x86_64`, `minSdk = 26`).
 
 ---
 

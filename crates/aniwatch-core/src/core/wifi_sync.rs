@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aniwatch_net::wifi_sync::{
-    aead_decrypt, aead_encrypt, ct_eq, decode_beacon, decode_state_bundle, derive_pairing_key,
-    detect_local_lan_ipv4, encode_beacon, encode_state_bundle, format_device_id,
+    aead_decrypt, aead_encrypt, ct_eq, decode_beacon, decode_state_bundle,
+    decode_state_bundle_with_port, derive_pairing_key,
+    detect_local_lan_ipv4, encode_beacon, encode_state_bundle,
+    encode_state_bundle_with_port, format_device_id,
     generate_six_digit_pin, hmac_sha256, parse_peer_addr, random_bytes, recv_raw_msg,
     send_raw_msg, zeroize_bytes, AuthChallengeMsg, AuthConfirmMsg, DiscoveryBeacon,
     EncryptedChannel, EpisodeFetchRequest, EpisodeStreamHeader, PairChallengeMsg, PairProveMsg,
@@ -63,7 +66,8 @@ const fn backoff_delay_ms(failures: u8) -> u64 {
 
 #[derive(Clone)]
 struct ActivePairing {
-    pin: SmolStr,
+    // Allocation identity distinguishes successive windows even if a PIN repeats.
+    pin: Arc<str>,
     expires_at_ms: u64,
     attempts: u8,
 }
@@ -111,6 +115,24 @@ struct RuntimeState {
     transfer: Option<WifiTransferProgress>,
     last_summary: Option<WifiSyncSummary>,
     last_error: Option<SmolStr>,
+}
+
+impl RuntimeState {
+    fn confirm_pairing(&mut self, pin: &Arc<str>, valid: bool) -> Result<(), &'static str> {
+        let active = self.pairing.as_mut()
+            .filter(|p| Arc::ptr_eq(&p.pin, pin) && now_unix_ms() < p.expires_at_ms)
+            .ok_or("Сопряжение завершено")?;
+        if valid {
+            self.pairing = None;
+            return Ok(());
+        }
+        active.attempts = active.attempts.saturating_add(1);
+        if active.attempts >= MAX_PAIR_ATTEMPTS {
+            self.pairing = None;
+            return Err("Превышено число попыток — PIN сброшен");
+        }
+        Err("Неверный PIN-код")
+    }
 }
 
 pub(crate) struct WifiSyncRuntime {
@@ -223,7 +245,7 @@ impl CoreHandle {
             .collect();
 
         let pairing = st.pairing.as_ref().map(|p| WifiPairingSession {
-            pin: p.pin.clone(),
+            pin: SmolStr::from(p.pin.as_ref()),
             expires_at_ms: p.expires_at_ms,
             local_addr: st
                 .local_ip
@@ -504,7 +526,7 @@ impl CoreHandle {
             st.local_ip = detect_local_lan_ipv4().map(|ip| SmolStr::from(ip.to_string()));
             st.last_error = None;
             st.pairing = Some(ActivePairing {
-                pin: pin.clone(),
+                pin: Arc::from(pin.as_str()),
                 expires_at_ms,
                 attempts: 0,
             });
@@ -894,7 +916,9 @@ impl CoreHandle {
             tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u32), CoreError> {
                 let local_bundle = this.build_sync_state_bundle()?;
                 let pushed = u32::try_from(local_bundle.collection.len()).unwrap_or(u32::MAX);
-                let encoded = encode_state_bundle(&local_bundle)?;
+                let port = this.0.wifi_sync.lock().as_ref()
+                    .and_then(|rt| NonZeroU16::new(rt.state.lock().tcp_port));
+                let encoded = encode_state_bundle_with_port(&local_bundle, port)?;
                 Ok((encoded, pushed))
             })
             .await??
@@ -1189,7 +1213,6 @@ impl CoreHandle {
                 }
                 self.handle_incoming_pair(
                     stream,
-                    peer_addr,
                     client_device_id,
                     client_name,
                     client_nonce,
@@ -1220,7 +1243,6 @@ impl CoreHandle {
     async fn handle_incoming_pair(
         &self,
         mut stream: TcpStream,
-        peer_addr: SocketAddr,
         client_device_id: [u8; 16],
         client_name: SmolStr,
         client_nonce: [u8; 16],
@@ -1257,38 +1279,21 @@ impl CoreHandle {
         .await?;
 
         let prove: PairProveMsg = recv_raw_msg(&mut stream).await?;
-        let pin_owned = active_pin.to_string();
+        let pin_owned = Arc::clone(&active_pin);
         let mut pair_key = tokio::task::spawn_blocking(move || {
             derive_pairing_key(&pin_owned, &client_nonce, &server_nonce)
         })
         .await?;
         let expected_client = hmac_sha256(&pair_key, b"client-pair-proof");
 
-        if !ct_eq(&prove.client_proof, &expected_client) {
+        // A PIN may have expired, been cancelled, or been used by another
+        // connection while we waited. Consume a successful window atomically.
+        let valid = ct_eq(&prove.client_proof, &expected_client);
+        let result = self.0.wifi_sync.lock().as_ref()
+            .ok_or("Сопряжение завершено")
+            .and_then(|rt| rt.state.lock().confirm_pairing(&active_pin, valid));
+        if let Err(msg) = result {
             zeroize_bytes(&mut pair_key);
-            let locked_out = {
-                if let Some(rt) = self.0.wifi_sync.lock().as_ref() {
-                    let mut st = rt.state.lock();
-                    if let Some(ref mut active) = st.pairing {
-                        active.attempts = active.attempts.saturating_add(1);
-                        if active.attempts >= MAX_PAIR_ATTEMPTS {
-                            st.pairing = None;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-            let msg = if locked_out {
-                "Превышено число попыток — PIN сброшен"
-            } else {
-                "Неверный PIN-код"
-            };
             let _ = send_raw_msg(
                 &mut stream,
                 &PairResultMsg::Rejected(SmolStr::new_static(msg)),
@@ -1298,7 +1303,7 @@ impl CoreHandle {
             return Ok(());
         }
 
-        // Valid PIN: generate shared secret, close pairing window, persist peer.
+        // Valid PIN: generate shared secret and persist peer.
         let mut shared_secret = random_bytes::<32>()?;
         let enc_res = aead_encrypt(&pair_key, &shared_secret);
         let server_proof = hmac_sha256(&pair_key, b"server-pair-proof");
@@ -1312,7 +1317,7 @@ impl CoreHandle {
         };
 
         let peer_id = format_device_id(&client_device_id);
-        let addr_str = peer_addr.to_string();
+        // Learn the listener port from the authenticated state exchange.
         let db = Arc::clone(&self.0.db);
         let peer_id_c = peer_id.clone();
         let peer_name_c = client_name.clone();
@@ -1321,7 +1326,7 @@ impl CoreHandle {
                 peer_id_c.as_str(),
                 peer_name_c.as_str(),
                 &shared_secret,
-                Some(addr_str.as_str()),
+                None,
                 now_unix_ms(),
             );
             zeroize_bytes(&mut shared_secret);
@@ -1329,9 +1334,6 @@ impl CoreHandle {
         })
         .await??;
 
-        if let Some(rt) = self.0.wifi_sync.lock().as_ref() {
-            rt.state.lock().pairing = None;
-        }
         send_raw_msg(
             &mut stream,
             &PairResultMsg::Complete {
@@ -1431,8 +1433,8 @@ impl CoreHandle {
         match mode {
             SyncSessionMode::StateExchange => {
                 let remote_bytes = ch.recv_frame_borrowed().await?.to_vec();
-                let remote_bundle =
-                    tokio::task::spawn_blocking(move || decode_state_bundle(&remote_bytes))
+                let (remote_bundle, listen_port) =
+                    tokio::task::spawn_blocking(move || decode_state_bundle_with_port(&remote_bytes))
                         .await??;
                 let remote_name = if remote_bundle.sender_name.is_empty() {
                     stored_name
@@ -1469,19 +1471,20 @@ impl CoreHandle {
                 };
 
                 let synced_at_ms = now_unix_ms();
-                let addr_str = peer_addr.to_string();
+                let addr_str = listen_port
+                    .map(|port| SocketAddr::new(peer_addr.ip(), port.get()).to_string());
                 let db = Arc::clone(&self.0.db);
                 let peer_id_s = peer_id.to_string();
                 let peer_name_s = remote_name.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     db.update_wifi_peer_sync_meta(
                         &peer_id_s,
                         Some(&peer_name_s),
-                        Some(&addr_str),
+                        addr_str.as_deref(),
                         synced_at_ms,
                     )
                 })
-                .await;
+                .await??;
 
                 let summary = WifiSyncSummary {
                     peer_device_id: peer_id,
@@ -1739,12 +1742,14 @@ impl CoreHandle {
         // accept the remote snapshot verbatim so tag deletions propagate cleanly.
         // If both sides edited tags concurrently, union-merge so neither side loses tags.
         let mut tags_merged = 0u32;
-        if bundle.tags_updated_at_ms > 0 || !bundle.tags.is_empty() {
+        // An unchanged remote snapshot must never restore locally deleted tags.
+        // On first sync both non-empty collections are independent edits.
+        if bundle.tags_updated_at_ms > peer_last_synced_at_ms
+            || (peer_last_synced_at_ms == 0 && !bundle.tags.is_empty())
+        {
             let local_ts = self.0.db.get_setting_updated_at("collection_tags")?;
             let local_tags = self.0.db.get_collection_tags()?;
-            if bundle.tags_updated_at_ms > local_ts
-                && (peer_last_synced_at_ms == 0 || local_ts <= peer_last_synced_at_ms)
-            {
+            if local_ts <= peer_last_synced_at_ms {
                 let mut next_tags: Vec<(u32, Vec<SmolStr>)> = bundle
                     .tags
                     .iter()
@@ -2004,7 +2009,9 @@ impl CoreHandle {
                 }
             };
 
-            let due_auto = if st.config.auto_sync && !st.in_flight_peers.contains(&peer_id) {
+            let backoff_ok = st.peer_backoff.get(&peer_id)
+                .is_none_or(|b| now_ms >= b.retry_after_ms);
+            let due_auto = if st.config.auto_sync && backoff_ok && !st.in_flight_peers.contains(&peer_id) {
                 let last_sync = st.last_auto_sync_ms.get(&peer_id).copied().unwrap_or(0);
                 (is_new
                     || now_ms.saturating_sub(last_sync) >= PERIODIC_SYNC_INTERVAL.as_millis() as u64)
@@ -2167,6 +2174,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_pairing_window_invalidates_pending_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = make_test_core(dir.path());
+        core.start_wifi_sync_with_ports(0, 0, false).unwrap();
+        let old = core.start_wifi_pairing().unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, old.port)).await.unwrap();
+        let client_nonce = [1; 16];
+        send_raw_msg(&mut stream, &WireHello::PairInit {
+            version: WIFI_SYNC_PROTOCOL_VERSION,
+            client_device_id: [2; 16],
+            client_name: SmolStr::new_static("Test"),
+            client_nonce,
+        }).await.unwrap();
+        let challenge: PairChallengeMsg = recv_raw_msg(&mut stream).await.unwrap();
+        let current = core.start_wifi_pairing().unwrap();
+        let key = derive_pairing_key(&old.pin, &client_nonce, &challenge.server_nonce);
+        let client_proof = hmac_sha256(&key, b"client-pair-proof");
+        send_raw_msg(&mut stream, &PairProveMsg { client_proof }).await.unwrap();
+        let reply: PairResultMsg = recv_raw_msg(&mut stream).await.unwrap();
+        assert!(matches!(reply, PairResultMsg::Rejected(_)));
+        let snapshot = core.get_wifi_sync_snapshot();
+        assert!(snapshot.paired_peers.is_empty());
+        assert_eq!(snapshot.pairing.unwrap().pin, current.pin);
+        core.stop_wifi_sync();
+    }
+
+    #[tokio::test]
+    async fn tag_sync_preserves_local_deletions_and_combines_independent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = make_test_core(dir.path());
+        let db = core.inner().db();
+        let mut remote = SyncStateBundle {
+            tags: vec![(1, vec![SmolStr::new_static("remote")])],
+            tags_updated_at_ms: 100,
+            ..Default::default()
+        };
+        db.set_collection_tags(&[], 300).unwrap();
+        core.apply_sync_state_bundle(&remote, 200).unwrap();
+        assert!(db.get_collection_tags().unwrap().is_empty());
+
+        for last_sync in [0, 200] {
+            db.set_collection_tags(&[(1, vec![SmolStr::new_static("local")])], 300).unwrap();
+            remote.tags_updated_at_ms = 400;
+            core.apply_sync_state_bundle(&remote, last_sync).unwrap();
+            assert_eq!(db.get_collection_tags().unwrap()[0].1, ["local", "remote"]);
+        }
+    }
+
+    #[tokio::test]
     async fn pairing_rejects_wrong_pin_locks_out_and_syncs_all_data() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
@@ -2323,12 +2379,17 @@ mod tests {
 
         // Start a fresh pairing window and succeed.
         let session = core_a.start_wifi_pairing().unwrap();
+        let mut events_a = core_a.subscribe();
         let summary = core_b
             .pair_wifi_peer(&addr_a, session.pin.as_str())
             .await
             .expect("pair with correct PIN");
         assert!(summary.collection_imported >= 1);
         assert!(summary.settings_updated);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(events_a.recv().await.unwrap(), CoreEvent::WifiSyncCompleted(_)) {}
+        }).await.expect("server finished syncing");
 
         // Verify bidirectional merge.
         assert_eq!(
@@ -2352,6 +2413,15 @@ mod tests {
         assert_eq!(b_after.theme_skin, ThemeSkin::Light);
         assert_eq!(b_after.cover_cache_budget_mib, 128);
         assert_eq!(b_after.player_upscale, PlayerUpscaleMode::Off);
+
+        // Without discovery the server must still be able to initiate the next sync.
+        let peer_b = core_b.get_wifi_sync_snapshot();
+        let expected = format!("127.0.0.1:{}", peer_b.listen_port);
+        assert_eq!(
+            core_a.get_wifi_sync_snapshot().paired_peers[0].last_addr.as_deref(),
+            Some(expected.as_str())
+        );
+        core_a.sync_wifi_peer(peer_b.device_id.as_str(), false).await.unwrap();
 
         // Sync both downloaded episodes in a SINGLE FetchEpisodes session.
         let peer_a_id = summary.peer_device_id.clone();
@@ -2381,6 +2451,9 @@ mod tests {
             .await
             .expect("sync tombstone");
         assert!(core_b.inner().db().get_collection_entry(m1).unwrap().is_none());
+
+        assert!(core_b.get_collection_tags().unwrap().is_empty());
+        assert!(core_a.get_collection_tags().unwrap().is_empty());
 
         core_a.stop_wifi_sync();
         core_b.stop_wifi_sync();

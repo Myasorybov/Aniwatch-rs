@@ -24,7 +24,8 @@ use super::{
 
 const VIDEO_SOURCES_SWR_TTL_SECS: u64 = 1800;
 const MAX_STANDBY_HLS: usize = 2;
-const STANDBY_HLS_TTL_MS: u64 = 180_000;
+// At 80% of a 24-minute episode there are still 288 seconds to go.
+const STANDBY_HLS_TTL_MS: u64 = STREAM_TTL_MS;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct PersistedVideoSources {
@@ -77,16 +78,7 @@ impl CoreHandle {
                     Ok::<_, aniwatch_store::StoreError>((positions, saved_pref))
                 })
                 .await??;
-                let pref_ref = saved_pref
-                    .as_ref()
-                    .map(|p| (p.source, p.translation_id.as_str()));
-                let (translations, mut episodes) = build_sources_snapshot(&state, pref_ref);
-                merge_watch_positions(&mut episodes, &positions);
-                self.0.emit(CoreEvent::VideoSourcesLoaded {
-                    media_id,
-                    translations,
-                    episodes: Arc::new(episodes),
-                });
+                self.emit_sources(media_id, &state, saved_pref.as_ref(), &positions);
             }
             return Ok(());
         }
@@ -94,21 +86,49 @@ impl CoreHandle {
         let db = Arc::clone(&self.0.db);
         let title_owned = title.to_owned();
         let swr_key = video_sources_swr_key(media_id);
-        let (resolved_mal, ru_title, positions, saved_pref, swr_hit) =
+        let (resolved_mal, ru_title, title_owned, positions, saved_pref, swr_hit) =
             tokio::task::spawn_blocking(move || {
-                let resolved_mal = match mal_id {
-                    Some(m) => Some(m),
-                    None => db.lookup_mal_id(media_id)?,
-                };
-                let ru_title = db.lookup_russian_title_by_anilist(media_id)?;
-                let positions = db.list_watch_positions(media_id)?;
-                let saved_pref = db.get_media_translation(media_id)?;
                 let swr_hit = db
                     .swr_get::<PersistedVideoSources>(&swr_key, now_ms)?
-                    .into_hit();
+                    .into_hit()
+                    .filter(|(sources, _)| {
+                        sources.aniliberty.is_some() || !sources.kodik.is_empty()
+                    });
+                // Continue watching can start without an open detail screen.
+                // Only recover search metadata when a network lookup is needed.
+                let (resolved_mal, ru_title, title_owned) = if matches!(swr_hit, Some((_, false))) {
+                    (mal_id, None, title_owned)
+                } else {
+                    let card = if title_owned.trim().is_empty() {
+                        match db.get_media_detail(media_id)? {
+                            Some(detail) => Some(detail.card),
+                            None => db.get_media_card(media_id)?,
+                        }
+                    } else {
+                        None
+                    };
+                    let mal = match mal_id.or_else(|| card.as_ref()?.mal_id) {
+                        Some(id) => Some(id),
+                        None => db.lookup_mal_id(media_id)?,
+                    };
+                    let ru = match mal {
+                        Some(id) => db.lookup_russian_title(id)?,
+                        None => None,
+                    };
+                    (mal, ru, card.map_or(title_owned, |c| c.title.to_string()))
+                };
+                let (positions, saved_pref) = if emit_events {
+                    (
+                        db.list_watch_positions(media_id)?,
+                        db.get_media_translation(media_id)?,
+                    )
+                } else {
+                    (Vec::new(), None)
+                };
                 Ok::<_, aniwatch_store::StoreError>((
                     resolved_mal,
                     ru_title,
+                    title_owned,
                     positions,
                     saved_pref,
                     swr_hit,
@@ -117,47 +137,35 @@ impl CoreHandle {
             .await??;
 
         if let Some((persisted, stale)) = swr_hit {
-            if persisted.aniliberty.is_some() || !persisted.kodik.is_empty() {
-                let state = VideoSourcesState {
-                    aniliberty: persisted.aniliberty,
-                    kodik: persisted.kodik,
-                    fetched_at_ms: now_ms,
-                    complete: true,
-                };
-                insert_video_source_bounded(&self.0.video_sources, media_id, state.clone());
-                if emit_events {
-                    let pref_ref = saved_pref
-                        .as_ref()
-                        .map(|p| (p.source, p.translation_id.as_str()));
-                    let (translations, mut episodes) = build_sources_snapshot(&state, pref_ref);
-                    merge_watch_positions(&mut episodes, &positions);
-                    self.0.emit(CoreEvent::VideoSourcesLoaded {
-                        media_id,
-                        translations,
-                        episodes: Arc::new(episodes),
-                    });
-                }
-                if stale {
-                    let bg = self.clone();
-                    let bg_title = title_owned.clone();
-                    tokio::spawn(async move {
-                        let cancel = CancellationToken::new();
-                        let _ = bg
-                            .fetch_video_sources_network(
-                                media_id,
-                                resolved_mal,
-                                ru_title,
-                                bg_title,
-                                positions,
-                                saved_pref,
-                                emit_events,
-                                &cancel,
-                            )
-                            .await;
-                    });
-                }
-                return Ok(());
+            let state = Arc::new(VideoSourcesState {
+                aniliberty: persisted.aniliberty,
+                kodik: persisted.kodik,
+                fetched_at_ms: now_ms,
+                complete: true,
+            });
+            insert_video_source_bounded(&self.0.video_sources, media_id, Arc::clone(&state));
+            if emit_events {
+                self.emit_sources(media_id, &state, saved_pref.as_ref(), &positions);
             }
+            if stale {
+                let bg = self.clone();
+                tokio::spawn(async move {
+                    let cancel = CancellationToken::new();
+                    let _ = bg
+                        .fetch_video_sources_network(
+                            media_id,
+                            resolved_mal,
+                            ru_title,
+                            title_owned,
+                            positions,
+                            saved_pref,
+                            emit_events,
+                            &cancel,
+                        )
+                        .await;
+                });
+            }
+            return Ok(());
         }
 
         self.fetch_video_sources_network(
@@ -185,139 +193,159 @@ impl CoreHandle {
         emit_events: bool,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
-        let flight_res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(CoreError::Cancelled),
-            res = self.0.video_sources_flight.execute(media_id, async {
-                let flight_cancel = CancellationToken::new();
-                let clients = self.0.clients();
-                let search_title = ru_title.as_deref().unwrap_or(&title_owned);
-                let alib_fut = clients.aniliberty.search_releases(search_title, &flight_cancel);
-                let kodik_fut = clients
-                    .kodik
-                    .search_by_mal_or_title(resolved_mal, &title_owned, &flight_cancel);
-
-                tokio::pin!(alib_fut);
-                tokio::pin!(kodik_fut);
-
-                let aniliberty: Option<AnilibertyRelease>;
-                let kodik: Vec<KodikTranslationData>;
-                let mut emitted_first = false;
-
+        // A hover prefetch and the detail screen share network work, but the
+        // foreground caller always owns its UI events, even as a follower.
+        let mut emitted_partial = None;
+        let mut retried = false;
+        let final_state = loop {
+            let fetch = self.0.video_sources_flight.execute(
+                media_id,
+                self.fetch_sources_once(media_id, resolved_mal, ru_title.as_deref(), &title_owned),
+            );
+            tokio::pin!(fetch);
+            let result = loop {
                 tokio::select! {
-                    alib_res = &mut alib_fut => {
-                        aniliberty = first_non_empty_aniliberty(alib_res);
-                        if aniliberty.is_some() {
-                            let partial = VideoSourcesState {
-                                aniliberty: aniliberty.clone(),
-                                kodik: Vec::new(),
-                                fetched_at_ms: now_unix_ms(),
-                                complete: false,
-                            };
-                            insert_video_source_bounded(&self.0.video_sources, media_id, partial.clone());
-                            if emit_events {
-                                let pref_ref = saved_pref
-                                    .as_ref()
-                                    .map(|p| (p.source, p.translation_id.as_str()));
-                                let (translations, mut episodes) =
-                                    build_sources_snapshot(&partial, pref_ref);
-                                merge_watch_positions(&mut episodes, &positions);
-                                self.0.emit(CoreEvent::VideoSourcesLoaded {
-                                    media_id,
-                                    translations,
-                                    episodes: Arc::new(episodes),
-                                });
-                                emitted_first = true;
-                            }
-                        }
-                        let kodik_res = kodik_fut.await;
-                        kodik = filter_non_empty_kodik(kodik_res);
-                    }
-                    kodik_res = &mut kodik_fut => {
-                        kodik = filter_non_empty_kodik(kodik_res);
-                        if !kodik.is_empty() {
-                            let partial = VideoSourcesState {
-                                aniliberty: None,
-                                kodik: kodik.clone(),
-                                fetched_at_ms: now_unix_ms(),
-                                complete: false,
-                            };
-                            insert_video_source_bounded(&self.0.video_sources, media_id, partial.clone());
-                            if emit_events {
-                                let pref_ref = saved_pref
-                                    .as_ref()
-                                    .map(|p| (p.source, p.translation_id.as_str()));
-                                let (translations, mut episodes) =
-                                    build_sources_snapshot(&partial, pref_ref);
-                                merge_watch_positions(&mut episodes, &positions);
-                                self.0.emit(CoreEvent::VideoSourcesLoaded {
-                                    media_id,
-                                    translations,
-                                    episodes: Arc::new(episodes),
-                                });
-                                emitted_first = true;
-                            }
-                        }
-                        let alib_res = alib_fut.await;
-                        aniliberty = first_non_empty_aniliberty(alib_res);
+                    biased;
+                    () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    result = &mut fetch => break result,
+                    partial = self.wait_for_partial_sources(media_id), if emit_events && emitted_partial.is_none() => {
+                        self.emit_sources(media_id, &partial, saved_pref.as_ref(), &positions);
+                        emitted_partial = Some(partial);
                     }
                 }
+            };
+            match result {
+                // Opening the detail screen may cancel the background leader.
+                Err(NetError::SingleflightClosed) if emit_events && !retried => retried = true,
+                result => break result?,
+            }
+        };
 
-                let fetched_ms = now_unix_ms();
-                let final_state = VideoSourcesState {
-                    aniliberty,
-                    kodik,
-                    fetched_at_ms: fetched_ms,
-                    complete: true,
-                };
-                if final_state.aniliberty.is_some() || !final_state.kodik.is_empty() {
-                    insert_video_source_bounded(&self.0.video_sources, media_id, final_state.clone());
-                    let db = Arc::clone(&self.0.db);
-                    let swr_key = video_sources_swr_key(media_id);
-                    let to_store = PersistedVideoSources {
-                        aniliberty: final_state.aniliberty.clone(),
-                        kodik: final_state.kodik.clone(),
-                    };
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db.swr_set(&swr_key, &to_store, fetched_ms, VIDEO_SOURCES_SWR_TTL_SECS, None)
-                    })
-                    .await;
-                } else {
-                    self.0.video_sources.lock().remove(&media_id);
-                }
-
-                if emit_events
-                    && (!emitted_first
-                        || !final_state.kodik.is_empty()
-                        || final_state.aniliberty.is_some())
-                {
-                    let db = Arc::clone(&self.0.db);
-                    let latest_pref = tokio::task::spawn_blocking(move || {
-                        db.get_media_translation(media_id)
-                    })
+        // Avoid another round of UI work and speculative stream resolution
+        // when the second provider returned no additional episodes.
+        if emit_events
+            && emitted_partial.is_none_or(|partial| {
+                partial.aniliberty != final_state.aniliberty || partial.kodik != final_state.kodik
+            })
+        {
+            let db = Arc::clone(&self.0.db);
+            let latest_pref =
+                tokio::task::spawn_blocking(move || db.get_media_translation(media_id))
                     .await
                     .ok()
                     .and_then(Result::ok)
                     .flatten()
                     .or(saved_pref);
-                    let pref_ref = latest_pref
-                        .as_ref()
-                        .map(|p| (p.source, p.translation_id.as_str()));
-                    let (translations, mut episodes) =
-                        build_sources_snapshot(&final_state, pref_ref);
-                    merge_watch_positions(&mut episodes, &positions);
-                    self.0.emit(CoreEvent::VideoSourcesLoaded {
-                        media_id,
-                        translations,
-                        episodes: Arc::new(episodes),
-                    });
-                }
+            self.emit_sources(media_id, &final_state, latest_pref.as_ref(), &positions);
+        }
+        Ok(())
+    }
 
-                Ok(())
-            }) => res,
+    fn emit_sources(
+        &self,
+        media_id: MediaId,
+        state: &VideoSourcesState,
+        preference: Option<&StoredMediaTranslation>,
+        positions: &[WatchPosition],
+    ) {
+        let selected = preference.map(|p| (p.source, p.translation_id.as_str()));
+        let (translations, mut episodes) = build_sources_snapshot(state, selected);
+        merge_watch_positions(&mut episodes, positions);
+        self.0.emit(CoreEvent::VideoSourcesLoaded {
+            media_id,
+            translations,
+            episodes: Arc::new(episodes),
+        });
+    }
+
+    async fn wait_for_partial_sources(&self, media_id: MediaId) -> Arc<VideoSourcesState> {
+        loop {
+            // Subscribe before checking the cache so a concurrent insert cannot be lost.
+            let ready = self.0.video_sources_progress.notified();
+            if let Some(state) = self.0.video_sources.lock().get(&media_id).filter(|s| {
+                !s.complete && now_unix_ms().saturating_sub(s.fetched_at_ms) < VIDEO_SOURCES_TTL_MS
+            }) {
+                return Arc::clone(state);
+            }
+            ready.await;
+        }
+    }
+
+    async fn fetch_sources_once(
+        &self,
+        media_id: MediaId,
+        resolved_mal: Option<MalId>,
+        ru_title: Option<&str>,
+        title: &str,
+    ) -> Result<Arc<VideoSourcesState>, NetError> {
+        let cancel = CancellationToken::new();
+        let clients = self.0.clients();
+        let queries = [ru_title.unwrap_or_default(), title];
+        let alib = async {
+            clients
+                .aniliberty
+                .search_and_resolve_release(&queries, &cancel)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::debug!(%err, "aniliberty search returned error");
+                    None
+                })
         };
+        let kodik = clients
+            .kodik
+            .search_by_mal_or_title(resolved_mal, title, &cancel);
+        tokio::pin!(alib, kodik);
 
-        flight_res.map_err(CoreError::from)
+        let mut state = VideoSourcesState::default();
+        let publish_partial = |state: &mut VideoSourcesState| {
+            if state.aniliberty.is_some() || !state.kodik.is_empty() {
+                state.fetched_at_ms = now_unix_ms();
+                insert_video_source_bounded(
+                    &self.0.video_sources,
+                    media_id,
+                    Arc::new(state.clone()),
+                );
+                self.0.video_sources_progress.notify_waiters();
+            }
+        };
+        tokio::select! {
+            result = &mut alib => {
+                state.aniliberty = result;
+                publish_partial(&mut state);
+                state.kodik = filter_non_empty_kodik(kodik.await);
+            }
+            result = &mut kodik => {
+                state.kodik = filter_non_empty_kodik(result);
+                publish_partial(&mut state);
+                state.aniliberty = alib.await;
+            }
+        }
+        state.complete = true;
+        state.fetched_at_ms = now_unix_ms();
+        let state = Arc::new(state);
+        if state.aniliberty.is_some() || !state.kodik.is_empty() {
+            insert_video_source_bounded(&self.0.video_sources, media_id, Arc::clone(&state));
+            let db = Arc::clone(&self.0.db);
+            let cached = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                let key = video_sources_swr_key(media_id);
+                let value = PersistedVideoSources {
+                    aniliberty: cached.aniliberty.clone(),
+                    kodik: cached.kodik.clone(),
+                };
+                db.swr_set(
+                    &key,
+                    &value,
+                    cached.fetched_at_ms,
+                    VIDEO_SOURCES_SWR_TTL_SECS,
+                    None,
+                )
+            })
+            .await;
+        } else {
+            self.0.video_sources.lock().remove(&media_id);
+        }
+        Ok(state)
     }
 
     /// Switches active translation from the cached video sources and re-emits `VideoSourcesLoaded`.
@@ -415,28 +443,35 @@ impl CoreHandle {
 
         let (mut lookup, is_complete) =
             self.lookup_cached_stream(media_id, source, translation_id, episode, quality);
-        let missing = matches!(lookup, StreamLookup::Aniliberty(None) | StreamLookup::KodikUrl(None));
-        if missing && !is_complete {
-            let db = Arc::clone(&self.0.db);
-            let (mal_id, title) = tokio::task::spawn_blocking(move || {
-                if let Some(detail) = db.get_media_detail(media_id)? {
-                    let mal = match detail.card.mal_id {
-                        Some(m) => Some(m),
-                        None => db.lookup_mal_id(media_id)?,
-                    };
-                    return Ok::<_, aniwatch_store::StoreError>((mal, detail.card.title.to_string()));
-                }
-                let mal = db.lookup_mal_id(media_id)?;
-                Ok((mal, String::new()))
-            })
-            .await??;
-
-            if mal_id.is_some() || !title.is_empty() {
-                let _ = self
-                    .load_video_sources_inner(media_id, mal_id, &title, false, cancel)
-                    .await;
+        if lookup.is_missing() && !is_complete {
+            // Resolve the requested episode as soon as its provider responds.
+            // Keep the other provider running for the shared source cache.
+            let loader = self.clone();
+            let load_cancel = cancel.clone();
+            let mut load = tokio::spawn(async move {
+                loader
+                    .load_video_sources_inner(media_id, None, "", false, &load_cancel)
+                    .await
+            });
+            loop {
+                let progress = self.0.video_sources_progress.notified();
                 (lookup, _) =
                     self.lookup_cached_stream(media_id, source, translation_id, episode, quality);
+                if !lookup.is_missing() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                    result = &mut load => {
+                        result??;
+                        (lookup, _) = self.lookup_cached_stream(
+                            media_id, source, translation_id, episode, quality,
+                        );
+                        break;
+                    }
+                    () = progress => {}
+                }
             }
         }
 
@@ -449,19 +484,11 @@ impl CoreHandle {
                 ))));
             }
             StreamLookup::KodikUrl(Some(page_url)) => {
-                let flight_res = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                    res = self.0.stream_resolve_flight.execute(cache_key.clone(), async {
-                        let flight_cancel = CancellationToken::new();
-                        let clients = self.0.clients();
-                        clients
-                            .kodik
-                            .resolve_stream(&page_url, quality, &flight_cancel)
-                            .await
-                    }) => res,
-                };
-                flight_res.map_err(CoreError::from)?
+                self.0
+                    .clients()
+                    .kodik
+                    .resolve_stream(&page_url, quality, cancel)
+                    .await?
             }
             StreamLookup::KodikUrl(None) => {
                 self.log_missing_stream_link(media_id, source, translation_id, episode);
@@ -473,7 +500,7 @@ impl CoreHandle {
 
         {
             let mut cache = self.0.resolved_streams.lock();
-            if cache.len() >= MAX_CACHED_STREAMS {
+            if cache.len() >= MAX_CACHED_STREAMS && !cache.contains_key(&cache_key) {
                 if let Some(oldest_key) = cache
                     .iter()
                     .min_by_key(|(_, (_, ts))| *ts)
@@ -587,34 +614,31 @@ impl CoreHandle {
             .await?;
         if is_hls_playlist_url(stream.url.as_str()) {
             let now_ms = now_unix_ms();
-            let already_warm = {
-                let mut standby = self.0.standby_hls.lock();
-                standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
-                standby.iter().any(|e| {
-                    e.url.as_ref() == stream.url.as_str()
-                        && e.referer.as_deref() == stream.referer.as_deref()
-                        && e.resume_sec == resume_sec
-                })
-            };
-            if !already_warm {
-                if let Some(session) = self.create_hls_proxy_session(
-                    &stream.url,
-                    stream.referer.as_deref(),
-                    resume_sec,
-                ) {
-                    let mut standby = self.0.standby_hls.lock();
-                    standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
-                    while standby.len() >= MAX_STANDBY_HLS {
-                        standby.remove(0);
-                    }
-                    standby.push(StandbyHlsEntry {
-                        url: stream.url.as_str().into(),
-                        referer: stream.referer.clone(),
-                        resume_sec,
-                        created_at_ms: now_ms,
-                        session,
-                    });
+            // Serialize standby creation and handoff, including a late prefetch
+            // that finishes resolving after playback has already started.
+            let mut standby = self.0.standby_hls.lock();
+            standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
+            let referer = stream.referer.as_deref();
+            if self
+                .0
+                .hls_proxy
+                .lock()
+                .as_ref()
+                .is_some_and(|proxy| proxy.has_session(&stream.url, referer, resume_sec))
+            {
+                return Ok(());
+            }
+            if let Some(session) = self.create_hls_proxy_session(&stream.url, referer, resume_sec) {
+                while standby.len() >= MAX_STANDBY_HLS {
+                    standby.remove(0);
                 }
+                standby.push(StandbyHlsEntry {
+                    url: stream.url.as_str().into(),
+                    referer: stream.referer,
+                    resume_sec,
+                    created_at_ms: now_ms,
+                    session,
+                });
             }
         }
         Ok(())
@@ -634,16 +658,14 @@ impl CoreHandle {
             return None;
         }
         let now_ms = now_unix_ms();
-        {
-            let mut standby = self.0.standby_hls.lock();
-            standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
-            if let Some(idx) = standby.iter().position(|e| {
-                e.url.as_ref() == url.as_str()
-                    && e.referer.as_deref() == referer
-                    && e.resume_sec == resume_sec
-            }) {
-                return Some(standby.remove(idx).session);
-            }
+        let mut standby = self.0.standby_hls.lock();
+        standby.retain(|e| now_ms.saturating_sub(e.created_at_ms) < STANDBY_HLS_TTL_MS);
+        if let Some(idx) = standby.iter().position(|e| {
+            e.url.as_ref() == url.as_str()
+                && e.referer.as_deref() == referer
+                && e.resume_sec == resume_sec
+        }) {
+            return Some(standby.remove(idx).session);
         }
         self.create_hls_proxy_session(url, referer, resume_sec)
     }
@@ -688,12 +710,18 @@ enum StreamLookup {
     KodikUrl(Option<Box<str>>),
 }
 
+impl StreamLookup {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Aniliberty(None) | Self::KodikUrl(None))
+    }
+}
+
 const MAX_CACHED_VIDEO_SOURCES: usize = 64;
 
 fn insert_video_source_bounded(
-    cache_mu: &parking_lot::Mutex<std::collections::HashMap<MediaId, VideoSourcesState>>,
+    cache_mu: &parking_lot::Mutex<std::collections::HashMap<MediaId, Arc<VideoSourcesState>>>,
     media_id: MediaId,
-    state: VideoSourcesState,
+    state: Arc<VideoSourcesState>,
 ) {
     let mut cache = cache_mu.lock();
     if cache.len() >= MAX_CACHED_VIDEO_SOURCES && !cache.contains_key(&media_id) {
@@ -706,18 +734,6 @@ fn insert_video_source_bounded(
         }
     }
     cache.insert(media_id, state);
-}
-
-fn first_non_empty_aniliberty(
-    res: Result<Vec<AnilibertyRelease>, NetError>,
-) -> Option<AnilibertyRelease> {
-    match res {
-        Ok(list) => list.into_iter().find(|rel| !rel.episodes.is_empty()),
-        Err(err) => {
-            tracing::debug!(%err, "aniliberty search returned error");
-            None
-        }
-    }
 }
 
 fn filter_non_empty_kodik(

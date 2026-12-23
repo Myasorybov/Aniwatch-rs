@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,7 +16,6 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{validate_stream_url, NetClient};
-use crate::download::resolve_relative_url;
 use crate::error::NetError;
 
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
@@ -131,6 +131,17 @@ impl HlsProxy {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Checks for either a warming session or one already handed to a player.
+    #[must_use]
+    pub fn has_session(&self, url: &SafeImageUrl, referer: Option<&str>, resume_sec: u32) -> bool {
+        let referer = referer.filter(|r| !r.is_empty());
+        self.sessions.lock().values().any(|session| {
+            session.resume_sec == resume_sec
+                && session.referer.as_deref() == referer
+                && session.inner.lock().playlists[0].upstream_url.as_ref() == url.as_str()
+        })
     }
 
     /// Registers a new HLS stream session and immediately starts warming up the playlist
@@ -592,11 +603,6 @@ fn ensure_segment_fetch(
 ) -> Option<Arc<SegmentSlot>> {
     let (slot, upstream_url, should_spawn) = {
         let mut inner = session.inner.lock();
-        let upstream_url = match inner.playlists.get(pid).map(|e| &e.status) {
-            Some(PlaylistStatus::Ready(pl)) => pl.segment_urls.get(seg_idx)?.clone(),
-            _ => return None,
-        };
-
         if let Some(existing) = inner.segments.get(&(pid, seg_idx)) {
             let is_failed = matches!(existing.inner.lock().status, SegmentStatus::Failed(_, _));
             if !is_failed {
@@ -608,6 +614,10 @@ fn ensure_segment_fetch(
             }
         }
 
+        let upstream_url = match inner.playlists.get(pid).map(|e| &e.status) {
+            Some(PlaylistStatus::Ready(pl)) => pl.segment_urls.get(seg_idx)?.clone(),
+            _ => return None,
+        };
         let slot = SegmentSlot::new(&session.cancel, is_prefetch);
         inner.segments.insert((pid, seg_idx), Arc::clone(&slot));
         (slot, upstream_url, true)
@@ -627,34 +637,58 @@ fn trigger_lookahead(session: &Arc<SessionState>, pid: usize, completed_or_near_
     if session.cancel.is_cancelled() {
         return;
     }
-    let next_idx = completed_or_near_idx.saturating_add(1);
-    let should_fetch = {
+    let next_idx = {
         let inner = session.inner.lock();
-        let active_idx = match inner.active_media {
-            Some((ap, aidx)) if ap == pid => aidx,
-            Some(_) => return,
-            None => 0,
+        // Standby sessions already warmed the probe and startup pair. Only
+        // expand the window once the player actually asks for media.
+        let Some((active_pid, active_idx)) = inner.active_media else {
+            return;
         };
-        if next_idx > active_idx.saturating_add(LOOKAHEAD_SEGMENTS) {
+        if active_pid != pid || completed_or_near_idx < active_idx {
             return;
         }
         let Some(PlaylistStatus::Ready(pl)) = inner.playlists.get(pid).map(|e| &e.status) else {
             return;
         };
-        if pl.has_byterange || next_idx >= pl.segment_urls.len() {
+        if pl.has_byterange {
             return;
         }
-        !inner.segments.contains_key(&(pid, next_idx))
-    };
 
-    if should_fetch {
-        let _ = ensure_segment_fetch(session, pid, next_idx, true);
-    }
+        // Reading a cached segment advances the window even when its immediate
+        // successor finished long ago. Stop at in-flight work to stagger requests.
+        let end = active_idx
+            .saturating_add(LOOKAHEAD_SEGMENTS)
+            .min(pl.segment_urls.len().saturating_sub(1));
+        let mut next = completed_or_near_idx.saturating_add(1);
+        while next <= end {
+            let Some(slot) = inner.segments.get(&(pid, next)) else {
+                break;
+            };
+            if !matches!(slot.inner.lock().status, SegmentStatus::Complete) {
+                return;
+            }
+            next += 1;
+        }
+        if next > end {
+            return;
+        }
+        next
+    };
+    let _ = ensure_segment_fetch(session, pid, next_idx, true);
 }
 
 fn on_client_segment_access(session: &Arc<SessionState>, pid: usize, seg_idx: usize) {
     let to_cancel: Vec<Arc<SegmentSlot>> = {
         let mut inner = session.inner.lock();
+        // The first request at zero may only be FFmpeg probing the format.
+        // Do not discard the in-flight resume window or fetch unrelated data.
+        if seg_idx == 0 && inner.active_media.is_none() && session.resume_sec > 0 {
+            if let Some(PlaylistStatus::Ready(pl)) = inner.playlists.get(pid).map(|e| &e.status) {
+                if resume_segment_index(&pl.segment_durations, session.resume_sec) > 0 {
+                    return;
+                }
+            }
+        }
         inner.active_media = Some((pid, seg_idx));
 
         let min_keep = seg_idx.saturating_sub(1);
@@ -1167,24 +1201,20 @@ async fn serve_segment(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     keep_alive: bool,
 ) -> bool {
-    on_client_segment_access(session, pid, seg_idx);
+    // Metadata probes do not move playback and must not cancel lookahead.
+    if !head_only {
+        on_client_segment_access(session, pid, seg_idx);
+    }
 
     if let Some(range_hdr) = range.filter(|r| !is_full_from_zero_range(r)) {
-        // Fast path: if the complete segment is already cached in RAM, slice directly.
-        let cached_opt = {
-            let inner = session.inner.lock();
-            inner.segments.get(&(pid, seg_idx)).and_then(|slot| {
-                let g = slot.inner.lock();
-                if matches!(g.status, SegmentStatus::Complete) {
-                    Some((g.content_type.clone(), g.chunks.clone(), g.total_bytes))
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some((ct, chunks, total)) = cached_opt {
-            return write_cached_range(writer, &ct, &chunks, total, range_hdr, head_only, keep_alive)
-                .await;
+        let cached = session.inner.lock().segments.get(&(pid, seg_idx)).cloned();
+        if let Some(ok) =
+            try_write_cached_range(cached, range_hdr, head_only, writer, keep_alive).await
+        {
+            if ok && !head_only {
+                trigger_lookahead(session, pid, seg_idx);
+            }
+            return ok;
         }
         let upstream_url = {
             let inner = session.inner.lock();
@@ -1196,7 +1226,8 @@ async fn serve_segment(
         let Some(url) = upstream_url else {
             return write_simple_response(writer, 404, "Not Found", &[], keep_alive).await;
         };
-        return stream_upstream_range(session, &url, range_hdr, head_only, writer, keep_alive).await;
+        return stream_upstream_range(session, &url, range_hdr, head_only, writer, keep_alive)
+            .await;
     }
 
     let Some(slot) = ensure_segment_fetch(session, pid, seg_idx, false) else {
@@ -1205,7 +1236,7 @@ async fn serve_segment(
 
     // If this segment was already prefetched/completed, immediately start warming seg_idx + 1!
     let already_complete = matches!(slot.inner.lock().status, SegmentStatus::Complete);
-    if already_complete {
+    if already_complete && !head_only {
         trigger_lookahead(session, pid, seg_idx);
     }
 
@@ -1221,6 +1252,17 @@ async fn serve_resource(
     keep_alive: bool,
 ) -> bool {
     if let Some(range_hdr) = range.filter(|r| !is_full_from_zero_range(r)) {
+        let cached = session
+            .inner
+            .lock()
+            .resources
+            .get(rid)
+            .and_then(|r| r.slot.clone());
+        if let Some(ok) =
+            try_write_cached_range(cached, range_hdr, head_only, writer, keep_alive).await
+        {
+            return ok;
+        }
         let upstream_url = {
             let inner = session.inner.lock();
             inner.resources.get(rid).map(|r| r.upstream_url.clone())
@@ -1228,7 +1270,8 @@ async fn serve_resource(
         let Some(url) = upstream_url else {
             return write_simple_response(writer, 404, "Not Found", &[], keep_alive).await;
         };
-        return stream_upstream_range(session, &url, range_hdr, head_only, writer, keep_alive).await;
+        return stream_upstream_range(session, &url, range_hdr, head_only, writer, keep_alive)
+            .await;
     }
 
     let Some(slot) = ensure_resource_fetch(session, rid) else {
@@ -1303,7 +1346,18 @@ async fn stream_slot_to_client(
         return writer.flush().await.is_ok();
     }
 
-    // 2. Stream zero-copy Bytes chunks as they arrive.
+    stream_slot_body(slot, writer, use_chunked, 0, usize::MAX).await
+}
+
+// Share the producer's Bytes chunks with full and partial readers. A range may
+// end inside a chunk, or continue into data that has not arrived yet.
+async fn stream_slot_body(
+    slot: &SegmentSlot,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    use_chunked: bool,
+    mut skip: usize,
+    mut remaining: usize,
+) -> bool {
     let mut cursor: usize = 0;
     loop {
         let notified = slot.notify.notified();
@@ -1333,16 +1387,27 @@ async fn stream_slot_to_client(
         match step {
             Step::Chunk(bytes) => {
                 cursor += 1;
+                if skip >= bytes.len() {
+                    skip -= bytes.len();
+                    continue;
+                }
+                let take = remaining.min(bytes.len() - skip);
+                let bytes = &bytes[skip..skip + take];
+                skip = 0;
+                remaining -= take;
                 if use_chunked {
                     let prefix = format!("{:x}\r\n", bytes.len());
                     if writer.write_all(prefix.as_bytes()).await.is_err()
-                        || writer.write_all(&bytes).await.is_err()
+                        || writer.write_all(bytes).await.is_err()
                         || writer.write_all(b"\r\n").await.is_err()
                     {
                         return false;
                     }
-                } else if writer.write_all(&bytes).await.is_err() {
+                } else if writer.write_all(bytes).await.is_err() {
                     return false;
+                }
+                if remaining == 0 {
+                    return writer.flush().await.is_ok();
                 }
             }
             Step::Done => {
@@ -1354,7 +1419,6 @@ async fn stream_slot_to_client(
             Step::Wait => {
                 tokio::select! {
                     biased;
-                    () = session.cancel.cancelled() => return false,
                     () = slot.cancel.cancelled() => return false,
                     () = notified => {}
                 }
@@ -1367,17 +1431,36 @@ async fn stream_slot_to_client(
     }
 }
 
-async fn write_cached_range(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    content_type: &str,
-    chunks: &[Bytes],
-    total: usize,
+/// Return None for a cache miss or a distant seek. In those cases forwarding
+/// Range is faster than waiting for the producer to reach the requested offset.
+async fn try_write_cached_range(
+    cached: Option<Arc<SegmentSlot>>,
     range_hdr: &str,
     head_only: bool,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     keep_alive: bool,
-) -> bool {
-    let Some((start, end)) = parse_byte_range(range_hdr, total) else {
-        return write_simple_response(writer, 416, "Range Not Satisfiable", &[], keep_alive).await;
+) -> Option<bool> {
+    let slot = cached?;
+    let (content_type, total, bounds) = {
+        let mut g = slot.inner.lock();
+        if !matches!(g.status, SegmentStatus::Complete | SegmentStatus::Streaming) {
+            return None;
+        }
+        let total = usize::try_from(g.content_length?).ok()?;
+        let bounds = parse_byte_range(range_hdr, total);
+        if bounds.is_some_and(|(start, _)| start >= g.total_bytes) && !head_only {
+            return None;
+        }
+        if bounds.is_some() && !head_only {
+            slot.is_prefetch.store(false, Ordering::Release);
+            g.last_touch = Instant::now();
+        }
+        (g.content_type.clone(), total, bounds)
+    };
+    let Some((start, end)) = bounds else {
+        return Some(
+            write_simple_response(writer, 416, "Range Not Satisfiable", &[], keep_alive).await,
+        );
     };
     let slice_len = end - start + 1;
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
@@ -1385,30 +1468,12 @@ async fn write_cached_range(
         "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {slice_len}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
     );
     if writer.write_all(header.as_bytes()).await.is_err() {
-        return false;
+        return Some(false);
     }
     if head_only {
-        return writer.flush().await.is_ok();
+        return Some(writer.flush().await.is_ok());
     }
-
-    let mut pos: usize = 0;
-    for chunk in chunks {
-        let c_start = pos;
-        let c_end = pos + chunk.len();
-        pos = c_end;
-        if c_end <= start {
-            continue;
-        }
-        if c_start > end {
-            break;
-        }
-        let lo = start.saturating_sub(c_start);
-        let hi = (end + 1 - c_start).min(chunk.len());
-        if writer.write_all(&chunk[lo..hi]).await.is_err() {
-            return false;
-        }
-    }
-    writer.flush().await.is_ok()
+    Some(stream_slot_body(&slot, writer, false, start, slice_len).await)
 }
 
 async fn stream_upstream_range(
@@ -1537,6 +1602,8 @@ fn rewrite_hls_playlist(
     https_only: bool,
     inner: &mut SessionInner,
 ) -> Result<CachedPlaylist, SmolStr> {
+    let base = reqwest::Url::parse(base_url)
+        .map_err(|_| SmolStr::new_static("invalid playlist URL"))?;
     let mut out = String::with_capacity(raw.len() + 512);
     let mut is_master = false;
     let mut has_endlist = false;
@@ -1588,7 +1655,7 @@ fn rewrite_hls_playlist(
                 let is_media_tag = line.starts_with("#EXT-X-MEDIA:");
                 let rewritten_tag = rewrite_quoted_uri_tag(
                     line,
-                    base_url,
+                    &base,
                     token,
                     https_only,
                     is_media_tag,
@@ -1605,10 +1672,7 @@ fn rewrite_hls_playlist(
         }
 
         // Non-comment URI line
-        let resolved = resolve_relative_url(base_url, line);
-        if https_only {
-            validate_stream_url(&resolved).map_err(|e| SmolStr::from(e.to_string()))?;
-        }
+        let resolved = resolve_playlist_uri(&base, line, https_only)?;
 
         if let Some(bw) = pending_stream_bw.take() {
             let child_pid = inner.playlists.len();
@@ -1620,14 +1684,14 @@ fn rewrite_hls_playlist(
                 best_bw = bw;
                 best_variant_pid = Some(child_pid);
             }
-            out.push_str(&format!("/s/{token}/p/{child_pid}.m3u8\n"));
+            let _ = writeln!(out, "/s/{token}/p/{child_pid}.m3u8");
         } else {
             let seg_idx = segment_urls.len();
             let ext = safe_segment_extension(&resolved);
             segment_urls.push(resolved.into_boxed_str());
             segment_durations.push(pending_duration);
             pending_duration = 0.0;
-            out.push_str(&format!("/s/{token}/m/{pid}/{seg_idx}.{ext}\n"));
+            let _ = writeln!(out, "/s/{token}/m/{pid}/{seg_idx}.{ext}");
         }
     }
 
@@ -1643,9 +1707,23 @@ fn rewrite_hls_playlist(
     })
 }
 
+fn resolve_playlist_uri(
+    base: &reqwest::Url,
+    uri: &str,
+    https_only: bool,
+) -> Result<String, SmolStr> {
+    let url = base
+        .join(uri.trim())
+        .map_err(|_| SmolStr::new_static("invalid playlist URI"))?;
+    if https_only {
+        validate_stream_url(url.as_str()).map_err(|e| SmolStr::from(e.to_string()))?;
+    }
+    Ok(url.into())
+}
+
 fn rewrite_quoted_uri_tag(
     line: &str,
-    base_url: &str,
+    base_url: &reqwest::Url,
     token: &str,
     https_only: bool,
     is_media_tag: bool,
@@ -1665,10 +1743,7 @@ fn rewrite_quoted_uri_tag(
         return Ok(line.to_owned());
     }
 
-    let resolved = resolve_relative_url(base_url, raw_uri);
-    if https_only {
-        validate_stream_url(&resolved).map_err(|e| SmolStr::from(e.to_string()))?;
-    }
+    let resolved = resolve_playlist_uri(base_url, raw_uri, https_only)?;
 
     let replacement = if is_media_tag && is_hls_playlist_url(&resolved) {
         let child_pid = inner.playlists.len();
@@ -1711,13 +1786,13 @@ fn parse_bandwidth_attr(attrs: &str) -> Option<u64> {
 
 fn safe_segment_extension(url: &str) -> &'static str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let lower = path.to_ascii_lowercase();
-    for ext in ["m4s", "mp4", "m4a", "m4v", "aac", "vtt", "key", "ts"] {
-        if lower.ends_with(&format!(".{ext}")) {
-            return ext;
-        }
-    }
-    "ts"
+    let Some((_, suffix)) = path.rsplit_once('.') else {
+        return "ts";
+    };
+    ["m4s", "mp4", "m4a", "m4v", "aac", "vtt", "key", "ts"]
+        .into_iter()
+        .find(|ext| suffix.eq_ignore_ascii_case(ext))
+        .unwrap_or("ts")
 }
 
 /// Computes the media segment index containing `resume_sec` from `#EXTINF` durations.
@@ -1858,6 +1933,8 @@ mod tests {
             "https://cdn.example.com/ep1/seg-1.ts"
         );
         assert_eq!(pl.init_resource_ids.len(), 1);
+        assert_eq!(safe_segment_extension("https://cdn.example/1.M4S?token=.ts"), "m4s");
+        assert_eq!(safe_segment_extension("https://cdn.example/фрагмент"), "ts");
         let text = std::str::from_utf8(&pl.rewritten_body).unwrap();
         assert!(text.contains("#EXT-X-MAP:URI=\"/s/tok123/r/0.mp4\""));
         assert!(text.contains("/s/tok123/m/0/0.ts"));
@@ -2050,6 +2127,228 @@ mod tests {
         drop(session);
         let gone = client.get(&url_after_drop).send().await.unwrap();
         assert_eq!(gone.status().as_u16(), 404);
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_ranges_from_buffered_bytes_while_segment_is_still_loading() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/index.m3u8", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&hits);
+        let release = Arc::new(Notify::new());
+        let gate = Arc::clone(&release);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = Arc::clone(&requests);
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = if req.starts_with("GET /index.m3u8 ") {
+                        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\n0.m4s\n#EXT-X-ENDLIST\n"
+                    } else if req.to_ascii_lowercase().contains("range:") {
+                        // This mock upstream ignores Range. Cached bytes should suffice.
+                        "duplicate"
+                    } else if req.starts_with("GET /0.m4s ") {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd")
+                            .await.unwrap();
+                        gate.notified().await;
+                        let _ = socket.write_all(b"efgh").await;
+                        return;
+                    } else {
+                        "init"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let rt = tokio::runtime::Handle::current();
+        let proxy = HlsProxy::bind(&rt).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let session = proxy
+            .start_session_raw(&rt, client.clone(), false, &root, None, 0)
+            .unwrap();
+        let base = format!("http://127.0.0.1:{}/s/{}", proxy.port(), session.token);
+        let segment = format!("{base}/m/0/0.m4s");
+        let init = format!("{base}/r/0.mp4");
+        let _ = client
+            .get(session.local_url())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get(&init)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "init"
+        );
+        let mut full = client.get(&segment).send().await.unwrap();
+        let mut prefix = Vec::new();
+        while prefix.len() < 4 {
+            prefix.extend_from_slice(&full.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(prefix, b"abcd");
+        for (url, expected) in [(&segment, "bc"), (&init, "ni")] {
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.get(url).header("Range", "bytes=1-2").send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), 206);
+            assert_eq!(response.text().await.unwrap(), expected);
+        }
+        let tail = client
+            .get(&segment)
+            .header("Range", "bytes=3-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tail.status(), 206);
+        assert_eq!(tail.headers()["Content-Range"], "bytes 3-7/8");
+        release.notify_one();
+        assert_eq!(tail.text().await.unwrap(), "defgh");
+        assert_eq!(full.text().await.unwrap(), "efgh");
+        let suffix = client
+            .get(&segment)
+            .header("Range", "bytes=-2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(suffix.text().await.unwrap(), "gh");
+        let invalid = client
+            .get(&segment)
+            .header("Range", "bytes=8-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 416);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn proxy_resume_skips_unneeded_segments_and_refills_the_playback_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/index.m3u8", listener.local_addr().unwrap());
+        let hits = Arc::new([const { AtomicUsize::new(0) }; 12]);
+        let counts = Arc::clone(&hits);
+        let release_next = Arc::new(Notify::new());
+        let gate = Arc::clone(&release_next);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = Arc::clone(&counts);
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap();
+                    let body = if path == "/index.m3u8" {
+                        let segments = (0..12)
+                            .map(|i| format!("#EXTINF:6,\n{i}.ts\n"))
+                            .collect::<String>();
+                        format!("#EXTM3U\n{segments}#EXT-X-ENDLIST\n")
+                    } else {
+                        let idx: usize = path[1..].trim_end_matches(".ts").parse().unwrap();
+                        hits[idx].fetch_add(1, Ordering::SeqCst);
+                        if idx == 7 {
+                            gate.notified().await;
+                        }
+                        idx.to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let rt = tokio::runtime::Handle::current();
+        let proxy = HlsProxy::bind(&rt).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let session = proxy
+            .start_session_raw(&rt, client.clone(), false, &root, None, 37)
+            .unwrap();
+        let state = Arc::clone(&proxy.sessions.lock()[&session.token]);
+        let get = |idx: usize| {
+            let url = format!(
+                "http://127.0.0.1:{}/s/{}/m/0/{idx}.ts",
+                proxy.port(),
+                session.token
+            );
+            let client = client.clone();
+            async move {
+                let response = client.get(url).send().await.unwrap();
+                assert_eq!(response.text().await.unwrap(), idx.to_string());
+            }
+        };
+        let hits_ref = &hits;
+        let wait_for = |idx: usize| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while hits_ref[idx].load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_for(7).await;
+        get(0).await; // Decoder probe must not cancel the resume buffer.
+        assert!(state.inner.lock().segments.contains_key(&(0, 7)));
+        assert_eq!(hits[1].load(Ordering::SeqCst), 0);
+        get(6).await;
+        release_next.notify_one();
+        wait_for(9).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(
+                state.inner.lock().segments[&(0, 9)].inner.lock().status,
+                SegmentStatus::Complete
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits[10].load(Ordering::SeqCst), 0);
+        get(7).await;
+        wait_for(10).await;
+        let probe = format!(
+            "http://127.0.0.1:{}/s/{}/m/0/0.ts",
+            proxy.port(),
+            session.token
+        );
+        assert!(client
+            .head(probe)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(state.inner.lock().active_media, Some((0, 7)));
+        for (idx, count) in hits.iter().enumerate() {
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                usize::from(idx == 0 || (6..=10).contains(&idx)),
+                "segment {idx}"
+            );
+        }
     }
 
     #[tokio::test]

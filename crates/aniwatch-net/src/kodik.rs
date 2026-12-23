@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{validate_stream_url, NetClient};
 use crate::error::NetError;
 use crate::scheduler::RequestLane;
+use crate::singleflight::Singleflight;
 use crate::util::{parse_retry_after_secs, push_url_encoded, url_encode_component};
 
 pub const KODIK_SEARCH_BASE: &str = "https://kodik-api.com";
@@ -26,8 +27,10 @@ const MAX_KODIK_BYTES: usize = 4 * 1024 * 1024;
 const KODIK_FTOR_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const KODIK_FTOR_CACHE_MAX_ENTRIES: usize = 64;
 
+type FtorStreams = Arc<[(VideoQuality, ResolvedStream)]>;
+
 struct CachedFtorStreams {
-    streams: Vec<(VideoQuality, ResolvedStream)>,
+    streams: FtorStreams,
     fetched_at: Instant,
 }
 
@@ -43,7 +46,8 @@ pub struct KodikClient {
     net: Arc<NetClient>,
     search_base: Box<str>,
     player_base: Box<str>,
-    ftor_cache: parking_lot::Mutex<HashMap<Box<str>, CachedFtorStreams>>,
+    ftor_cache: parking_lot::Mutex<HashMap<Arc<str>, CachedFtorStreams>>,
+    ftor_flight: Singleflight<Arc<str>, FtorStreams>,
 }
 
 impl KodikClient {
@@ -63,6 +67,7 @@ impl KodikClient {
             search_base: search_base.into(),
             player_base: player_base.into(),
             ftor_cache: parking_lot::Mutex::new(HashMap::new()),
+            ftor_flight: Singleflight::new(),
         }
     }
 
@@ -73,6 +78,18 @@ impl KodikClient {
         title: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<KodikTranslationData>, NetError> {
+        self.search_by_mal_or_titles(mal_id, &[title], cancel).await
+    }
+
+    /// Searches Kodik translations & episodes by `mal_id` (Shikimori ID), falling back through
+    /// deduplicated `titles` until a playable translation (with episodes) is found.
+    pub async fn search_by_mal_or_titles(
+        &self,
+        mal_id: Option<MalId>,
+        titles: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<KodikTranslationData>, NetError> {
+        let mut last_decoded = Vec::new();
         if let Some(id) = mal_id {
             let url = format!(
                 "{}/search?token={}&shikimori_id={}&with_seasons=true&with_episodes=true&with_episodes_data=true",
@@ -82,24 +99,41 @@ impl KodikClient {
             );
             let bytes = self.get_bytes(&url, None, cancel).await?;
             let parsed = decode_kodik_search(&bytes)?;
-            if !parsed.is_empty() {
+            if has_playable_kodik(&parsed) {
                 return Ok(parsed);
+            }
+            last_decoded = parsed;
+        }
+
+        let mut tried: Vec<String> = Vec::with_capacity(titles.len());
+        for raw_title in titles {
+            let trimmed = raw_title.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            if tried.iter().any(|t| t == &lower) {
+                continue;
+            }
+            tried.push(lower);
+
+            let url = format!(
+                "{}/search?token={}&title={}&types=anime-serial,anime&with_seasons=true&with_episodes=true&with_episodes_data=true",
+                self.search_base.trim_end_matches('/'),
+                KODIK_PUBLIC_CLIENT_KEY,
+                url_encode_component(trimmed)
+            );
+            let bytes = self.get_bytes(&url, None, cancel).await?;
+            let parsed = decode_kodik_search(&bytes)?;
+            if has_playable_kodik(&parsed) {
+                return Ok(parsed);
+            }
+            if !parsed.is_empty() {
+                last_decoded = parsed;
             }
         }
 
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let url = format!(
-            "{}/search?token={}&title={}&types=anime-serial,anime&with_seasons=true&with_episodes=true&with_episodes_data=true",
-            self.search_base.trim_end_matches('/'),
-            KODIK_PUBLIC_CLIENT_KEY,
-            url_encode_component(trimmed)
-        );
-        let bytes = self.get_bytes(&url, None, cancel).await?;
-        decode_kodik_search(&bytes)
+        Ok(last_decoded)
     }
 
     /// Resolves a Kodik episode page URL into a validated HLS [`ResolvedStream`].
@@ -112,19 +146,49 @@ impl KodikClient {
         let normalized =
             normalize_kodik_url(episode_page_url, &self.player_base, self.net.https_only())?;
 
-        if let Some(cached) = self.lookup_cached_ftor(&normalized, preferred_quality) {
-            return Ok(cached);
-        }
+        // A single page + /ftor response contains every quality. Select the
+        // requested variant separately for each caller after sharing that work.
+        let page: Arc<str> = normalized.into();
+        let streams = loop {
+            if let Some(streams) = self.lookup_cached_ftor(&page) {
+                break streams;
+            }
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(NetError::Cancelled),
+                result = self.ftor_flight.execute(
+                    Arc::clone(&page), self.fetch_ftor_streams(&page),
+                ) => result,
+            };
+            // If a speculative leader was cancelled, a live player can take over.
+            match result {
+                Err(NetError::SingleflightClosed) => continue,
+                result => break result?,
+            }
+        };
+        select_quality(&streams, preferred_quality).ok_or_else(|| {
+            NetError::Decode(SmolStr::new_static(
+                "kodik /ftor returned no valid HTTPS HLS streams",
+            ))
+        })
+    }
 
+    async fn fetch_ftor_streams(&self, page: &Arc<str>) -> Result<FtorStreams, NetError> {
+        // Another flight may have finished between the cache lookup and registration.
+        if let Some(streams) = self.lookup_cached_ftor(page) {
+            return Ok(streams);
+        }
+        let cancel = CancellationToken::new();
+        let normalized = page.as_ref();
         let referer = format!("{}/", self.player_base.trim_end_matches('/'));
 
-        let html_bytes = self.get_bytes(&normalized, Some(&referer), cancel).await?;
+        let html_bytes = self.get_bytes(normalized, Some(&referer), &cancel).await?;
         let html = std::str::from_utf8(&html_bytes)
             .map_err(|_| NetError::Decode(SmolStr::new_static("kodik page not utf-8")))?;
 
-        let fields = extract_page_fields(html, &normalized)?;
-        let origin = extract_origin(&normalized)
-            .unwrap_or_else(|| self.player_base.trim_end_matches('/'));
+        let fields = extract_page_fields(html, normalized)?;
+        let origin =
+            extract_origin(normalized).unwrap_or_else(|| self.player_base.trim_end_matches('/'));
         let ftor_url = format!("{origin}/ftor");
         let stream_referer = format!("{origin}/");
         let form = fields.to_form_body();
@@ -132,7 +196,7 @@ impl KodikClient {
         let ftor_bytes = self
             .net
             .scheduler()
-            .run(RequestLane::ApiCritical, cancel, || async {
+            .run(RequestLane::ApiCritical, &cancel, || async {
                 let resp = self
                     .net
                     .http()
@@ -143,7 +207,7 @@ impl KodikClient {
                     )
                     .header("X-Requested-With", "XMLHttpRequest")
                     .header(reqwest::header::USER_AGENT, KODIK_BROWSER_UA)
-                    .header(reqwest::header::REFERER, &normalized)
+                    .header(reqwest::header::REFERER, normalized)
                     .header(reqwest::header::ORIGIN, origin)
                     .body(form)
                     .send()
@@ -163,44 +227,37 @@ impl KodikClient {
             })
             .await?;
 
-        let streams = parse_all_ftor_streams(&ftor_bytes, &stream_referer)?;
-        let chosen = select_quality(&streams, preferred_quality).ok_or_else(|| {
-            NetError::Decode(SmolStr::from(
-                "kodik /ftor returned no valid HTTPS HLS streams",
-            ))
-        })?;
-        self.store_cached_ftor(normalized, streams);
-        Ok(chosen)
+        let streams: FtorStreams = parse_all_ftor_streams(&ftor_bytes, &stream_referer)?.into();
+        self.store_cached_ftor(Arc::clone(page), Arc::clone(&streams));
+        Ok(streams)
     }
 
-    fn lookup_cached_ftor(
-        &self,
-        normalized_url: &str,
-        preferred: VideoQuality,
-    ) -> Option<ResolvedStream> {
+    fn lookup_cached_ftor(&self, normalized_url: &str) -> Option<FtorStreams> {
         let mut cache = self.ftor_cache.lock();
         let entry = cache.get(normalized_url)?;
         if entry.fetched_at.elapsed() >= KODIK_FTOR_CACHE_TTL {
             cache.remove(normalized_url);
             return None;
         }
-        select_quality(&entry.streams, preferred)
+        Some(Arc::clone(&entry.streams))
     }
 
-    fn store_cached_ftor(
-        &self,
-        normalized_url: String,
-        streams: Vec<(VideoQuality, ResolvedStream)>,
-    ) {
+    fn store_cached_ftor(&self, normalized_url: Arc<str>, streams: FtorStreams) {
         let mut cache = self.ftor_cache.lock();
         if cache.len() >= KODIK_FTOR_CACHE_MAX_ENTRIES {
             cache.retain(|_, v| v.fetched_at.elapsed() < KODIK_FTOR_CACHE_TTL);
-            if cache.len() >= KODIK_FTOR_CACHE_MAX_ENTRIES {
-                cache.clear();
+            if cache.len() >= KODIK_FTOR_CACHE_MAX_ENTRIES && !cache.contains_key(&normalized_url) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(key, _)| Arc::clone(key))
+                {
+                    cache.remove(&oldest);
+                }
             }
         }
         cache.insert(
-            normalized_url.into_boxed_str(),
+            normalized_url,
             CachedFtorStreams {
                 streams,
                 fetched_at: Instant::now(),
@@ -273,19 +330,194 @@ struct RawKodikSearch<'a> {
     results: Vec<RawKodikResult<'a>>,
 }
 
+fn has_playable_kodik(list: &[KodikTranslationData]) -> bool {
+    list.iter()
+        .any(|k| !k.episodes.is_empty() && k.option.episodes_count > 0)
+}
+
+fn deserialize_opt_u32_lenient<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptU32Visitor;
+
+    impl<'de> Visitor<'de> for OptU32Visitor {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a u32 integer, numeric string, or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(u32::try_from(v).ok())
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok((v >= 0).then(|| u32::try_from(v).ok()).flatten())
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u32>().ok())
+        }
+    }
+
+    deserializer.deserialize_any(OptU32Visitor)
+}
+
+fn deserialize_opt_u16_lenient<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptU16Visitor;
+
+    impl<'de> Visitor<'de> for OptU16Visitor {
+        type Value = Option<u16>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a u16 integer, numeric string, or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(u16::try_from(v).unwrap_or(u16::MAX)))
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            if v < 0 {
+                Ok(None)
+            } else {
+                Ok(Some(u16::try_from(v).unwrap_or(u16::MAX)))
+            }
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim()
+                .parse::<u64>()
+                .ok()
+                .map(|n| u16::try_from(n).unwrap_or(u16::MAX)))
+        }
+    }
+
+    deserializer.deserialize_any(OptU16Visitor)
+}
+
+type SeasonsMap<'a> = BTreeMap<Cow<'a, str>, Option<RawKodikSeason<'a>>>;
+type EpisodesMap<'a> = BTreeMap<Cow<'a, str>, RawKodikEpisodeValue<'a>>;
+
+fn deserialize_opt_seasons_map<'de: 'a, 'a, D>(
+    deserializer: D,
+) -> Result<Option<SeasonsMap<'a>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SeasonsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+    impl<'de: 'a, 'a> Visitor<'de> for SeasonsVisitor<'a> {
+        type Value = Option<SeasonsMap<'a>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Kodik seasons object, array, or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) =
+                map.next_entry::<Cow<'de, str>, Option<RawKodikSeason<'a>>>()?
+            {
+                out.insert(k, v);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_any(SeasonsVisitor(std::marker::PhantomData))
+}
+
+fn deserialize_opt_episodes_map<'de: 'a, 'a, D>(
+    deserializer: D,
+) -> Result<Option<EpisodesMap<'a>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct EpisodesVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+    impl<'de: 'a, 'a> Visitor<'de> for EpisodesVisitor<'a> {
+        type Value = Option<EpisodesMap<'a>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Kodik episodes object, array, or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) =
+                map.next_entry::<Cow<'de, str>, RawKodikEpisodeValue<'a>>()?
+            {
+                out.insert(k, v);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_any(EpisodesVisitor(std::marker::PhantomData))
+}
+
 #[derive(Deserialize)]
 struct RawKodikResult<'a> {
     #[serde(borrow)]
     link: Option<Cow<'a, str>>,
     #[serde(borrow)]
     translation: Option<RawKodikTranslation<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u16_lenient")]
     episodes_count: Option<u16>,
-    #[serde(default, borrow)]
-    seasons: Option<BTreeMap<Cow<'a, str>, Option<RawKodikSeason<'a>>>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_seasons_map")]
+    seasons: Option<SeasonsMap<'a>>,
 }
 
 #[derive(Deserialize)]
 struct RawKodikTranslation<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_u32_lenient")]
     id: Option<u32>,
     #[serde(borrow)]
     title: Option<Cow<'a, str>>,
@@ -293,8 +525,8 @@ struct RawKodikTranslation<'a> {
 
 #[derive(Deserialize)]
 struct RawKodikSeason<'a> {
-    #[serde(default, borrow)]
-    episodes: Option<BTreeMap<Cow<'a, str>, RawKodikEpisodeValue<'a>>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_episodes_map")]
+    episodes: Option<EpisodesMap<'a>>,
 }
 
 enum RawKodikEpisodeValue<'a> {
@@ -1138,10 +1370,13 @@ mod tests {
         let cancel = CancellationToken::new();
         let page_url = format!("{base}/seria/99/1234/720p");
 
-        let s720 = client
-            .resolve_stream(&page_url, VideoQuality::Q720, &cancel)
-            .await
-            .unwrap();
+        // A quality change can arrive while the initial resolution is still in flight.
+        let (s720, concurrent_480) = tokio::join!(
+            client.resolve_stream(&page_url, VideoQuality::Q720, &cancel),
+            client.resolve_stream(&page_url, VideoQuality::Q480, &cancel),
+        );
+        let s720 = s720.unwrap();
+        assert_eq!(concurrent_480.unwrap().quality, VideoQuality::Q480);
         assert_eq!(s720.quality, VideoQuality::Q720);
         assert_eq!(s720.url.as_str(), "https://stream.example/720.m3u8");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -1153,5 +1388,118 @@ mod tests {
         assert_eq!(s480.quality, VideoQuality::Q480);
         assert_eq!(s480.url.as_str(), "https://stream.example/480.m3u8");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn full_ftor_cache_evicts_only_one_episode() {
+        let client = KodikClient::new(Arc::new(NetClient::new(&Default::default()).unwrap()));
+        let streams: FtorStreams = parse_all_ftor_streams(
+            br#"{"links":{"720":[{"src":"https://stream.example/720.m3u8"}]}}"#,
+            "https://kodikplayer.com/",
+        )
+        .unwrap()
+        .into();
+        for index in 0..=KODIK_FTOR_CACHE_MAX_ENTRIES {
+            client.store_cached_ftor(Arc::from(index.to_string()), Arc::clone(&streams));
+        }
+        assert_eq!(client.ftor_cache.lock().len(), KODIK_FTOR_CACHE_MAX_ENTRIES);
+        assert!(client
+            .lookup_cached_ftor(&KODIK_FTOR_CACHE_MAX_ENTRIES.to_string())
+            .is_some());
+    }
+
+    #[test]
+    fn decodes_php_style_array_seasons_episodes_and_string_ids() {
+        let json = br#"{
+          "results": [
+            {
+              "link": "//kodik.info/video/42/hash/720p",
+              "translation": { "id": "610", "title": "AniDUB" },
+              "episodes_count": "1",
+              "seasons": []
+            },
+            {
+              "link": "//kodik.info/seria/43/hash/720p",
+              "translation": { "id": "611", "title": "SHIZA" },
+              "episodes_count": 0,
+              "seasons": {
+                "1": { "episodes": [] }
+              }
+            }
+          ]
+        }"#;
+
+        let list = decode_kodik_search(json).expect("decode lenient kodik");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].option.id, "610");
+        assert_eq!(list[0].option.episodes_count, 1);
+        assert_eq!(list[0].episodes.titles[0], "Фильм");
+        assert_eq!(
+            list[0].episode_links,
+            vec![(1, Box::from("//kodik.info/video/42/hash/720p"))]
+        );
+        assert_eq!(list[1].option.id, "611");
+        assert_eq!(list[1].option.episodes_count, 1);
+        assert_eq!(
+            list[1].episode_links,
+            vec![(1, Box::from("//kodik.info/seria/43/hash/720p"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_by_mal_or_titles_falls_back_when_shiki_or_first_title_unplayable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&reqs);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("").to_owned();
+                reqs_srv.lock().push(first_line.clone());
+
+                let body = if first_line.contains("shikimori_id=999") {
+                    r#"{"results":[{"translation":{"id":10,"title":"Empty"},"episodes_count":0,"seasons":{}}]}"#
+                } else if first_line.contains("title=Missing") {
+                    r#"{"results":[]}"#
+                } else if first_line.contains("title=Found") {
+                    r#"{"results":[{"translation":{"id":610,"title":"AniDUB"},"episodes_count":1,"seasons":{"1":{"episodes":{"1":"//kodik.info/seria/1/abc/720p"}}}}]}"#
+                } else {
+                    r#"{"results":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = crate::client::NetConfig {
+            https_only: false,
+            ..Default::default()
+        };
+        let net = Arc::new(NetClient::new(&cfg).unwrap());
+        let base = format!("http://{addr}");
+        let client = KodikClient::with_bases(net, base.clone(), base);
+        let cancel = CancellationToken::new();
+
+        let res = client
+            .search_by_mal_or_titles(
+                Some(MalId::try_from(999u32).unwrap()),
+                &["Missing", "missing", "Found"],
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].option.id, "610");
+        assert_eq!(reqs.lock().len(), 3);
     }
 }

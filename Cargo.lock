@@ -262,7 +262,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "aniwatch-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aniwatch-net",
  "aniwatch-store",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "aniwatch-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aniwatch-core",
  "aniwatch-net",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "aniwatch-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aniwatch-core",
  "aniwatch-net",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "aniwatch-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aniwatch-types",
  "bytes",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "aniwatch-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aniwatch-types",
  "bytes",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "aniwatch-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "dhat",

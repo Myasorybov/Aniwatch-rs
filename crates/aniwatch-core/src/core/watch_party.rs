@@ -8,7 +8,8 @@ mod enabled {
         bind_party_endpoint, constant_time_eq_16, detect_connection_path,
         endpoint_addr_from_invite, invite_from_endpoint, random_room_secret, recv_party_msg,
         send_party_msg, short_peer_id, PartyConnection, PartyConnectionError, PartyEndpoint,
-        PartyEndpointConfig, PartyWireMsg, WATCH_PARTY_ALPN, WATCH_PARTY_PROTOCOL_VERSION,
+        PartyEndpointConfig, PartyWireMsg, MAX_PARTY_FRAME_BYTES, WATCH_PARTY_ALPN,
+        WATCH_PARTY_PROTOCOL_VERSION,
     };
     use aniwatch_net::NetError;
     use aniwatch_types::{
@@ -187,13 +188,11 @@ mod enabled {
                     playing,
                 } => {
                     let ep = media.episode;
-                    self.base_invite.media_id = Some(media.media_id);
-                    self.base_invite.mal_id = media.mal_id;
-                    self.base_invite.episode = Some(ep);
+                    self.playback.media = Some((**media).clone());
+                    update_invite_media(&mut self.base_invite, &self.playback);
                     if let Ok(updated_url) = encode_watch_party_magic_link(&self.base_invite) {
                         self.invite_url = updated_url.into_boxed_str();
                     }
-                    self.playback.media = Some((**media).clone());
                     self.playback.anchor_pos_ms = *pos_ms;
                     self.playback.anchor_room_ms = now_ms;
                     self.playback.playing = *playing;
@@ -276,6 +275,7 @@ mod enabled {
     }
 
     enum RuntimeRole {
+        Pending(Arc<WatchPartySnapshot>),
         Host {
             state: Arc<Mutex<HostState>>,
         },
@@ -287,18 +287,65 @@ mod enabled {
 
     pub(crate) struct WatchPartyRuntime {
         shutdown: CancellationToken,
-        endpoint: PartyEndpoint,
+        endpoint: Option<PartyEndpoint>,
         role: RuntimeRole,
     }
 
     impl Drop for WatchPartyRuntime {
         fn drop(&mut self) {
             self.shutdown.cancel();
-            let ep = self.endpoint.clone();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if let (Some(ep), Ok(rt)) = (self.endpoint.take(), tokio::runtime::Handle::try_current()) {
                 rt.spawn(async move {
                     ep.close().await;
                 });
+            }
+        }
+    }
+
+    // A pending operation owns the slot until it succeeds, fails, or is replaced.
+    // Dropping its future must also clear the UI's Connecting/Starting state.
+    struct PendingParty<'a> {
+        core: &'a AppCore,
+        cancel: CancellationToken,
+    }
+
+    impl<'a> PendingParty<'a> {
+        fn start(core: &'a AppCore, snapshot: WatchPartySnapshot) -> Self {
+            let cancel = CancellationToken::new();
+            let snap = Arc::new(snapshot);
+            let mut slot = core.watch_party.lock();
+            *slot = Some(WatchPartyRuntime {
+                shutdown: cancel.clone(),
+                endpoint: None,
+                role: RuntimeRole::Pending(Arc::clone(&snap)),
+            });
+            core.emit(CoreEvent::WatchPartyUpdated(snap));
+            Self { core, cancel }
+        }
+
+        fn connect(
+            &self,
+            runtime: WatchPartyRuntime,
+            snapshot: &WatchPartySnapshot,
+            directive: Option<PartySyncDirective>,
+        ) -> Result<(), CoreError> {
+            let mut slot = self.core.watch_party.lock();
+            if self.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            // Replacing the pending runtime cancels its token, disarming Drop.
+            *slot = Some(runtime);
+            publish_snapshot(self.core, snapshot.clone(), directive);
+            Ok(())
+        }
+    }
+
+    impl Drop for PendingParty<'_> {
+        fn drop(&mut self) {
+            let mut slot = self.core.watch_party.lock();
+            if !self.cancel.is_cancelled() {
+                *slot = None;
+                self.core.emit(CoreEvent::WatchPartyUpdated(Arc::default()));
             }
         }
     }
@@ -322,6 +369,13 @@ mod enabled {
         }
     }
 
+    fn update_invite_media(invite: &mut WatchPartyInvite, playback: &PartyPlaybackState) {
+        let media = playback.media.as_ref();
+        invite.media_id = media.map(|m| m.media_id);
+        invite.mal_id = media.and_then(|m| m.mal_id);
+        invite.episode = media.map(|m| m.episode);
+    }
+
     fn fmt_mm_ss(pos_ms: u64) -> String {
         let sec = pos_ms / 1000;
         let m = sec / 60;
@@ -329,14 +383,66 @@ mod enabled {
         format!("{m:02}:{s:02}")
     }
 
-    fn emit_host_snapshot(core: &Arc<AppCore>, state: &Arc<Mutex<HostState>>) {
-        let snap = state.lock().snapshot();
-        core.emit(CoreEvent::WatchPartyUpdated(Arc::new(snap)));
+    // Keep the newest messages without raising the protocol's frame limit.
+    // Removing entries can only shrink postcard's vector length prefix.
+    fn trim_welcome_history(welcome: &mut PartyWireMsg) {
+        let Ok(mut size) = postcard::experimental::serialized_size(welcome) else {
+            return;
+        };
+        let PartyWireMsg::Welcome { recent_messages, .. } = welcome else {
+            return;
+        };
+        let mut skip = 0;
+        for msg in recent_messages.iter() {
+            if size <= MAX_PARTY_FRAME_BYTES {
+                break;
+            }
+            size = size.saturating_sub(postcard::experimental::serialized_size(msg).unwrap_or(0));
+            skip += 1;
+        }
+        recent_messages.drain(..skip);
     }
 
-    fn emit_guest_snapshot(core: &Arc<AppCore>, state: &Arc<Mutex<GuestState>>) {
-        let snap = state.lock().snap.clone();
+    // Serialize publication with leave/replacement. A finishing task from an old
+    // lobby must never reactivate it or move the new lobby's player.
+    fn emit_host_snapshot(
+        core: &AppCore,
+        state: &Arc<Mutex<HostState>>,
+        directive: Option<PartySyncDirective>,
+    ) {
+        let slot = core.watch_party.lock();
+        if matches!(slot.as_ref().map(|rt| &rt.role),
+            Some(RuntimeRole::Host { state: current }) if Arc::ptr_eq(current, state))
+        {
+            let snap = state.lock().snapshot();
+            publish_snapshot(core, snap, directive);
+        }
+    }
+
+    fn emit_guest_snapshot(
+        core: &AppCore,
+        state: &Arc<Mutex<GuestState>>,
+        directive: Option<PartySyncDirective>,
+    ) {
+        let slot = core.watch_party.lock();
+        if matches!(slot.as_ref().map(|rt| &rt.role),
+            Some(RuntimeRole::Guest { state: current, .. }) if Arc::ptr_eq(current, state))
+        {
+            let snap = state.lock().snap.clone();
+            publish_snapshot(core, snap, directive);
+        }
+    }
+
+    fn publish_snapshot(
+        core: &AppCore,
+        snap: WatchPartySnapshot,
+        directive: Option<PartySyncDirective>,
+    ) {
+        let seq = snap.playback.seq;
         core.emit(CoreEvent::WatchPartyUpdated(Arc::new(snap)));
+        if let Some(dir) = directive.filter(|dir| dir.seq == seq) {
+            core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(dir)));
+        }
     }
 
     fn send_to_many(targets: Vec<(mpsc::Sender<PartyWireMsg>, PartyWireMsg)>) {
@@ -379,36 +485,24 @@ mod enabled {
             _ => return,
         };
 
-        let reject_reason: Option<&'static str> = {
-            let st = state.lock();
-            if version != WATCH_PARTY_PROTOCOL_VERSION {
-                Some("Несовместимая версия протокола")
-            } else if !constant_time_eq_16(&secret, &st.room_secret) {
-                Some("Неверный ключ лобби")
-            } else if st.members.len() + 1 >= MAX_PARTY_MEMBERS {
-                Some("Лобби заполнено")
-            } else {
-                None
-            }
-        };
-
-        if let Some(reason) = reject_reason {
-            let _ = send_party_msg(
-                &mut send,
-                &PartyWireMsg::Rejected {
-                    reason: SmolStr::new_static(reason),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
-            return;
-        }
-
         let (peer_tx, mut peer_rx) = mpsc::channel::<PartyWireMsg>(PEER_TX_CAPACITY);
         let now_ms = now_unix_ms() as i64;
-        let (welcome_msg, state_broadcasts, chat_targets, join_chat_msg) = {
+        // Reserve a slot under the same lock as the capacity and identity checks.
+        let admission = (|| {
             let mut st = state.lock();
+            if version != WATCH_PARTY_PROTOCOL_VERSION {
+                return Err("Несовместимая версия протокола");
+            }
+            if !constant_time_eq_16(&secret, &st.room_secret) {
+                return Err("Неверный ключ лобби");
+            }
+            if st.members.contains_key(&remote_id) {
+                return Err("Участник уже в лобби");
+            }
+            if st.members.len() + 1 >= MAX_PARTY_MEMBERS {
+                return Err("Лобби заполнено");
+            }
+            let chat_targets = st.collect_chat_broadcasts();
             st.members.insert(
                 remote_id.clone(),
                 HostMemberEntry {
@@ -438,20 +532,38 @@ mod enabled {
                 recent_messages: st.messages.iter().cloned().collect(),
                 host_now_ms: now_ms,
             };
-            let sb = st.collect_state_broadcasts(now_ms, false, &SmolStr::new_static("join"));
-            let ct = st.collect_chat_broadcasts();
-            (welcome, sb, ct, join_msg)
-        };
+            Ok((welcome, chat_targets, join_msg))
+        })();
 
-        if send_party_msg(&mut send, &welcome_msg).await.is_err() {
+        let (mut welcome, chat_targets, join_msg) = match admission {
+            Ok(admitted) => admitted,
+            Err(reason) => {
+                let _ = send_party_msg(
+                    &mut send,
+                    &PartyWireMsg::Rejected { reason: SmolStr::new_static(reason) },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
+                return;
+            }
+        };
+        trim_welcome_history(&mut welcome);
+        if send_party_msg(&mut send, &welcome).await.is_err() {
             let mut st = state.lock();
             st.members.remove(&remote_id);
+            st.messages.retain(|m| m.id != join_msg.id);
             return;
         }
 
-        emit_host_snapshot(&core, &state);
-        send_to_many(state_broadcasts);
-        broadcast_chat(chat_targets, &join_chat_msg);
+        // Welcome already includes this member's join message and initial state.
+        let mut updates = state.lock().collect_state_broadcasts(
+            now_unix_ms() as i64, false, &SmolStr::new_static("join"),
+        );
+        updates.retain(|(tx, _)| !tx.same_channel(&peer_tx));
+        emit_host_snapshot(&core, &state, None);
+        send_to_many(updates);
+        broadcast_chat(chat_targets, &join_msg);
 
         let writer_cancel = shutdown.clone();
         let writer = tokio::spawn(async move {
@@ -498,7 +610,7 @@ mod enabled {
                         let targets = st.collect_chat_broadcasts();
                         (msg, targets)
                     };
-                    emit_host_snapshot(&core, &state);
+                    emit_host_snapshot(&core, &state, None);
                     broadcast_chat(targets, &msg);
                 }
                 Ok(Some(PartyWireMsg::PlaybackAction(action))) => {
@@ -517,8 +629,7 @@ mod enabled {
                         }
                     };
                     if let Some((directive, sb, ct, chat_msg)) = update {
-                        emit_host_snapshot(&core, &state);
-                        core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(directive)));
+                        emit_host_snapshot(&core, &state, Some(directive));
                         send_to_many(sb);
                         broadcast_chat(ct, &chat_msg);
                     }
@@ -529,6 +640,9 @@ mod enabled {
                     let (directive, sb) = {
                         let mut st = state.lock();
                         if let Some(entry) = st.members.get_mut(&remote_id) {
+                            if entry.info.buffering == buffering {
+                                continue;
+                            }
                             entry.info.buffering = buffering;
                             entry.buffering_since_ms = buffering.then_some(now_u64);
                         }
@@ -541,10 +655,7 @@ mod enabled {
                         let sb = st.collect_state_broadcasts(now_i64, false, &reason);
                         (dir, sb)
                     };
-                    emit_host_snapshot(&core, &state);
-                    if let Some(dir) = directive {
-                        core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(dir)));
-                    }
+                    emit_host_snapshot(&core, &state, directive);
                     send_to_many(sb);
                 }
                 Ok(Some(PartyWireMsg::Leave)) | Ok(None) | Err(_) => break,
@@ -553,6 +664,9 @@ mod enabled {
         }
 
         writer.abort();
+        if shutdown.is_cancelled() {
+            return;
+        }
         let now_i64 = now_unix_ms() as i64;
         let (leave_msg, directive, sb, ct) = {
             let mut st = state.lock();
@@ -568,10 +682,7 @@ mod enabled {
             let ct = st.collect_chat_broadcasts();
             (leave_msg, dir, sb, ct)
         };
-        emit_host_snapshot(&core, &state);
-        if let Some(dir) = directive {
-            core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(dir)));
-        }
+        emit_host_snapshot(&core, &state, directive);
         send_to_many(sb);
         broadcast_chat(ct, &leave_msg);
     }
@@ -616,6 +727,7 @@ mod enabled {
                 return WatchPartySnapshot::default();
             };
             match &rt.role {
+                RuntimeRole::Pending(snap) => (**snap).clone(),
                 RuntimeRole::Host { state } => state.lock().snapshot(),
                 RuntimeRole::Guest { state, .. } => state.lock().snap.clone(),
             }
@@ -635,11 +747,21 @@ mod enabled {
             req: CreateWatchPartyRequest,
             cfg: PartyEndpointConfig,
         ) -> Result<WatchPartySnapshot, CoreError> {
-            self.leave_watch_party();
+            let self_nick = sanitize_utf8(req.nickname.as_str(), MAX_PARTY_NICKNAME_BYTES, "Хост");
+            let pending = PendingParty::start(&self.0, WatchPartySnapshot {
+                active: true,
+                role: PartyRole::Host,
+                state: PartyConnectionState::Starting,
+                self_nickname: self_nick.clone(),
+                ..WatchPartySnapshot::default()
+            });
 
             let secret = random_room_secret()?;
 
-            let endpoint = bind_party_endpoint(&cfg).await?;
+            let endpoint = tokio::select! {
+                () = pending.cancel.cancelled() => return Err(CoreError::Cancelled),
+                result = bind_party_endpoint(&cfg) => result?,
+            };
             let invite = invite_from_endpoint(
                 &endpoint,
                 secret,
@@ -647,7 +769,6 @@ mod enabled {
                 cfg.local_only,
             );
             let invite_url: Box<str> = encode_watch_party_magic_link(&invite)?.into_boxed_str();
-            let self_nick = sanitize_utf8(req.nickname.as_str(), MAX_PARTY_NICKNAME_BYTES, "Хост");
             let now_i64 = now_unix_ms() as i64;
 
             let mut messages = VecDeque::with_capacity(16);
@@ -685,18 +806,17 @@ mod enabled {
 
             let shutdown = CancellationToken::new();
             let snap = state.lock().snapshot();
-            {
-                let mut guard = self.0.watch_party.lock();
-                *guard = Some(WatchPartyRuntime {
+            pending.connect(
+                WatchPartyRuntime {
                     shutdown: shutdown.clone(),
-                    endpoint: endpoint.clone(),
+                    endpoint: Some(endpoint.clone()),
                     role: RuntimeRole::Host {
                         state: Arc::clone(&state),
                     },
-                });
-            }
-            self.0
-                .emit(CoreEvent::WatchPartyUpdated(Arc::new(snap.clone())));
+                },
+                &snap,
+                None,
+            )?;
 
             // Accept incoming peer connections.
             let accept_ep = endpoint;
@@ -767,10 +887,7 @@ mod enabled {
                                 }
                             };
                             if let Some((dir, sb)) = update {
-                                emit_host_snapshot(&wd_core, &wd_state);
-                                if let Some(d) = dir {
-                                    wd_core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(d)));
-                                }
+                                emit_host_snapshot(&wd_core, &wd_state, dir);
                                 send_to_many(sb);
                             }
                         }
@@ -795,7 +912,6 @@ mod enabled {
             req: JoinWatchPartyRequest,
             cfg: PartyEndpointConfig,
         ) -> Result<WatchPartySnapshot, CoreError> {
-            self.leave_watch_party();
             let self_nick = sanitize_utf8(req.nickname.as_str(), MAX_PARTY_NICKNAME_BYTES, "Гость");
 
             let connecting_snap = WatchPartySnapshot {
@@ -805,13 +921,17 @@ mod enabled {
                 self_nickname: self_nick.clone(),
                 ..WatchPartySnapshot::default()
             };
-            self.0
-                .emit(CoreEvent::WatchPartyUpdated(Arc::new(connecting_snap)));
+            let pending = PendingParty::start(&self.0, connecting_snap);
 
             let addr = endpoint_addr_from_invite(&req.invite)?;
-            let endpoint = bind_party_endpoint(&cfg).await?;
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, WATCH_PARTY_ALPN))
-                .await
+            let endpoint = tokio::select! {
+                () = pending.cancel.cancelled() => return Err(CoreError::Cancelled),
+                result = bind_party_endpoint(&cfg) => result?,
+            };
+            let conn = tokio::select! {
+                () = pending.cancel.cancelled() => return Err(CoreError::Cancelled),
+                result = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, WATCH_PARTY_ALPN)) => result,
+            }
                 .map_err(|_| {
                     CoreError::Net(NetError::Transport(SmolStr::new_static(
                         "превышено время подключения к лобби",
@@ -839,8 +959,10 @@ mod enabled {
             )
             .await?;
 
-            let reply = tokio::time::timeout(HELLO_TIMEOUT, recv_party_msg(&mut recv))
-                .await
+            let reply = tokio::select! {
+                () = pending.cancel.cancelled() => return Err(CoreError::Cancelled),
+                result = tokio::time::timeout(HELLO_TIMEOUT, recv_party_msg(&mut recv)) => result,
+            }
                 .map_err(|_| {
                     CoreError::Net(NetError::Transport(SmolStr::new_static(
                         "хост не ответил на рукопожатие",
@@ -879,7 +1001,9 @@ mod enabled {
             let recv_ms = now_unix_ms() as i64;
             let initial_offset = host_now_ms.saturating_sub(recv_ms);
             let path = detect_connection_path(&conn);
-            let invite_url = encode_watch_party_magic_link(&req.invite)
+            let mut invite = req.invite;
+            update_invite_media(&mut invite, &playback);
+            let invite_url = encode_watch_party_magic_link(&invite)
                 .ok()
                 .map(String::into_boxed_str);
             let _ = peer_id;
@@ -916,22 +1040,18 @@ mod enabled {
             let (tx, mut rx) = mpsc::channel::<PartyWireMsg>(PEER_TX_CAPACITY);
             let shutdown = CancellationToken::new();
 
-            {
-                let mut guard = self.0.watch_party.lock();
-                *guard = Some(WatchPartyRuntime {
+            pending.connect(
+                WatchPartyRuntime {
                     shutdown: shutdown.clone(),
-                    endpoint: endpoint.clone(),
+                    endpoint: Some(endpoint.clone()),
                     role: RuntimeRole::Guest {
                         state: Arc::clone(&state),
                         tx: tx.clone(),
                     },
-                });
-            }
-
-            self.0
-                .emit(CoreEvent::WatchPartyUpdated(Arc::new(snap.clone())));
-            self.0
-                .emit(CoreEvent::WatchPartyPlaybackSync(Box::new(initial_directive)));
+                },
+                &snap,
+                Some(initial_directive),
+            )?;
 
             // Writer task.
             let writer_cancel = shutdown.clone();
@@ -1010,6 +1130,14 @@ mod enabled {
                         })) => {
                             let directive = {
                                 let mut st = read_state.lock();
+                                if playback.seq < st.snap.playback.seq {
+                                    continue;
+                                }
+                                if playback.media != st.snap.playback.media {
+                                    update_invite_media(&mut invite, &playback);
+                                    st.snap.invite_url = encode_watch_party_magic_link(&invite)
+                                        .ok().map(String::into_boxed_str);
+                                }
                                 st.snap.control_mode = control_mode;
                                 st.snap.playback = playback.clone();
                                 st.snap.members = members.into_boxed_slice();
@@ -1028,12 +1156,15 @@ mod enabled {
                                     reason,
                                 }
                             };
-                            emit_guest_snapshot(&read_core, &read_state);
-                            read_core.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(directive)));
+                            emit_guest_snapshot(&read_core, &read_state, Some(directive));
                         }
                         Ok(Some(PartyWireMsg::ChatBroadcast(msg))) => {
                             {
                                 let mut st = read_state.lock();
+                                // Older hosts also broadcast the join event included in Welcome.
+                                if st.snap.messages.iter().any(|m| m.id == msg.id) {
+                                    continue;
+                                }
                                 let mut msgs = st.snap.messages.to_vec();
                                 if msgs.len() >= MAX_PARTY_CHAT_MESSAGES {
                                     msgs.remove(0);
@@ -1041,7 +1172,7 @@ mod enabled {
                                 msgs.push(msg);
                                 st.snap.messages = msgs.into_boxed_slice();
                             }
-                            emit_guest_snapshot(&read_core, &read_state);
+                            emit_guest_snapshot(&read_core, &read_state, None);
                         }
                         Ok(Some(PartyWireMsg::Pong {
                             client_send_ms,
@@ -1056,11 +1187,12 @@ mod enabled {
                                     p => p,
                                 };
                             }
-                            emit_guest_snapshot(&read_core, &read_state);
+                            emit_guest_snapshot(&read_core, &read_state, None);
                         }
                         Ok(Some(PartyWireMsg::Leave)) | Ok(None) | Err(_) => {
                             writer.abort();
                             if !read_cancel.is_cancelled() {
+                                read_cancel.cancel();
                                 {
                                     let mut st = read_state.lock();
                                     st.snap.state = PartyConnectionState::Error;
@@ -1068,7 +1200,7 @@ mod enabled {
                                         "Соединение с хостом потеряно",
                                     ));
                                 }
-                                emit_guest_snapshot(&read_core, &read_state);
+                                emit_guest_snapshot(&read_core, &read_state, None);
                             }
                             break;
                         }
@@ -1082,9 +1214,8 @@ mod enabled {
 
         /// Leaves or closes the active Watch Party lobby.
         pub fn leave_watch_party(&self) {
-            let prev = self.0.watch_party.lock().take();
-            if let Some(rt) = prev {
-                drop(rt);
+            let mut slot = self.0.watch_party.lock();
+            if slot.take().is_some() {
                 self.0
                     .emit(CoreEvent::WatchPartyUpdated(Arc::new(WatchPartySnapshot::default())));
             }
@@ -1099,6 +1230,7 @@ mod enabled {
                     return Ok(());
                 };
                 match &rt.role {
+                    RuntimeRole::Pending(_) => return Ok(()),
                     RuntimeRole::Host { state } => {
                         let mut st = state.lock();
                         st.control_mode = mode;
@@ -1117,7 +1249,7 @@ mod enabled {
                 }
             };
             if let Some((state, sb)) = update {
-                emit_host_snapshot(&self.0, &state);
+                emit_host_snapshot(&self.0, &state, None);
                 send_to_many(sb);
             }
             Ok(())
@@ -1135,6 +1267,7 @@ mod enabled {
                     return Ok(());
                 };
                 match &rt.role {
+                    RuntimeRole::Pending(_) => return Ok(()),
                     RuntimeRole::Host { state } => {
                         let mut st = state.lock();
                         let name = st.self_nick.clone();
@@ -1149,7 +1282,7 @@ mod enabled {
                 }
             };
             if let Some((state, msg, targets)) = host_update {
-                emit_host_snapshot(&self.0, &state);
+                emit_host_snapshot(&self.0, &state, None);
                 broadcast_chat(targets, &msg);
             }
             Ok(())
@@ -1164,6 +1297,7 @@ mod enabled {
                     return Ok(());
                 };
                 match &rt.role {
+                    RuntimeRole::Pending(_) => return Ok(()),
                     RuntimeRole::Host { state } => {
                         let mut st = state.lock();
                         let name = st.self_nick.clone();
@@ -1186,7 +1320,7 @@ mod enabled {
                 }
             };
             if let Some((state, sb, ct, chat_msg)) = host_update {
-                emit_host_snapshot(&self.0, &state);
+                emit_host_snapshot(&self.0, &state, None);
                 send_to_many(sb);
                 broadcast_chat(ct, &chat_msg);
             }
@@ -1203,6 +1337,7 @@ mod enabled {
                     return;
                 };
                 match &rt.role {
+                    RuntimeRole::Pending(_) => return,
                     RuntimeRole::Host { state } => {
                         let mut st = state.lock();
                         if st.host_buffering == buffering {
@@ -1225,10 +1360,7 @@ mod enabled {
                 }
             };
             if let Some((state, dir, sb)) = host_update {
-                emit_host_snapshot(&self.0, &state);
-                if let Some(d) = dir {
-                    self.0.emit(CoreEvent::WatchPartyPlaybackSync(Box::new(d)));
-                }
+                emit_host_snapshot(&self.0, &state, dir);
                 send_to_many(sb);
             }
         }
@@ -1286,13 +1418,36 @@ mod enabled {
         }
 
         #[tokio::test]
+        async fn leaving_cancels_pending_join_without_reopening_the_lobby() {
+            let (_dir, core) = make_test_core();
+            let mut events = core.subscribe();
+            let cfg = PartyEndpointConfig { local_only: true, ..Default::default() };
+            // Keep a valid endpoint alive but never answer the handshake.
+            let endpoint = bind_party_endpoint(&cfg).await.unwrap();
+            let invite = invite_from_endpoint(&endpoint, [0; 16], None, true);
+            let guest = core.clone();
+            let join = tokio::spawn(async move {
+                guest.join_watch_party_with_cfg(
+                    JoinWatchPartyRequest {
+                        invite,
+                        nickname: SmolStr::new_static("Гость"),
+                    },
+                    cfg,
+                ).await
+            });
+            wait_for_snap(&mut events, |s| s.state == PartyConnectionState::Connecting).await;
+            core.leave_watch_party();
+            assert!(matches!(join.await.unwrap(), Err(CoreError::Cancelled)));
+            assert!(!core.get_watch_party_snapshot().active);
+        }
+
+        #[tokio::test]
         async fn host_and_two_guests_sync_play_pause_seek_buffering_and_chat() {
             let (_d0, host) = make_test_core();
             let (_d1, g1) = make_test_core();
             let (_d2, g2) = make_test_core();
             let (_d3, bad_guest) = make_test_core();
 
-            let mut host_rx = host.subscribe();
             let mut g1_rx = g1.subscribe();
             let mut g2_rx = g2.subscribe();
 
@@ -1321,6 +1476,7 @@ mod enabled {
             };
 
             // Wrong secret must be rejected cleanly.
+            let mut bad_rx = bad_guest.subscribe();
             let mut bad_invite = invite.clone();
             bad_invite.room_secret[0] ^= 0xff;
             assert!(bad_guest
@@ -1333,6 +1489,16 @@ mod enabled {
                 )
                 .await
                 .is_err());
+
+            wait_for_snap(&mut bad_rx, |s| s.state == PartyConnectionState::Connecting).await;
+            wait_for_snap(&mut bad_rx, |s| !s.active).await;
+
+            // A full chat history may exceed a single Welcome frame.
+            let long_message = "x".repeat(MAX_PARTY_CHAT_BYTES);
+            for _ in 0..MAX_PARTY_CHAT_MESSAGES {
+                host.send_watch_party_chat(&long_message).unwrap();
+            }
+            let mut host_rx = host.subscribe();
 
             // Join Guest 1 & Guest 2.
             g1.join_watch_party_with_cfg(
@@ -1364,6 +1530,10 @@ mod enabled {
             assert_eq!(dir_h.target_pos_ms, 12_000);
             let dir_g2 = wait_for_sync(&mut g2_rx, |d| !d.should_play).await;
             assert_eq!(dir_g2.target_pos_ms, 12_000);
+
+            let history = g2.get_watch_party_snapshot().messages;
+            assert!(history.iter().any(|m| m.text == long_message));
+            assert_eq!(history.iter().filter(|m| m.text.contains("Друг2 присоединился")).count(), 1);
 
             // Guest 2 seeks -> Host & Guest 1 receive force seek.
             g2.watch_party_action(PartyPlaybackAction::Seek { pos_ms: 45_000 })
@@ -1410,6 +1580,7 @@ mod enabled {
             .await;
             assert_eq!(sw_g2.media.as_ref().map(|m| m.episode), Some(3));
             let updated_url = host.get_watch_party_snapshot().invite_url.unwrap();
+            assert_eq!(g1.get_watch_party_snapshot().invite_url.as_ref(), Some(&updated_url));
             let MagicLink::WatchParty(updated_invite) = parse_magic_link(&updated_url).unwrap()
             else {
                 panic!("expected updated WatchParty invite");

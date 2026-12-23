@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroU16;
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::Duration;
 
@@ -218,9 +219,22 @@ pub struct SyncStateBundle {
 }
 
 pub fn encode_state_bundle(bundle: &SyncStateBundle) -> Result<Vec<u8>, NetError> {
+    encode_state_bundle_with_port(bundle, None)
+}
+
+/// Append the listener port after the original v1 payload. Legacy readers use
+/// postcard::from_bytes and ignore trailing data. A client may have no listener.
+pub fn encode_state_bundle_with_port(
+    bundle: &SyncStateBundle,
+    port: Option<NonZeroU16>,
+) -> Result<Vec<u8>, NetError> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
     postcard::to_io(bundle, &mut enc)
         .map_err(|e| NetError::Decode(SmolStr::from(format!("bundle encode: {e}"))))?;
+    if let Some(port) = port {
+        postcard::to_io(&port, &mut enc)
+            .map_err(|e| NetError::Decode(SmolStr::from(format!("port encode: {e}"))))?;
+    }
     let compressed = enc
         .finish()
         .map_err(|e| NetError::Decode(SmolStr::from(format!("bundle gzip finish: {e}"))))?;
@@ -233,6 +247,12 @@ pub fn encode_state_bundle(bundle: &SyncStateBundle) -> Result<Vec<u8>, NetError
 }
 
 pub fn decode_state_bundle(compressed: &[u8]) -> Result<SyncStateBundle, NetError> {
+    decode_state_bundle_with_port(compressed).map(|(bundle, _)| bundle)
+}
+
+pub fn decode_state_bundle_with_port(
+    compressed: &[u8],
+) -> Result<(SyncStateBundle, Option<NonZeroU16>), NetError> {
     let decoder = GzDecoder::new(compressed);
     let mut limited = decoder.take((MAX_SYNC_FRAME_BYTES as u64) + 1);
     let mut raw = Vec::new();
@@ -244,8 +264,15 @@ pub fn decode_state_bundle(compressed: &[u8]) -> Result<SyncStateBundle, NetErro
             "decompressed sync state bundle exceeds limit",
         )));
     }
-    postcard::from_bytes(&raw)
-        .map_err(|e| NetError::Decode(SmolStr::from(format!("bundle decode: {e}"))))
+    let (bundle, tail) = postcard::take_from_bytes(&raw)
+        .map_err(|e| NetError::Decode(SmolStr::from(format!("bundle decode: {e}"))))?;
+    let port = if tail.is_empty() {
+        None
+    } else {
+        Some(postcard::from_bytes(tail)
+            .map_err(|e| NetError::Decode(SmolStr::from(format!("port decode: {e}"))))?)
+    };
+    Ok((bundle, port))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -870,6 +897,15 @@ mod tests {
         let enc = encode_state_bundle(&bundle).expect("encode");
         let dec = decode_state_bundle(&enc).expect("decode");
         assert_eq!(dec, bundle);
+        assert_eq!(decode_state_bundle_with_port(&enc).unwrap().1, None);
+        let port = NonZeroU16::new(47832);
+        let extended = encode_state_bundle_with_port(&bundle, port).unwrap();
+        assert_eq!(decode_state_bundle_with_port(&extended).unwrap().1, port);
+
+        // A v1 reader decodes the original struct without consuming the extension.
+        let mut raw = Vec::new();
+        GzDecoder::new(&extended[..]).read_to_end(&mut raw).unwrap();
+        assert_eq!(postcard::from_bytes::<SyncStateBundle>(&raw).unwrap(), bundle);
     }
 
     #[tokio::test]
